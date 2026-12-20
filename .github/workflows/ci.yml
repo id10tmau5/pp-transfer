@@ -1,0 +1,70 @@
+# =============================================================================
+# File        : ci.yml
+# Project     : PP Transfer (https://github.com/id10tmau5/pp-transfer)
+# Description : Builds and tests on real macOS for every push, packages the
+#               app + CLI, and publishes a GitHub Release for v* tags.
+# Author      : Rocky Cooper (id10tmau5)
+# Version     : 3.0.0
+# Created     : 2026-12-20
+# License     : MIT
+# =============================================================================
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-test-package:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+
+      - name: Build (debug)
+        run: |
+          set -o pipefail
+          swift build 2>&1 | tee build.log
+
+      - name: Test
+        run: |
+          set -o pipefail
+          swift test 2>&1 | tee test.log
+
+      - name: Report errors as annotations
+        if: failure()
+        run: bash scripts/ci-annotate.sh build.log test.log
+
+      - name: Legacy bash script syntax check (macOS Bash 3.2)
+        run: /bin/bash -n legacy/pp-template-transfer.sh && /bin/bash --version | head -1
+
+      - name: Package app and CLI (universal)
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF_NAME#v}"; else V="$(cat VERSION)-ci.${GITHUB_RUN_NUMBER}"; fi
+          bash scripts/build-app.sh "$V"
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: PP-Transfer-${{ github.run_number }}
+          path: dist/
+          if-no-files-found: error
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.zip dist/pptransfer dist/SHA256SUMS.txt --title "PP Transfer $GITHUB_REF_NAME" --notes-file CHANGELOG.md

@@ -1,2 +1,3 @@
-# pp-transfer
-Safely move ProPresenter show content between Macs. Guided / advanced / everything modes, checksums, restore points and one-click undo. SwiftUI app + CLI.
+# PP Transfer
+
+Work in progress - full README coming in this release.
