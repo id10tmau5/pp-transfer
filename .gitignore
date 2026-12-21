@@ -1,5 +1,18 @@
-.build/
-dist/
-.swiftpm/
-*.xcodeproj/xcuserdata/
+# =============================================================================
+# File        : .gitignore
+# Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+# Description : Build output and local files kept out of the repository.
+# Author      : Rocky Cooper (id10tmau5)
+# Version     : 1.0.0
+# Created     : 2026-12-21
+# License     : MIT
+# =============================================================================
+/target/
+/dist/
+app/node_modules/
+app/ui/js/
+app/src-tauri/gen/
 .DS_Store
+Thumbs.db
+*.roadie/
+*.roadiesystem

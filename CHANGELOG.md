@@ -1,4 +1,64 @@
+<!--
+=============================================================================
+ File        : CHANGELOG.md
+ Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+ Description : Release history.
+ Author      : Rocky Cooper (id10tmau5)
+ Version     : 1.0.0
+ Created     : 2026-12-21
+ License     : MIT
+=============================================================================
+-->
+
 # Changelog
 
-## 3.0.0 - unreleased
-- Native Swift engine, SwiftUI app and CLI (work in progress).
+## 1.0.0 (2026-12-21)
+
+First release.
+
+### Moving a show
+- Desktop app for macOS and Windows (Rust + Tauri) and the `roadie-pp` command-line tool, sharing one Rust engine.
+- Guided, Advanced and Everything modes, plus a dry-run switch. Nothing is selected by default, and every guided question has a safe "Not sure" answer.
+- Show content, screen and output setup, and app preferences are separate tiers. Machine-specific items are never imported unless chosen.
+- Verified `.roadie` archives, with an optional single-file `.zip` copy. Each archive has a SHA-256 checksum for every file, a tamper-evident seal, a provenance record and logs.
+- Free-space check at the start of every export and import, covering every drive involved, and repeated right before writing.
+- Imports compare the archive with this computer (new, changed, identical or local-only files). Per-item choices: replace, keep, clear and replace, or skip. Optional extra backup copy.
+- Restore point on every import, automatic rollback on error or cancel, recovery of interrupted imports, and an undo that can itself be undone.
+- Partial restore: pick single files, folders or groups (grouped by item, category, folder, change type, drive, dates, file type, size or owner), check them for edits made since the import, undo only those, or copy the originals out for inspection, with optional side-by-side current versions.
+- Time estimates before every export and import. A quick drive speed test is used at first, then learned speeds from real runs.
+- Live progress: an overall bar with elapsed time, speed, time left and finish time, taskbar/Dock progress, and a "Where it's at" panel showing each step, each chosen item and the current file. The command line shows the same.
+- If ProPresenter is opened mid-task, it is frozen and the task paused until you choose: cancel the launch (recommended), or open it anyway after confirming the risks.
+- Check and repair afterwards. Find exactly which files ProPresenter changed, then redo only those, followed by full verification, or redo everything with the same choices. Export repairs are rebuilt beside the old archive and swapped in once verified. Import repairs get their own restore point and undo themselves if verification fails. Also in the CLI as `roadie-pp repair`.
+- Splash screen with a heart-monitor sweep across the logo's pulse line. It runs at least six passes and keeps going until Roadie is ready.
+- Gentle fade-ins between screens. Progress bars pulse while working, turn amber while paused, and go still when finished. All motion is off when the system asks for reduced motion.
+- An **i** next to time estimates explains why safe transfers take longer and how estimates improve.
+- Warnings for any ProPresenter or OS version difference: major, minor, patch or build.
+- Files outside ProPresenter's folders are found and documented, optionally packed, and put back in the matching standard folder or a folder you choose.
+- Show content moves between macOS and Windows in either direction. Windows locations come from Known Folders (never assuming `C:`). Names Windows can't store are flagged on export and skipped on import.
+- Profiles (export, import or pairs) and remembered systems (favorite, trusted, role, wired the same).
+- Dropbox, OneDrive, iCloud, Google Drive, USB and custom destinations, with FAT32 file-size checks.
+
+### Readiness and fleet
+- Read-only readiness checks:
+  - OS and ProPresenter automatic updates
+  - backups (Time Machine or File History; can be skipped per computer)
+  - online-only cloud files
+  - NDI
+  - Planning Center reminder
+  - installed Bibles
+- Screens, graphics and audio are recorded on both computers and compared on import.
+- The fonts the show actually uses are recorded, with precise missing-font warnings. Missing Bibles are flagged.
+- Fleet: `.roadiesystem` snapshots for each computer, with a side-by-side drift comparison and Markdown export. Includes a folder layout report.
+- Rehearsal reminder after imports.
+
+### Experimental (off by default)
+- Update links in ProPresenter files when outside files land somewhere new. The rewrite understands the file format, is round-trip verified, and can be undone.
+- Look inside compressed files: Snappy and LevelDB tables, gzip and zip.
+- Bring user-installed font files along. They're installed for the receiving user only, and the install can be undone.
+- ProPresenter license check (a best guess).
+- Guided Screen Configuration screenshot.
+
+### Platform and tools
+- macOS 11 or later (Apple Silicon and Intel) and Windows 10/11. CI tests on Apple Silicon and Intel Macs, Windows and Linux.
+- `tools/roadie-layout-capture.sh` (macOS) and `tools/roadie-layout-capture.ps1` (Windows): read-only, anonymized folder layout reports.
+- "Signal" brand: app icon, logo and theme.

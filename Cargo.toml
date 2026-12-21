@@ -1,0 +1,37 @@
+# =============================================================================
+# File        : Cargo.toml (workspace)
+# Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+# Description : Cargo workspace: the shared engine (roadie-core), the
+#               command-line tool (roadie-cli -> roadie-pp) and the Tauri app.
+# Author      : Rocky Cooper (id10tmau5)
+# Version     : 1.0.0
+# Created     : 2026-12-21
+# License     : MIT
+# =============================================================================
+
+[workspace]
+resolver = "2"
+members = ["crates/roadie-core", "crates/roadie-cli", "app/src-tauri"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+authors = ["Rocky Cooper (id10tmau5)"]
+repository = "https://github.com/id10tmau5/roadie-for-propresenter"
+rust-version = "1.89"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4", "serde"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+flate2 = "1"
+skrifa = "0.50"
+dirs = "6"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

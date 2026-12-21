@@ -1,0 +1,692 @@
+// =============================================================================
+// File        : export.rs
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Description : Creates a .roadie archive from the chosen items (and any
+//               outside files the user included). Order of work:
+//                 1. Preflight: resolve every file, check the destination,
+//                    and check free space on every drive involved, before
+//                    anything is written.
+//                 2. Free space is checked again right before writing.
+//                 3. Files are copied into a hidden ".partial" folder while
+//                    being hashed, the manifest/checksums/seal/provenance
+//                    are written, everything is re-read and verified, and
+//                    only then is the folder renamed into place.
+//                 4. Optionally a single-file .zip copy (+ .sha256) is made.
+//               A failed or cancelled export leaves nothing behind. The same
+//               writer rebuilds an archive during a repair (see repair.rs):
+//               unchanged files are linked from the old archive, and the
+//               result is swapped in only after it verifies.
+// Author      : Rocky Cooper (id10tmau5)
+// Version     : 1.0.0
+// Created     : 2026-12-21
+// License     : MIT
+// =============================================================================
+
+use crate::advisories::{self, Advisory, Severity};
+use crate::archive::{self, ArchiveKind, ChecksumList, Manifest, ManifestItem, Seal};
+use crate::engine::Engine;
+use crate::error::{bytes, Result, RoadieError};
+use crate::external::{self, ExternalReference};
+use crate::fleet::ShowExtras;
+use crate::guard::{GuardReport, TaskKind};
+use crate::model::{ItemCategory, ItemKey, Locations, Platform, Root};
+use crate::paths::{self, file_kind, FileKind};
+use crate::scan;
+use crate::settings::TransferMode;
+use crate::space::{self, SpaceNeed, SpaceReport};
+use crate::speed;
+use crate::support::{self, Cancel, KeepAwake, Phase, Progress, RunLock, RunLog};
+use crate::system::{self, DestinationInfo};
+use crate::util;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct ExportRequest {
+    pub selection: Vec<ItemKey>,
+    pub destination: PathBuf,
+    pub package_name: Option<String>,
+    pub mode: TransferMode,
+    pub notes: Option<String>,
+    pub also_zip: bool,
+    pub dry_run: bool,
+    /// Every outside reference found; those with `included` are copied.
+    pub external_references: Vec<ExternalReference>,
+    pub extras: Option<ShowExtras>,
+}
+
+impl ExportRequest {
+    pub fn new(selection: Vec<ItemKey>, destination: PathBuf) -> Self {
+        ExportRequest {
+            selection,
+            destination,
+            package_name: None,
+            mode: TransferMode::Advanced,
+            notes: None,
+            also_zip: false,
+            dry_run: false,
+            external_references: vec![],
+            extras: None,
+        }
+    }
+}
+
+/// One file to write into a package.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageFile {
+    pub source: PathBuf,
+    /// Path below payload/ ("docs/Themes/Lower Third.pro").
+    pub payload_path: String,
+    pub size: u64,
+    /// When it was last changed, to notice edits made while copying.
+    pub modified: Option<i64>,
+    /// Repairs only: this file is unchanged, so take it from the existing
+    /// archive (path there, and its checksum) instead of the source.
+    #[serde(skip)]
+    pub reuse: Option<(PathBuf, String)>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportPreflight {
+    pub items: Vec<ManifestItem>,
+    pub files: Vec<PackageFile>,
+    pub skipped: Vec<String>,
+    pub destination: DestinationInfo,
+    pub package_name: String,
+    pub advisories: Vec<Advisory>,
+    pub space: SpaceReport,
+    pub total_bytes: u64,
+    pub largest_file: u64,
+    /// How long the export should take (writing only; scans are done).
+    pub estimate: speed::Estimate,
+}
+
+impl ExportPreflight {
+    pub fn is_blocked(&self) -> bool {
+        advisories::blocker(&self.advisories).is_some() || !self.space.ok()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportResult {
+    pub package: Option<PathBuf>,
+    pub zip: Option<PathBuf>,
+    pub manifest: Option<Manifest>,
+    pub preflight: ExportPreflight,
+    pub log: PathBuf,
+    pub dry_run: bool,
+    /// ProPresenter launches during the export.
+    pub guard: GuardReport,
+    /// Source files that changed while they were being copied.
+    pub changed_during: Vec<String>,
+}
+
+/// Last-modified time in nanoseconds (finest the file system offers), so an
+/// edit within the same second as the copy is still noticed.
+pub(crate) fn mtime(p: &Path) -> Option<i64> {
+    let t = std::fs::symlink_metadata(p).and_then(|m| m.modified()).ok()?;
+    t.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+}
+
+/// "Roadie_<computer>_<date>" (UTC).
+pub fn default_name(computer: &str) -> String {
+    format!("Roadie_{}_{}", util::sanitized_file_name(computer), util::stamp(util::unix_now()))
+}
+
+/// folder/base.ext, or "base 2.ext", "base 3.ext" ... if taken.
+pub fn unique_path(folder: &Path, base: &str, ext: &str) -> PathBuf {
+    let mut candidate = folder.join(format!("{base}.{ext}"));
+    let mut n = 2;
+    while file_kind(&candidate) != FileKind::Missing {
+        candidate = folder.join(format!("{base} {n}.{ext}"));
+        n += 1;
+    }
+    candidate
+}
+
+/// Space a write of `total` bytes needs at `dest` (archive + optional zip).
+pub fn space_needs(dest: &Path, total: u64, also_zip: bool) -> Vec<SpaceNeed> {
+    let mut v = vec![SpaceNeed::new("Export archive", dest, total)];
+    if also_zip {
+        v.push(SpaceNeed::new("Zip copy of the archive", dest, total));
+    }
+    v
+}
+
+/// Current values of a macOS preference domain, via `defaults export`
+/// (includes values cached in memory); falls back to the file on disk.
+fn export_preferences(file_name: &str, fallback: &Path, work: &Path) -> PathBuf {
+    if Platform::current() != Platform::Macos {
+        return fallback.to_path_buf();
+    }
+    let domain = file_name.trim_end_matches(".plist");
+    let dir = work.join(format!("prefs-{}", util::new_id()));
+    let out = dir.join(file_name);
+    let ok = std::fs::create_dir_all(&dir).is_ok()
+        && support::run_tool("/usr/bin/defaults", &["export", domain, &out.to_string_lossy()]).is_ok_and(|o| o.status == 0)
+        && file_kind(&out) == FileKind::File;
+    if ok {
+        out
+    } else {
+        fallback.to_path_buf()
+    }
+}
+
+/// Everything that can be checked without writing anything.
+pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<ExportPreflight> {
+    let loc: &Locations = &engine.locations;
+    let selection = ItemKey::normalize(&req.selection);
+    let externals: Vec<&ExternalReference> = req.external_references.iter().filter(|r| r.included && r.exists).collect();
+    if selection.is_empty() && externals.is_empty() {
+        return Err(RoadieError::NothingSelected);
+    }
+    if let Some(bad) = selection.iter().find(|k| k.root == Root::External) {
+        return Err(RoadieError::UnsafePath(format!("{bad} must be chosen through the outside-files list")));
+    }
+
+    let mut items = Vec::new();
+    let mut files: Vec<PackageFile> = Vec::new();
+    let mut skipped = Vec::new();
+    for key in &selection {
+        let path = loc.path_for(key)?;
+        match file_kind(&path) {
+            FileKind::Missing => return Err(RoadieError::ItemMissing(key.to_string())),
+            FileKind::Link | FileKind::Other => {
+                skipped.push(format!("{key} (link or special file, not followed)"));
+                continue;
+            }
+            _ => {}
+        }
+        if key.root == Root::Prefs {
+            if key.components().len() != 1 || !Locations::is_propresenter_prefs_file(key.name()) {
+                return Err(RoadieError::UnsafePath(format!("{key} isn't a ProPresenter preferences file")));
+            }
+            let source = export_preferences(key.name(), &path, &engine.paths.work());
+            let size = std::fs::metadata(&source).map(|m| m.len()).unwrap_or(0);
+            let modified = crate::platform::unix_time(std::fs::metadata(&source).and_then(|m| m.modified()));
+            files.push(PackageFile { source, payload_path: key.to_string(), size, modified, reuse: None });
+            items.push(ManifestItem { key: key.clone(), category: ItemCategory::Preferences, bytes: size, file_count: 1 });
+            continue;
+        }
+        let w = scan::walk(&path);
+        skipped.extend(w.skipped.iter().map(|s| format!("{key}: {s}")));
+        for f in &w.files {
+            let payload = if f.relative.is_empty() { key.to_string() } else { format!("{key}/{}", f.relative) };
+            paths::validate_relative(&payload)?;
+            files.push(PackageFile { source: f.path.clone(), payload_path: payload, size: f.size, modified: mtime(&f.path), reuse: None });
+        }
+        items.push(ManifestItem {
+            key: key.clone(),
+            category: scan::category_for(key),
+            bytes: w.total_bytes(),
+            file_count: w.files.len() as u64,
+        });
+    }
+
+    // Outside files, grouped by location ("external/movies").
+    let mut groups: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut taken: BTreeSet<String> = files.iter().map(|f| f.payload_path.clone()).collect();
+    for r in externals {
+        let Some(key) = r.key() else {
+            skipped.push(format!("{} (unsupported path)", r.original_path));
+            continue;
+        };
+        let w = scan::walk(Path::new(&r.original_path));
+        skipped.extend(w.skipped.iter().map(|s| format!("{}: {s}", r.original_path)));
+        for f in &w.files {
+            let payload = if f.relative.is_empty() { key.to_string() } else { format!("{key}/{}", f.relative) };
+            if paths::validate_relative(&payload).is_err() || !taken.insert(payload.clone()) {
+                continue;
+            }
+            files.push(PackageFile { source: f.path.clone(), payload_path: payload, size: f.size, modified: mtime(&f.path), reuse: None });
+            let g = groups.entry(r.group_key()).or_default();
+            g.0 += f.size;
+            g.1 += 1;
+        }
+    }
+    for (group, (b, n)) in groups {
+        items.push(ManifestItem { key: ItemKey::parse(&group)?, category: ItemCategory::External, bytes: b, file_count: n });
+    }
+    if files.is_empty() {
+        return Err(RoadieError::ArchiveInvalid("The selected items contain no files.".into()));
+    }
+
+    // Destination
+    let dest = &req.destination;
+    if file_kind(dest) != FileKind::Dir {
+        return Err(RoadieError::DestinationNotWritable(dest.display().to_string()));
+    }
+    if loc.protected().iter().any(|p| paths::is_inside(dest, p)) || paths::is_inside(dest, &engine.paths.root) {
+        return Err(RoadieError::DestinationInsideProPresenter);
+    }
+    let info = system::destination_info(dest);
+    let total: u64 = files.iter().map(|f| f.size).sum();
+    let largest = files.iter().map(|f| f.size).max().unwrap_or(0);
+
+    // Free space on every drive involved, before anything is written.
+    let space = space::check(&space_needs(dest, total, req.also_zip));
+
+    let mut adv = advisories::destination(&info, largest);
+    if let Some(e) = space.error() {
+        adv.push(Advisory::new("destination.space", Severity::Blocker, "Not enough free space", e.to_string(), false));
+    }
+    let cats: BTreeSet<ItemCategory> = items.iter().map(|i| i.category).collect();
+    adv.extend(advisories::categories(&cats, false));
+    if Platform::current() != Platform::Windows {
+        let problems = advisories::windows_name_problems(files.iter().map(|f| f.payload_path.as_str()));
+        adv.extend(advisories::windows_names_on_export(&problems));
+    }
+    let programs: Vec<String> = files
+        .iter()
+        .filter(|f| f.payload_path.starts_with("external/") && crate::validate::looks_like_program(&f.source))
+        .map(|f| f.payload_path.clone())
+        .collect();
+    adv.extend(advisories::program_files(&programs));
+    if !skipped.is_empty() {
+        adv.push(Advisory::new(
+            "export.skipped",
+            Severity::Caution,
+            format!("{} will be skipped", skipped.len()),
+            format!("Links, special files and unsupported names are never copied: {}", crate::error::short_list(&skipped)),
+            false,
+        ));
+    }
+    if req.dry_run {
+        adv.push(advisories::dry_run());
+    }
+    // Time estimate: a quick speed test for drives not seen before (skipped
+    // on a dry run, which writes nothing), then history.
+    let mut by_drive: BTreeMap<PathBuf, u64> = BTreeMap::new();
+    let mut probe: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for f in &files {
+        let parent = f.source.parent().unwrap_or(Path::new("/")).to_path_buf();
+        let title = crate::platform::drive_title(&parent);
+        let rep = probe.entry(title).or_insert(parent).clone();
+        *by_drive.entry(rep).or_default() += f.size;
+    }
+    let reads: Vec<&Path> = by_drive.keys().map(|p| p.as_path()).collect();
+    let store =
+        if req.dry_run { speed::SpeedStore::load(&engine.paths) } else { speed::ensure_measured(&engine.paths, &reads, &[dest.as_path()]) };
+    let sources: Vec<(&Path, u64)> = by_drive.iter().map(|(p, b)| (p.as_path(), *b)).collect();
+    let estimate =
+        speed::estimate_export(&store, &sources, files.len() as u64, Some(dest), req.also_zip, engine.settings.engine.verify_after_write);
+    let package_name =
+        util::sanitized_file_name(&req.package_name.clone().unwrap_or_else(|| default_name(&engine.snapshot().computer_name)));
+    log.info(&format!("Preflight: {} items, {} files, {} -> {}", items.len(), files.len(), bytes(total), dest.display()));
+    Ok(ExportPreflight {
+        items,
+        files,
+        skipped,
+        destination: info,
+        package_name,
+        advisories: adv,
+        space,
+        total_bytes: total,
+        largest_file: largest,
+        estimate,
+    })
+}
+
+/// Runs the export.
+pub fn run(engine: &Engine, req: &ExportRequest, progress: &Progress, cancel: &Cancel) -> Result<ExportResult> {
+    let log = engine.log(if req.dry_run { "export-dryrun" } else { "export" });
+    let result = run_inner(engine, req, &log, progress, cancel);
+    match &result {
+        Ok(r) if r.dry_run => log.info("Dry run complete. Nothing was written."),
+        Ok(r) => log.info(&format!("Export complete: {}", r.package.as_deref().unwrap_or(Path::new("")).display())),
+        Err(e) => log.error(&format!("Export failed: {e}")),
+    }
+    result
+}
+
+fn run_inner(engine: &Engine, req: &ExportRequest, log: &RunLog, progress: &Progress, cancel: &Cancel) -> Result<ExportResult> {
+    engine.preconditions()?;
+    let _lock = RunLock::acquire(&engine.paths.lock_file())?;
+    let _awake = KeepAwake::start();
+
+    progress.begin(Phase::Preflight, 0, 0);
+    let pf = preflight(engine, req, log)?;
+    if let Some(b) = advisories::blocker(&pf.advisories) {
+        return Err(match pf.space.error() {
+            Some(e) => e,
+            None => RoadieError::Unsupported(format!("{}. {}", b.title, b.detail)),
+        });
+    }
+    for a in &pf.advisories {
+        log.info(&format!("Advisory [{}] {}", a.severity.title(), a.title));
+    }
+    progress.finish_phase();
+
+    if req.dry_run {
+        for f in &pf.files {
+            log.info(&format!("[dry run] would export {}", f.payload_path));
+        }
+        return Ok(ExportResult {
+            package: None,
+            zip: None,
+            manifest: None,
+            preflight: pf,
+            log: log.path().to_path_buf(),
+            dry_run: true,
+            guard: GuardReport::default(),
+            changed_during: vec![],
+        });
+    }
+
+    // Check again right before writing, in case space shrank meanwhile.
+    space::require(&space_needs(&req.destination, pf.total_bytes, req.also_zip))?;
+    progress.set_plan(pf.estimate.plan());
+    let guard = engine.guard(TaskKind::Export, cancel, log);
+
+    let external = if req.external_references.is_empty() { None } else { Some(req.external_references.clone()) };
+    let opts = PackageOptions {
+        kind: ArchiveKind::Export,
+        name: &pf.package_name,
+        folder: &req.destination,
+        mode: mode_name(req.mode),
+        notes: req.notes.clone(),
+        external,
+        extras: req.extras.clone(),
+        replace: None,
+    };
+    let (package, manifest) = write_package(engine, &pf.files, &pf.items, &pf.skipped, &opts, log, progress, cancel)?;
+
+    if let Some(first) = pf.files.first() {
+        speed::learn_export(&engine.paths, &first.source, &req.destination, &progress.stats(), pf.files.len() as u64);
+    }
+    let zip = if req.also_zip {
+        let z = zip_package(&package, &req.destination, &pf.package_name, progress, cancel)?;
+        log.info(&format!("Zip copy: {}", z.display()));
+        progress.finish_phase();
+        Some(z)
+    } else {
+        None
+    };
+    // Anything edited while it was being copied may be half old, half new.
+    let changed_during: Vec<String> = pf
+        .files
+        .iter()
+        .filter(|f| std::fs::metadata(&f.source).map(|m| m.len()).ok() != Some(f.size) || mtime(&f.source) != f.modified)
+        .map(|f| f.payload_path.clone())
+        .collect();
+    if !changed_during.is_empty() {
+        log.warn(&format!("Changed while being copied (check and repair recommended): {}", changed_during.join(", ")));
+    }
+    let guard = guard.map(|g| g.report()).unwrap_or_default();
+    Ok(ExportResult {
+        package: Some(package),
+        zip,
+        manifest: Some(manifest),
+        preflight: pf,
+        log: log.path().to_path_buf(),
+        dry_run: false,
+        guard,
+        changed_during,
+    })
+}
+
+pub fn mode_name(m: TransferMode) -> String {
+    match m {
+        TransferMode::Basic => "basic",
+        TransferMode::Advanced => "advanced",
+        TransferMode::Everything => "everything",
+    }
+    .into()
+}
+
+pub struct PackageOptions<'a> {
+    pub kind: ArchiveKind,
+    pub name: &'a str,
+    pub folder: &'a Path,
+    pub mode: String,
+    pub notes: Option<String>,
+    pub external: Option<Vec<ExternalReference>>,
+    pub extras: Option<ShowExtras>,
+    /// Repairs only: the archive this one replaces (same name, swapped in at the end).
+    pub replace: Option<&'a Path>,
+}
+
+/// Writes a complete, verified package (exports and pre-import backups).
+#[allow(clippy::too_many_arguments)]
+pub fn write_package(
+    engine: &Engine,
+    files: &[PackageFile],
+    items: &[ManifestItem],
+    skipped: &[String],
+    o: &PackageOptions,
+    log: &RunLog,
+    progress: &Progress,
+    cancel: &Cancel,
+) -> Result<(PathBuf, Manifest)> {
+    let final_path = match o.replace {
+        Some(p) => p.to_path_buf(),
+        None => unique_path(o.folder, o.name, archive::EXTENSION),
+    };
+    let final_name = final_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let partial = o.folder.join(format!(".{final_name}.partial-{}", &util::new_id()[..8]));
+    std::fs::create_dir(&partial).map_err(|e| RoadieError::DestinationNotWritable(format!("{} ({e})", o.folder.display())))?;
+    let result = (|| -> Result<Manifest> {
+        let payload = partial.join(archive::PAYLOAD);
+        let total: u64 = files.iter().map(|f| f.size).sum();
+        progress.begin(Phase::Copying, files.len() as u64, total);
+        let mut sums = BTreeMap::new();
+        for f in files {
+            cancel.check()?;
+            let dest = paths::safe_destination(&payload, &f.payload_path)?;
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(RoadieError::from)?;
+            }
+            progress.set_item(&f.payload_path);
+            let digest = match &f.reuse {
+                // Unchanged: a hard link to the old archive's copy (instant), or a
+                // plain copy where the drive can't link. Both are re-verified below.
+                Some((old, sha)) => {
+                    if std::fs::hard_link(old, &dest).is_ok() {
+                        progress.add_bytes(f.size);
+                        sha.clone()
+                    } else {
+                        support::copy_hashing(old, &dest, progress, cancel)?.0
+                    }
+                }
+                None => support::copy_hashing(&f.source, &dest, progress, cancel)?.0,
+            };
+            sums.insert(format!("{}/{}", archive::PAYLOAD, f.payload_path), digest);
+            progress.advance(1, &f.payload_path);
+        }
+        progress.finish_phase();
+
+        progress.begin(Phase::Finalizing, 0, 0);
+        let checksum_text = ChecksumList { entries: sums.clone() }.render();
+        util::write_atomic(&partial.join(archive::CHECKSUMS), checksum_text.as_bytes())?;
+        let mut source = engine.snapshot().clone();
+        if !engine.settings.engine.include_hardware_id {
+            source.hardware_id.clear();
+        }
+        if !engine.settings.engine.include_font_inventory {
+            source.font_families.clear();
+        }
+        let mut sorted_items = items.to_vec();
+        sorted_items.sort_by(|a, b| a.key.cmp(&b.key));
+        let manifest = Manifest {
+            format_version: archive::FORMAT_VERSION,
+            kind: o.kind,
+            id: util::new_id(),
+            created_at: util::now_rfc3339(),
+            tool_name: crate::NAME.into(),
+            tool_version: crate::VERSION.into(),
+            mode: o.mode.clone(),
+            notes: o.notes.clone(),
+            source,
+            items: sorted_items,
+            total_bytes: total,
+            total_files: files.len() as u64,
+            skipped: skipped.to_vec(),
+            external_references: o.external.clone(),
+            extras: o.extras.clone(),
+        };
+        let manifest_data = serde_json::to_vec_pretty(&manifest)?;
+        util::write_atomic(&partial.join(archive::MANIFEST), &manifest_data)?;
+        let seal = Seal {
+            format_version: archive::FORMAT_VERSION,
+            manifest_sha256: support::sha256_bytes(&manifest_data),
+            checksums_sha256: support::sha256_bytes(checksum_text.as_bytes()),
+            created_at: manifest.created_at.clone(),
+        };
+        util::write_atomic(&partial.join(archive::SEAL), &serde_json::to_vec_pretty(&seal)?)?;
+        util::write_atomic(&partial.join(archive::PROVENANCE), archive::provenance(&manifest).as_bytes())?;
+        if let Some(ext) = o.external.as_ref().filter(|e| !e.is_empty()) {
+            util::write_atomic(&partial.join(archive::EXTERNAL_REPORT), external::report(ext).as_bytes())?;
+        }
+        if let Some(hw) = o.extras.as_ref().and_then(|x| x.hardware.as_ref()) {
+            util::write_atomic(&partial.join(archive::HARDWARE_REPORT), hw.render().as_bytes())?;
+        }
+        progress.finish_phase();
+
+        if engine.settings.engine.verify_after_write {
+            progress.begin(Phase::Verifying, sums.len() as u64, total);
+            let mut bad = Vec::new();
+            for (path, expected) in &sums {
+                cancel.check()?;
+                let full = paths::join_rel(&partial, path);
+                progress.set_item(path);
+                if &support::sha256_file_progress(&full, progress, cancel)? != expected {
+                    bad.push(path.clone());
+                }
+                progress.advance(1, path);
+            }
+            if !bad.is_empty() {
+                return Err(RoadieError::ChecksumMismatch(bad));
+            }
+            progress.finish_phase();
+            log.info(&format!("Verified {} files after writing.", sums.len()));
+        }
+        log.info(&format!("Wrote {} files ({}) as {final_name}", files.len(), bytes(total)));
+        let logs = partial.join(archive::LOGS);
+        std::fs::create_dir_all(&logs).map_err(RoadieError::from)?;
+        let kind = if o.kind == ArchiveKind::Export { "export" } else { "backup" };
+        let _ = std::fs::copy(log.path(), logs.join(format!("{kind}.log")));
+        Ok(manifest)
+    })();
+    match result {
+        Ok(m) if o.replace.is_some() => {
+            // Swap: old aside, new in, then remove the old one. If the swap
+            // fails, the old archive goes back exactly as it was.
+            let aside = o.folder.join(format!(".{final_name}.old-{}", &util::new_id()[..8]));
+            std::fs::rename(&final_path, &aside).map_err(|e| {
+                let _ = std::fs::remove_dir_all(&partial);
+                RoadieError::Io(format!("Couldn't replace \"{}\": {e}", final_path.display()))
+            })?;
+            if let Err(e) = std::fs::rename(&partial, &final_path) {
+                let _ = std::fs::rename(&aside, &final_path);
+                let _ = std::fs::remove_dir_all(&partial);
+                return Err(RoadieError::Io(format!("Couldn't replace \"{}\": {e}", final_path.display())));
+            }
+            if let Err(e) = std::fs::remove_dir_all(&aside) {
+                log.warn(&format!("The old copy {} couldn't be removed ({e}); it's safe to delete.", aside.display()));
+            }
+            Ok((final_path, m))
+        }
+        Ok(m) => {
+            std::fs::rename(&partial, &final_path).map_err(|e| {
+                let _ = std::fs::remove_dir_all(&partial);
+                RoadieError::Io(format!("Couldn't finish \"{}\": {e}", final_path.display()))
+            })?;
+            Ok((final_path, m))
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&partial);
+            Err(e)
+        }
+    }
+}
+
+/// Single-file .zip copy of a package plus a .sha256 next to it. Media is
+/// stored (already compressed); everything else is deflated.
+pub fn zip_package(package: &Path, folder: &Path, base: &str, progress: &Progress, cancel: &Cancel) -> Result<PathBuf> {
+    let target = unique_path(folder, base, "zip");
+    let partial = folder.join(format!(".{}.partial-{}", target.file_name().unwrap_or_default().to_string_lossy(), &util::new_id()[..8]));
+    let top = package.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let result = (|| -> Result<()> {
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&partial).map_err(RoadieError::from)?;
+        let mut zip = zip::ZipWriter::new(std::io::BufWriter::new(file));
+        let w = scan::walk(package);
+        if !w.skipped.is_empty() {
+            return Err(RoadieError::ForbiddenFileType(format!("link in the archive: {}", w.skipped.join(", "))));
+        }
+        let all = walk_all(package);
+        progress.begin(Phase::Compressing, all.len() as u64, all.iter().map(|f| f.size).sum());
+        for f in all {
+            cancel.check()?;
+            let name = format!("{top}/{}", f.relative);
+            let stored = external::skip_extension(&f.path);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(if stored { zip::CompressionMethod::Stored } else { zip::CompressionMethod::Deflated })
+                .unix_permissions(0o644)
+                .large_file(f.size >= u32::MAX as u64);
+            zip.start_file(name.as_str(), opts).map_err(|e| RoadieError::Io(format!("zip: {e}")))?;
+            let mut src = std::fs::File::open(&f.path).map_err(RoadieError::from)?;
+            // In chunks, so big media files move the bar (and can be cancelled) as they go.
+            let mut buf = vec![0u8; 1 << 20];
+            progress.set_item(&f.relative);
+            loop {
+                cancel.check()?;
+                let n = std::io::Read::read(&mut src, &mut buf).map_err(RoadieError::from)?;
+                if n == 0 {
+                    break;
+                }
+                std::io::Write::write_all(&mut zip, &buf[..n]).map_err(RoadieError::from)?;
+                progress.add_bytes(n as u64);
+            }
+            progress.advance(1, &f.relative);
+        }
+        let mut inner = zip.finish().map_err(|e| RoadieError::Io(format!("zip: {e}")))?;
+        inner.flush().map_err(RoadieError::from)?;
+        inner.get_ref().sync_all().map_err(RoadieError::from)?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&partial);
+        return Err(e);
+    }
+    let size = std::fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
+    progress.begin(Phase::Finalizing, 1, size);
+    progress.set_item("Checksumming the .zip copy");
+    let digest = support::sha256_file_progress(&partial, progress, cancel)?;
+    progress.advance(1, "Checksumming the .zip copy");
+    std::fs::rename(&partial, &target).map_err(RoadieError::from)?;
+    let name = target.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    util::write_atomic(&PathBuf::from(format!("{}.sha256", target.display())), format!("{digest}  {name}\n").as_bytes())?;
+    Ok(target)
+}
+
+/// Every file in a package, including names `scan::walk` ignores (a
+/// package's own files are all Roadie's, nothing to skip).
+fn walk_all(root: &Path) -> Vec<scan::WalkedFile> {
+    fn visit(p: &Path, rel: &str, out: &mut Vec<scan::WalkedFile>) {
+        match file_kind(p) {
+            FileKind::File => out.push(scan::WalkedFile {
+                path: p.to_path_buf(),
+                relative: rel.into(),
+                size: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+            }),
+            FileKind::Dir => {
+                let mut names: Vec<String> =
+                    std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+                names.sort();
+                for n in names {
+                    let r = if rel.is_empty() { n.clone() } else { format!("{rel}/{n}") };
+                    visit(&p.join(&n), &r, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    visit(root, "", &mut out);
+    out
+}

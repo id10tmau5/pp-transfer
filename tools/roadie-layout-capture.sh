@@ -1,0 +1,502 @@
+#!/bin/bash
+# =============================================================================
+# Name:        roadie-layout-capture.sh
+# Description: Read-only, privacy-safe snapshot of how ProPresenter 7 lays out
+#              its files on this Mac. The report helps "Roadie for
+#              ProPresenter" learn real-world folder layouts. Nothing on the
+#              Mac is changed. The result is a single .zip on the Desktop.
+# Author:      Rocky Cooper (id10tmau5)
+# Version:     1.0.0
+# Created:     2026-12-20
+# License:     MIT
+# Usage:       bash roadie-layout-capture.sh [--names] [--no-zip] [--help]
+# Requires:    Stock macOS (Bash 3.2 is fine). No admin rights needed.
+# =============================================================================
+#
+# What is captured (all read-only):
+#   - macOS / hardware basics, ProPresenter app versions
+#   - Folder tree of the ProPresenter data, support and cache folders, with
+#     per-folder file counts, sizes and file-extension counts
+#   - File *format* fingerprints (first bytes), never file contents
+#   - Where linked media lives (root folders only, e.g. /Volumes/<volume-1>)
+#   - Preference *key names* (values only for update-related on/off settings)
+#   - Update, Time Machine, Dropbox "online-only", display/audio and NDI status
+#
+# What is NOT captured:
+#   - No presentation text, lyrics, notes, media or file contents
+#   - No user-named folders/files by default (they become tokens like dir-007);
+#     pass --names to include real folder names if you are comfortable with it
+#   - No serial numbers, license values, account names or passwords
+# =============================================================================
+
+set -u
+
+# --- Safety: prefer Apple's own tools on macOS -------------------------------
+if [ "$(uname -s)" = "Darwin" ]; then
+    PATH="/usr/bin:/bin:/usr/sbin:/sbin:/usr/libexec:$PATH"
+    export PATH
+fi
+export LC_ALL=C
+
+SCRIPT_VERSION="1.0.0"
+TAB="$(printf '\t')"
+exec 3>&2   # fd 3 = the terminal, for progress lines
+SHOW_NAMES=0
+MAKE_ZIP=1
+MAX_DEPTH=7
+
+# -----------------------------------------------------------------------------
+# usage: print help text
+# -----------------------------------------------------------------------------
+usage() {
+    cat <<'EOF'
+roadie-layout-capture.sh - read-only ProPresenter layout snapshot
+
+  bash roadie-layout-capture.sh            anonymized report + zip on Desktop
+  bash roadie-layout-capture.sh --names    keep real folder names
+  bash roadie-layout-capture.sh --no-zip   leave the report folder unzipped
+
+Nothing on this Mac is changed. Review the report before sharing it.
+EOF
+}
+
+# -----------------------------------------------------------------------------
+# parse_args: read command-line flags
+# -----------------------------------------------------------------------------
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --names)  SHOW_NAMES=1 ;;
+            --no-zip) MAKE_ZIP=0 ;;
+            -h|--help) usage; exit 0 ;;
+            *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+        esac
+        shift
+    done
+}
+
+# -----------------------------------------------------------------------------
+# say: progress line to the terminal (stderr, so reports stay clean)
+# -----------------------------------------------------------------------------
+say() { printf '  • %s\n' "$*" >&3; }
+
+# -----------------------------------------------------------------------------
+# section: start a titled section in the current report file
+# -----------------------------------------------------------------------------
+section() { printf '\n## %s\n\n' "$1"; }
+
+# -----------------------------------------------------------------------------
+# short_hash: stable 8-character token for a string (used to anonymize)
+# -----------------------------------------------------------------------------
+short_hash() { printf '%s' "$1" | shasum -a 256 2>/dev/null | cut -c1-8; }
+
+# -----------------------------------------------------------------------------
+# detect_stat: pick BSD (macOS) or GNU (Linux test runs) stat syntax
+# -----------------------------------------------------------------------------
+STAT_STYLE=""
+detect_stat() {
+    if stat -f '%z' / >/dev/null 2>&1 && [ "$(uname -s)" = "Darwin" ]; then
+        STAT_STYLE="bsd"
+    else
+        STAT_STYLE="gnu"
+    fi
+}
+
+# -----------------------------------------------------------------------------
+# list_files_with_sizes: "size<TAB>relative path" for every file under a root
+#   $1 = root folder. Symlinks are listed as files of size 0, never followed.
+# -----------------------------------------------------------------------------
+list_files_with_sizes() {
+    local root="$1"
+    ( cd "$root" 2>/dev/null || exit 0
+      if [ "$STAT_STYLE" = "bsd" ]; then
+          find . \( -type f -o -type l \) -print0 2>/dev/null \
+              | xargs -0 stat -f "%z${TAB}%N" 2>/dev/null
+      else
+          find . \( -type f -o -type l \) -print0 2>/dev/null \
+              | xargs -0 stat -c "%s${TAB}%n" 2>/dev/null
+      fi
+    ) | sed "s#${TAB}\\./#${TAB}#"
+}
+
+# -----------------------------------------------------------------------------
+# list_dirs: relative paths of every folder under a root (depth-limited)
+# -----------------------------------------------------------------------------
+list_dirs() {
+    ( cd "$1" 2>/dev/null || exit 0
+      find . -maxdepth "$MAX_DEPTH" -type d 2>/dev/null ) | sed 's#^\./##; s#^\.$##' | sed '/^$/d'
+}
+
+# -----------------------------------------------------------------------------
+# magic_of: classify a file by its first bytes (no content is reported)
+# -----------------------------------------------------------------------------
+magic_of() {
+    local f="$1" hex
+    hex="$(head -c 16 "$f" 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n')"
+    case "$hex" in
+        "")              echo "empty" ;;
+        1f8b*)           echo "gzip" ;;
+        504b0304*|504b0506*) echo "zip" ;;
+        62706c697374*)   echo "binary-plist" ;;
+        53514c69746520666f726d6174*) echo "sqlite" ;;
+        3c3f786d6c*)     echo "xml" ;;
+        7b*|5b*)         echo "json-or-text" ;;
+        28b52ffd*)       echo "zstd" ;;
+        fd377a585a00*)   echo "xz" ;;
+        425a68*)         echo "bzip2" ;;
+        ff4f4646*|ffd8ff*) echo "jpeg" ;;
+        89504e47*)       echo "png" ;;
+        25504446*)       echo "pdf" ;;
+        cafebabe*|cffaedfe*|cefaedfe*) echo "MACH-O-PROGRAM" ;;
+        2321*)           echo "SCRIPT(#!)" ;;
+        0a*|12*|1a*|22*|08*|10*|18*|20*|28*|2a*|32*|3a*|42*|4a*)
+                         echo "protobuf-like ($(printf '%s' "$hex" | cut -c1-8))" ;;
+        *)               echo "other ($(printf '%s' "$hex" | cut -c1-8))" ;;
+    esac
+}
+
+# -----------------------------------------------------------------------------
+# is_media_ext: true when an extension is a media/font type we never inspect
+# -----------------------------------------------------------------------------
+is_media_ext() {
+    case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+        mov|mp4|m4v|avi|mkv|mpg|mpeg|webm|mxf|hevc|mp3|m4a|wav|aif|aiff|aac|flac|ogg|\
+        jpg|jpeg|png|gif|tif|tiff|heic|bmp|psd|webp|svg|ttf|otf|ttc|dfont|woff|woff2)
+            return 0 ;;
+    esac
+    return 1
+}
+
+# -----------------------------------------------------------------------------
+# tree_report: folder tree with counts, sizes and extension histograms
+#   $1 = root, $2 = label, $3 = names policy ("anon" or "keep")
+#   Real names are kept for structural/app-made names; others become tokens.
+# -----------------------------------------------------------------------------
+tree_report() {
+    local root="$1" label="$2" policy="$3"
+    [ -d "$root" ] || { echo "_(not present)_"; return; }
+    { list_dirs "$root" | sed "s/^/D${TAB}/"
+      list_files_with_sizes "$root" | sed "s/^/F${TAB}/"
+    } | awk -F'\t' -v policy="$policy" -v showNames="$SHOW_NAMES" -v maxd="$MAX_DEPTH" -v label="$label" '
+    function safe(name, depth, parent,    lname) {
+        if (showNames == 1 || policy == "keep") {
+            if (name ~ /^[A-Za-z0-9._ -]+$/ && length(name) <= 60) return name
+        }
+        lname = tolower(name)
+        if (lname ~ /^(libraries|library|playlists|themes|media|assets|configuration|props|workspace|stage|masks|looks|macros|timers|messages|audio|screens|presets|templates|bibles|imports|thumbnails|cache|caches|default|support files|labels|keymaps|sync|backups|logs|plugins|resources|fonts|archive|groups|layouts|presentations|cues)$/) return name
+        if (name ~ /^[0-9A-F-]{36}$/) return "<uuid>"
+        if (name ~ /^[0-9]+$/) return "<number>"
+        if (!(parent SUBSEP name in tok)) { n[parent]++; tok[parent SUBSEP name] = sprintf("dir-%03d", n[parent]) }
+        return tok[parent SUBSEP name]
+    }
+    function disp(path,    k, i, parts, out, par) {
+        if (path == "") return "."
+        k = split(path, parts, "/"); out = ""; par = ""
+        for (i = 1; i <= k; i++) { out = out (i > 1 ? "/" : "") safe(parts[i], i, par); par = par "/" parts[i] }
+        return out
+    }
+    function ext(f,    b) {
+        b = f; sub(/.*\//, "", b)
+        if (b !~ /\./ || b ~ /^\.[^.]*$/) return "(none)"
+        sub(/.*\./, "", b); b = tolower(b)
+        if (length(b) > 12 || b !~ /^[a-z0-9_-]+$/) return "(odd)"
+        return b
+    }
+    $1 == "D" { dirs[$2] = 1; next }
+    $1 == "F" {
+        sz = $2 + 0; p = $3; d = p; if (d ~ /\//) sub(/\/[^\/]*$/, "", d); else d = ""
+        cnt[d]++; bytes[d] += sz; e = ext(p); hist[d, e]++; exts[d] = exts[d] (index(" " exts[d] " ", " " e " ") ? "" : " " e)
+        tot++; totb += sz; dirs[d] = 1; next
+    }
+    END {
+        printf "Root: %s — %d files, %.1f MB\n\n", label, tot, totb / 1048576
+        printf "| Folder | Files | MB | Extensions |\n|---|---:|---:|---|\n"
+        m = 0; for (d in dirs) list[++m] = d
+        for (i = 2; i <= m; i++) { v = list[i]; j = i - 1; while (j > 0 && list[j] > v) { list[j + 1] = list[j]; j-- } list[j + 1] = v }
+        for (i = 1; i <= m; i++) {
+            d = list[i]; ex = ""; k = split(exts[d], es, " ")
+            for (j = 1; j <= k; j++) if (es[j] != "") ex = ex (ex == "" ? "" : ", ") es[j] "×" hist[d, es[j]]
+            printf "| %s | %d | %.1f | %s |\n", disp(d), cnt[d], bytes[d] / 1048576, ex
+        }
+    }'
+}
+
+# -----------------------------------------------------------------------------
+# fingerprint_report: format fingerprints for app-made files (config/support)
+#   Lists safe-looking file names; user-named files become file-NNN.ext.
+# -----------------------------------------------------------------------------
+fingerprint_report() {
+    local root="$1" n=0 rel name shown f
+    [ -d "$root" ] || { echo "_(not present)_"; return; }
+    echo "| File | Bytes | Format |"
+    echo "|---|---:|---|"
+    list_files_with_sizes "$root" | sort -t "$TAB" -k2 | head -n 400 | \
+    while IFS="$TAB" read -r size rel; do
+        name="${rel##*/}"
+        ext="${name##*.}"; [ "$ext" = "$name" ] && ext=""
+        if is_media_ext "$ext"; then continue; fi
+        n=$((n + 1))
+        if [ "$SHOW_NAMES" -eq 1 ] || printf '%s' "$name" | grep -Eq '^[A-Za-z0-9._-]{1,40}$'; then
+            shown="$name"
+        else
+            shown="file-$(short_hash "$rel")${ext:+.$ext}"
+        fi
+        f="$root/$rel"
+        if [ -L "$f" ]; then
+            printf '| %s | %s | symlink |\n' "$shown" "$size"
+        else
+            printf '| %s | %s | %s |\n' "$shown" "$size" "$(magic_of "$f")"
+        fi
+    done
+}
+
+# -----------------------------------------------------------------------------
+# format_census: per-extension format counts for content files (sampled)
+# -----------------------------------------------------------------------------
+format_census() {
+    local root="$1"
+    [ -d "$root" ] || { echo "_(not present)_"; return; }
+    list_files_with_sizes "$root" | while IFS="$TAB" read -r size rel; do
+        name="${rel##*/}"; ext="${name##*.}"; [ "$ext" = "$name" ] && ext="(none)"
+        is_media_ext "$ext" && continue
+        printf '%s\t%s\n' "$(printf '%s' "$ext" | tr '[:upper:]' '[:lower:]')" "$root/$rel"
+    done | awk -F'\t' '{ if (++seen[$1] <= 25) print }' | \
+    while IFS="$TAB" read -r ext f; do
+        printf '%s|%s\n' "$ext" "$(magic_of "$f" | sed 's/ (.*//')"
+    done | sort | uniq -c | awk '{ c = $1; sub(/^ *[0-9]+ /, ""); split($0, a, "|"); printf "- .%s → %s × %d (sampled)\n", a[1], a[2], c }'
+}
+
+# -----------------------------------------------------------------------------
+# link_roots_report: where linked files live (root folders + counts only)
+# -----------------------------------------------------------------------------
+link_roots_report() {
+    local me tmp; me="$(id -un)"; tmp="$WORK/.links"
+    : > "$tmp"
+    for root in "$DOCS" "$SUPPORT"; do
+        [ -d "$root" ] || continue
+        list_files_with_sizes "$root" | while IFS="$TAB" read -r size rel; do
+            name="${rel##*/}"; ext="${name##*.}"
+            is_media_ext "$ext" && continue
+            case "$rel" in Media/*) continue ;; esac
+            [ "$size" -gt 67108864 ] 2>/dev/null && continue
+            grep -a -o -h 'file://[^[:cntrl:]"<>]*' "$root/$rel" 2>/dev/null
+        done >> "$tmp"
+    done
+    local total; total="$(sort -u "$tmp" | wc -l | tr -d ' ')"
+    echo "Distinct file:// links found in non-media ProPresenter files: $total"
+    echo
+    [ "$total" -eq 0 ] && return
+    echo "| Root | Links | Exist on this Mac |"
+    echo "|---|---:|---:|"
+    sort -u "$tmp" | sed 's#^file://##; s#%20# #g' | while IFS= read -r p; do
+        local r ex=0
+        [ -e "$p" ] && ex=1
+        case "$p" in
+            /Users/"$me"/*) r="/Users/<this user>/$(printf '%s' "${p#/Users/"$me"/}" | cut -d/ -f1)" ;;
+            /Users/*)       r="/Users/<other user>" ;;
+            /Volumes/*)     r="/Volumes/<volume-$(short_hash "$(printf '%s' "$p" | cut -d/ -f3)" | cut -c1-4)>" ;;
+            *)              r="/$(printf '%s' "$p" | cut -d/ -f2)" ;;
+        esac
+        printf '%s\t%s\n' "$r" "$ex"
+    done | awk -F'\t' '{ n[$1]++; e[$1] += $2 } END { for (r in n) printf "| %s | %d | %d |\n", r, n[r], e[r] }' | sort
+}
+
+# -----------------------------------------------------------------------------
+# plist_keys: key names of a plist (+ values for whitelisted update keys)
+# -----------------------------------------------------------------------------
+plist_keys() {
+    local f="$1"
+    plutil -p "$f" 2>/dev/null | awk '
+        /^  "[^"]*" =>/ {
+            line = $0; key = line; sub(/^  "/, "", key); sub(/" =>.*/, "", key)
+            val = line; sub(/.*=> /, "", val)
+            shown = (key ~ /^[A-Za-z0-9._-]{1,60}$/) ? key : "<key>"
+            if (tolower(key) ~ /(update|sparkle|^su[a-z])/ && val ~ /^(0|1|true|false|[0-9]+)$/) printf "- %s = %s\n", shown, val
+            else if (tolower(key) ~ /(licen|regist|serial|activat|seat|product.?key)/) printf "- %s (license-related; value not recorded)\n", shown
+            else printf "- %s\n", shown
+        }'
+}
+
+# -----------------------------------------------------------------------------
+# find_propresenter_apps: installed ProPresenter apps and their versions
+# -----------------------------------------------------------------------------
+find_propresenter_apps() {
+    local app info
+    for app in /Applications/ProPresenter*.app "$HOME"/Applications/ProPresenter*.app; do
+        [ -d "$app" ] || continue
+        info="$app/Contents/Info.plist"
+        printf -- '- %s — version %s, build %s, id %s, arch: %s\n' "${app##*/}" \
+            "$(defaults read "$info" CFBundleShortVersionString 2>/dev/null || echo '?')" \
+            "$(defaults read "$info" CFBundleVersion 2>/dev/null || echo '?')" \
+            "$(defaults read "$info" CFBundleIdentifier 2>/dev/null || echo '?')" \
+            "$(lipo -archs "$app/Contents/MacOS/$(defaults read "$info" CFBundleExecutable 2>/dev/null)" 2>/dev/null || echo '?')"
+    done
+}
+
+# -----------------------------------------------------------------------------
+# system_section: macOS / hardware basics (no serials, no names)
+# -----------------------------------------------------------------------------
+system_section() {
+    section "System"
+    echo "- macOS: $(sw_vers -productVersion 2>/dev/null) ($(sw_vers -buildVersion 2>/dev/null))"
+    echo "- CPU architecture: $(uname -m)  (arm64 = Apple Silicon, x86_64 = Intel)"
+    echo "- Model: $(sysctl -n hw.model 2>/dev/null)"
+    echo "- Rosetta translated shell: $(sysctl -n sysctl.proc_translated 2>/dev/null || echo n/a)"
+    echo "- Computer token: $(short_hash "$(scutil --get ComputerName 2>/dev/null)") (anonymized)"
+    echo "- ProPresenter running now: $(pgrep -x ProPresenter >/dev/null 2>&1 && echo yes || echo no)"
+    echo "- Installed font families: $(system_profiler SPFontsDataType 2>/dev/null | grep -c 'Family:' | tr -d ' ')"
+    section "ProPresenter apps"
+    find_propresenter_apps
+}
+
+# -----------------------------------------------------------------------------
+# updates_section: auto-update settings (macOS + ProPresenter), read-only
+# -----------------------------------------------------------------------------
+updates_section() {
+    section "Automatic updates (read-only)"
+    local k
+    for k in AutomaticCheckEnabled AutomaticDownload AutomaticallyInstallMacOSUpdates CriticalUpdateInstall ConfigDataInstall; do
+        echo "- macOS $k = $(defaults read /Library/Preferences/com.apple.SoftwareUpdate "$k" 2>/dev/null || echo '(not set)')"
+    done
+    echo "- macOS App Store AutoUpdate = $(defaults read /Library/Preferences/com.apple.commerce AutoUpdate 2>/dev/null || echo '(not set)')"
+    if [ -e "/Library/Managed Preferences/com.apple.SoftwareUpdate.plist" ]; then
+        echo "- macOS update settings are MANAGED by a profile (MDM)"
+    fi
+}
+
+# -----------------------------------------------------------------------------
+# backups_section: Time Machine status (no destination names)
+# -----------------------------------------------------------------------------
+backups_section() {
+    section "Time Machine (read-only)"
+    local out
+    out="$(tmutil destinationinfo 2>&1)"
+    echo "- Destinations configured: $(printf '%s\n' "$out" | grep -c '^Kind' | tr -d ' ')"
+    printf '%s\n' "$out" | grep '^Kind' | sed 's/^/  - /'
+    echo "- AutoBackup = $(defaults read /Library/Preferences/com.apple.TimeMachine AutoBackup 2>/dev/null || echo '(unknown)')"
+    out="$(tmutil latestbackup 2>&1)"
+    echo "- Latest backup timestamp: $(printf '%s' "$out" | grep -Eo '[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{6}' | tail -1)"
+    printf '%s' "$out" | grep -qi 'full disk access' && echo "  (Terminal lacks Full Disk Access; latest backup unreadable — that is fine)"
+}
+
+# -----------------------------------------------------------------------------
+# cloud_section: cloud folders + Dropbox online-only (dataless) file counts
+# -----------------------------------------------------------------------------
+cloud_section() {
+    section "Cloud storage (read-only)"
+    local d prov total dl
+    for d in "$HOME"/Library/CloudStorage/* "$HOME"/Dropbox; do
+        [ -d "$d" ] || continue
+        prov="${d##*/}"; prov="${prov%%-*}"
+        total="$(find "$d" -maxdepth 3 -type f 2>/dev/null | head -n 20000 | wc -l | tr -d ' ')"
+        dl="$(find "$d" -maxdepth 3 -type f -flags +dataless 2>/dev/null | head -n 20000 | wc -l | tr -d ' ')"
+        echo "- $prov: $total files checked (top 3 levels), $dl online-only (not downloaded)"
+    done
+}
+
+# -----------------------------------------------------------------------------
+# hardware_section: displays/audio (serials removed), NDI/PCO presence
+# -----------------------------------------------------------------------------
+hardware_section() {
+    section "Displays"
+    system_profiler SPDisplaysDataType 2>/dev/null | grep -Ei 'chipset|resolution|refresh|main display|mirror|online|connection type|display type|ui looks|^ {8}[^ ].*:$' \
+        | grep -Evi 'serial|vendor id|device id|product id' | sed 's/^ *//; s/^/- /'
+    section "Audio devices"
+    system_profiler SPAudioDataType 2>/dev/null | grep -E '^ {8}[^ ].*:$|Transport|Default (Output|Input) Device|Output Channels|Input Channels' \
+        | sed 's/^ *//; s/^/- /'
+    section "NDI / integrations present"
+    local p
+    for p in "/Library/NDI SDK for Apple" /Applications/NDI* "/Library/Application Support/NewTek" \
+             "$HOME/Library/Application Support/NewTek" /Library/Frameworks/libndi* /usr/local/lib/libndi*; do
+        [ -e "$p" ] && echo "- found: ${p/#$HOME/\~}"
+    done
+    echo "(Planning Center sign-in is not inspected.)"
+}
+
+# -----------------------------------------------------------------------------
+# bibles_section: installed Bible module names (translation names only)
+# -----------------------------------------------------------------------------
+bibles_section() {
+    section "Bibles"
+    local found=0 f
+    while IFS= read -r f; do
+        found=1; echo "- ${f##*/} ($(wc -c < "$f" | tr -d ' ') bytes, $(magic_of "$f"))"
+    done <<EOF
+$(find "$SUPPORT" -maxdepth 6 -type f -iname '*.rvbible' 2>/dev/null | head -n 100)
+EOF
+    [ "$found" -eq 0 ] && echo "- no .rvbible files found in the support folder"
+    echo "- .rvbible files elsewhere in the data folder: $(find "$DOCS" -maxdepth 6 -type f -iname '*.rvbible' 2>/dev/null | wc -l | tr -d ' ')"
+}
+
+# -----------------------------------------------------------------------------
+# main: build the report folder and zip it
+# -----------------------------------------------------------------------------
+main() {
+    parse_args "$@"
+    detect_stat
+    [ "$(id -u)" -eq 0 ] && { echo "Please run this as your normal user, not with sudo." >&2; exit 1; }
+
+    DOCS="$HOME/Documents/ProPresenter"
+    SUPPORT_BASE="$HOME/Library/Application Support/RenewedVision"
+    SUPPORT="$SUPPORT_BASE"
+    CACHES="$HOME/Library/Caches"
+    STAMP="$(date +%Y-%m-%d_%H%M)"
+    OUTNAME="Roadie-Layout_$(short_hash "$(scutil --get ComputerName 2>/dev/null || hostname)")_$STAMP"
+    DEST="${ROADIE_CAPTURE_DEST:-$HOME/Desktop}"
+    WORK="$DEST/$OUTNAME"
+    mkdir -p "$WORK" || { echo "Could not create $WORK" >&2; exit 1; }
+    REPORT="$WORK/layout-report.md"
+
+    echo "Roadie layout capture $SCRIPT_VERSION — read-only, nothing will be changed." >&2
+    {
+        echo "# Roadie for ProPresenter — layout capture"
+        echo
+        echo "- Script version: $SCRIPT_VERSION"
+        echo "- Captured: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        echo "- Names: $([ "$SHOW_NAMES" -eq 1 ] && echo 'real folder names included (--names)' || echo 'user-named folders/files anonymized')"
+        say "System and app versions";   system_section
+        say "Update settings";            updates_section
+        say "Time Machine";               backups_section
+        say "Cloud folders";              cloud_section
+        say "Displays, audio, NDI";       hardware_section
+        section "Data folder tree (~/Documents/ProPresenter)"
+        say "Data folder tree";           tree_report "$DOCS" "Documents/ProPresenter" anon
+        section "Support folder tree (~/Library/Application Support/RenewedVision)"
+        say "Support folder tree";        tree_report "$SUPPORT" "Application Support/RenewedVision" keep
+        section "Cache folders"
+        for c in "$CACHES"/com.renewedvision.*; do
+            [ -d "$c" ] && echo "- ${c##*/}: $(du -sk "$c" 2>/dev/null | cut -f1) KB"
+        done
+        section "Configuration file formats"
+        say "Format fingerprints";        fingerprint_report "$DOCS/Configuration"
+        section "Support file formats"
+        fingerprint_report "$SUPPORT"
+        section "Content format census (data folder, sampled)"
+        format_census "$DOCS"
+        section "Where linked files live"
+        say "Linked-file roots (may take a minute)"; link_roots_report
+        bibles_section
+        section "Preference files (key names only)"
+        say "Preference key names"
+        for p in "$HOME"/Library/Preferences/com.renewedvision.*.plist; do
+            [ -f "$p" ] || continue
+            echo "### ${p##*/} ($(wc -c < "$p" | tr -d ' ') bytes)"
+            plist_keys "$p"
+            echo
+        done
+        section "Privacy"
+        echo "No file contents, presentation text, media, serial numbers or license values were recorded."
+    } > "$REPORT" 2>"$WORK/capture-errors.txt"
+    rm -f "$WORK/.links"
+    [ -s "$WORK/capture-errors.txt" ] || rm -f "$WORK/capture-errors.txt"
+
+    if [ "$MAKE_ZIP" -eq 1 ] && command -v ditto >/dev/null 2>&1; then
+        ditto -c -k --keepParent "$WORK" "$WORK.zip" && rm -rf "$WORK"
+        echo "Done: $WORK.zip" >&2
+        echo "Open layout-report.md inside it to review before sending." >&2
+    else
+        echo "Done: $WORK" >&2
+    fi
+}
+
+main "$@"

@@ -1,0 +1,35 @@
+# =============================================================================
+# File        : Cargo.toml (roadie-app)
+# Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+# Description : The Roadie desktop app (Tauri 2) for macOS and Windows.
+# Author      : Rocky Cooper (id10tmau5)
+# Version     : 1.0.0
+# Created     : 2026-12-21
+# License     : MIT
+# =============================================================================
+
+[package]
+name = "roadie-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Roadie for ProPresenter"
+
+[[bin]]
+name = "roadie"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+roadie-core = { path = "../../crates/roadie-core" }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"

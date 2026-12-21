@@ -1,0 +1,577 @@
+// =============================================================================
+// File        : import.ts
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Description : Import flow: open & verify -> about the archive -> choose ->
+//               outside files -> existing files -> review (free space,
+//               warnings) -> import. Every change goes through a restore
+//               point and can be undone from the last screen.
+// Author      : Rocky Cooper (id10tmau5)
+// Version     : 1.0.0
+// Created     : 2026-12-21
+// License     : MIT
+// =============================================================================
+
+import { api, ImportResult, Mode, OpenedArchive, Placement, PlanArgs, PlanGroup, PlanView, Policy, pick, ManifestItem } from "./api.js";
+import { advisoryList, bytes, checkQuestion, clear, dangerIds, errorBox, estimateBox, footer, plural, h, hasBlocker, ProgressPanel, radioQuestion, spaceTable, steps, toggle, when } from "./dom.js";
+import { repairCard } from "./repairui.js";
+import { app } from "./state.js";
+import { SelectionTree } from "./tree.js";
+
+const GROUPS = [
+  { id: "presentations", cats: ["libraries"], title: "Presentations (songs, sermons, announcements)", detail: "Everything in the archive's Libraries." },
+  { id: "playlists", cats: ["playlists"], title: "Playlists (service orders)", detail: "" },
+  { id: "themes", cats: ["themes"], title: "Themes / slide templates", detail: "" },
+  { id: "media", cats: ["media"], title: "Media (videos, backgrounds, images, audio)", detail: "" },
+  { id: "controls", cats: ["props", "macros", "messages", "timers"], title: "Show controls (props, macros, messages, timers)", detail: "" },
+  { id: "outside", cats: ["external"], title: "Files from outside ProPresenter's folders", detail: "You'll choose where they go next." },
+  { id: "other", cats: ["other"], title: "Other ProPresenter files", detail: "" },
+];
+
+const POLICIES: { id: Policy; title: string; detail: string }[] = [
+  { id: "replace", title: "Replace changed files", detail: "Files that differ are replaced with the incoming ones. Identical files and files that only exist here stay. Replaced files are kept in the restore point." },
+  { id: "keepExisting", title: "Keep this computer's files", detail: "Only files this computer doesn't have are added. Nothing here is changed." },
+  { id: "clearAndReplace", title: "Clear out and replace", detail: "The folder ends up exactly like the source's. Files that only exist here are moved into the restore point (not deleted)." },
+  { id: "skip", title: "Skip", detail: "Nothing from this item is imported." },
+];
+
+const STEP_NAMES = ["Open", "About", "Choose", "Outside files", "Existing files", "Review", "Import"];
+
+interface Flow {
+  step: number;
+  archive: OpenedArchive | null;
+  openError: unknown;
+  mode: Mode | null;
+  groups: Set<string>;
+  groupsNotSure: boolean;
+  setup: string | null;
+  prefs: string | null;
+  selected: Set<string>;
+  everythingAcks: Set<string>;
+  placements: Record<string, string>;
+  chosenFolder: string | null;
+  relink: boolean;
+  basicPolicy: string | null;
+  policies: Record<string, Policy>;
+  backup: string | null;
+  backupFolder: string | null;
+  plan: PlanView | null;
+  planError: unknown;
+  planning: boolean;
+  acks: Set<string>;
+  dryRun: boolean;
+  screenshot: string | null;
+  result: ImportResult | null;
+  runError: unknown;
+  undone: string | null;
+}
+
+function newFlow(): Flow {
+  return {
+    step: 0, archive: null, openError: null, mode: null, groups: new Set(), groupsNotSure: false, setup: null, prefs: null, selected: new Set(),
+    everythingAcks: new Set(), placements: {}, chosenFolder: null, relink: false, basicPolicy: null, policies: {}, backup: null, backupFolder: null,
+    plan: null, planError: null, planning: false, acks: new Set(), dryRun: false, screenshot: null, result: null, runError: null, undone: null,
+  };
+}
+
+let f = newFlow();
+
+export function renderImport(): void {
+  if (f.archive) void api.closeArchive(f.archive.id);
+  f = newFlow();
+  draw();
+}
+
+function draw(): void {
+  const view = app.view();
+  clear(view);
+  view.append(h("h1", {}, "Import a show"), steps(STEP_NAMES, f.step));
+  [stepOpen, stepAbout, stepChoose, stepOutside, stepExisting, stepReview, stepRun][f.step](view);
+}
+
+function go(step: number): void {
+  f.step = step;
+  draw();
+  app.view().scrollTop = 0;
+}
+
+function items(): ManifestItem[] {
+  return f.archive?.manifest.items ?? [];
+}
+
+function tierOf(cat: string): string {
+  return app.i.categories.find((c) => c.id === cat)?.tier ?? "content";
+}
+
+function sourceName(): string {
+  return f.archive?.manifest.source.computerName ?? "the source computer";
+}
+
+// MARK: - Open -------------------------------------------------------------------------------------
+
+function stepOpen(view: HTMLElement): void {
+  view.append(h("p", { class: "lead" }, "Choose an archive made by Roadie: a .roadie folder, or its .zip copy. It's fully verified before anything else happens."));
+  const open = async (path: string | null) => {
+    if (!path) return;
+    clear(view);
+    view.append(h("h1", {}, "Import a show"), steps(STEP_NAMES, 0));
+    const panel = new ProgressPanel("Verifying the archive", "Every file's checksum is checked. Nothing on this computer is changed.");
+    view.append(panel.el);
+    app.busy = true;
+    try {
+      f.archive = await api.openArchive(path, (u) => panel.update(u));
+      applyProfile();
+      f.step = 1;
+    } catch (e) {
+      f.openError = e;
+    } finally {
+      app.busy = false;
+      draw();
+    }
+  };
+  if (f.openError) view.append(errorBox("This archive can't be used", f.openError), h("p", { class: "muted" }, "Damaged, incomplete or changed archives are refused. If it came through Dropbox, wait for syncing to finish and try again."));
+  view.append(h("div", { class: "row" },
+    h("button", { class: "btn primary", onclick: async () => open(await pick.folder("Choose a .roadie archive folder")) }, "Open a .roadie folder…"),
+    h("button", { class: "btn", onclick: async () => open(await pick.file("Choose a Roadie .zip archive", ["zip"], "Roadie archive")) }, "Open a .zip…")));
+}
+
+function applyProfile(): void {
+  const p = app.importProfile;
+  if (!p || !f.archive) return;
+  app.importProfile = null;
+  f.mode = "advanced";
+  for (const i of items()) {
+    const t = tierOf(i.category);
+    if ((t === "content" && p.categories.includes(i.category)) || (t === "setup" && p.includeSetup) || (t === "preferences" && p.includePreferences) || (i.category === "external" && p.includeExternal)) f.selected.add(i.key);
+  }
+  if (p.defaultPolicy) f.basicPolicy = p.defaultPolicy;
+  for (const i of items()) {
+    const pol = p.policiesByCategory[i.category];
+    if (pol) f.policies[i.key] = pol;
+  }
+  for (const [k, v] of Object.entries(p.externalPlacements)) f.placements[k] = v === "sameLocation" ? "same" : v === "chosenFolder" ? "folder" : "skip";
+  f.chosenFolder = p.externalFolder;
+  if (p.extraBackupFolder) {
+    f.backup = "yes";
+    f.backupFolder = p.extraBackupFolder;
+  }
+}
+
+// MARK: - About ------------------------------------------------------------------------------------
+
+function stepAbout(view: HTMLElement): void {
+  const a = f.archive!;
+  const m = a.manifest;
+  view.append(h("div", { class: "card" }, h("div", { class: "kv" },
+    h("div", {}, "From"), h("div", {}, `${m.source.computerName} (${m.source.osName} ${m.source.osVersion})`),
+    h("div", {}, "Created"), h("div", {}, when(m.createdAt)),
+    h("div", {}, "Contents"), h("div", {}, `${m.items.length} items, ${m.totalFiles} files, ${bytes(m.totalBytes)}`),
+    m.notes ? h("div", {}, "Notes") : null, m.notes ? h("div", {}, m.notes) : null,
+    h("div", {}, "Checksums"), h("div", {}, h("span", { class: "tag ok" }, "all verified")))));
+  view.append(h("h2", {}, "Versions"), h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, ""), h("th", {}, "Source"), h("th", {}, "This computer"), h("th", {}, "Difference"))),
+    h("tbody", {}, a.versions.map((v) => h("tr", {}, h("td", {}, v.label), h("td", {}, v.sourceText), h("td", {}, v.localText),
+      h("td", {}, h("span", { class: `tag ${v.difference === "same" ? "ok" : v.difference === "build" ? "" : "warn"}` }, v.difference)))))));
+  if (a.advisories.length) view.append(h("h2", {}, "Good to know"), advisoryList(a.advisories));
+  view.append(radioQuestion("How do you want to choose what to import?", "Nothing is selected until you choose it.", [
+    { id: "basic", title: "Guided (recommended)", detail: "A few simple questions, each with a safe “Not sure” answer.", safe: true },
+    { id: "advanced", title: "Advanced", detail: "Tick exactly what you want, down to single files." },
+    { id: "everything", title: "Everything", detail: "All of it in one step, with a warning for each risky kind of item." },
+  ], f.mode, (id) => { f.mode = id as Mode; draw(); }));
+  view.append(footer([{ label: "Open another", onClick: () => renderImport() }, { label: "Next", primary: true, disabled: !f.mode, onClick: () => go(2) }]));
+}
+
+// MARK: - Choose -----------------------------------------------------------------------------------
+
+function presentCats(): Set<string> {
+  return new Set(items().map((i) => i.category));
+}
+
+function riskyTiers(): string[] {
+  return [...new Set(items().map((i) => tierOf(i.category)).filter((t) => t !== "content"))];
+}
+
+function prefsAllowed(): boolean {
+  return app.i.platform === "macos" && f.archive?.manifest.source.platform === "macos";
+}
+
+function selection(): string[] {
+  if (f.mode === "everything") return items().filter((i) => tierOf(i.category) !== "preferences" || prefsAllowed()).map((i) => i.key);
+  if (f.mode === "advanced") return [...f.selected];
+  const groups = f.groupsNotSure ? GROUPS.filter((g) => g.id !== "outside").map((g) => g.id) : [...f.groups];
+  const cats = new Set(GROUPS.filter((g) => groups.includes(g.id)).flatMap((g) => g.cats));
+  const keys = items().filter((i) => tierOf(i.category) === "content" && cats.has(i.category)).map((i) => i.key);
+  if (f.groupsNotSure && presentCats().has("external")) keys.push(...items().filter((i) => i.category === "external").map((i) => i.key));
+  if (f.setup === "yes") keys.push(...items().filter((i) => tierOf(i.category) === "setup").map((i) => i.key));
+  if (f.prefs === "yes") keys.push(...items().filter((i) => tierOf(i.category) === "preferences").map((i) => i.key));
+  return keys;
+}
+
+function chosenExternalGroups(): string[] {
+  const sel = selection();
+  return (f.archive?.externalGroups ?? []).filter((g) => sel.some((k) => k === g.key || k.startsWith(`${g.key}/`))).map((g) => g.key);
+}
+
+function canLeaveChooser(): boolean {
+  if (f.mode === "basic") {
+    return (f.groupsNotSure || f.groups.size > 0) && (!riskyTiers().includes("setup") || f.setup !== null) && (!riskyTiers().includes("preferences") || !prefsAllowed() || f.prefs !== null);
+  }
+  if (f.mode === "everything") return riskyTiers().every((t) => f.everythingAcks.has(t));
+  return f.selected.size > 0;
+}
+
+function nextFromChoose(): void {
+  f.plan = null;
+  go(chosenExternalGroups().length ? 3 : 4);
+}
+
+function stepChoose(view: HTMLElement): void {
+  const src = sourceName();
+  if (f.mode === "basic") {
+    const groups = GROUPS.filter((g) => g.cats.some((c) => presentCats().has(c)));
+    view.append(checkQuestion(`What should this computer get from “${src}”?`, "Only what's in the archive is listed.",
+      [...groups.map((g) => ({ id: g.id, title: g.title, detail: g.detail || undefined })), { id: "notSure", title: "Not sure", detail: "Bring all show content, but no screen setup or app preferences.", safe: true }],
+      new Set(f.groupsNotSure ? ["notSure"] : f.groups), (id, on) => {
+        if (id === "notSure") {
+          f.groupsNotSure = on;
+          if (on) f.groups.clear();
+        } else {
+          f.groupsNotSure = false;
+          if (on) f.groups.add(id);
+          else f.groups.delete(id);
+        }
+        draw();
+      }));
+    if (riskyTiers().includes("setup")) {
+      const same = f.archive?.knownSource?.sameSetupAsThis ? " You've marked these computers as wired the same." : "";
+      view.append(radioQuestion(`Is this computer wired exactly like “${src}”?`, `Same projectors/TVs, outputs and audio devices. The archive includes that computer's screen, output, Look, stage and audio setup.${same}`, [
+        { id: "yes", title: "Yes, identical", detail: "Import the screen/output setup too. Only safe if the hardware really matches." },
+        { id: "no", title: "No, it's different", detail: "Keep this computer's own screen and output setup." },
+        { id: "notSure", title: "Not sure", detail: "Keep this computer's own setup (nothing about its screens changes).", safe: true },
+      ], f.setup, (id) => { f.setup = id; draw(); }));
+    }
+    if (riskyTiers().includes("preferences")) {
+      if (prefsAllowed()) {
+        view.append(radioQuestion(`Copy “${src}”'s ProPresenter app preferences?`, "Overwrites this Mac's ProPresenter settings (folder locations, network, sync and more).", [
+          { id: "yes", title: "Yes, make them identical" },
+          { id: "no", title: "No" },
+          { id: "notSure", title: "Not sure", detail: "Keep this computer's preferences.", safe: true },
+        ], f.prefs, (id) => { f.prefs = id; draw(); }));
+      } else {
+        view.append(h("p", { class: "muted" }, "The archive has app preferences, but those only move between Macs. They'll be left out."));
+      }
+    }
+  } else if (f.mode === "advanced") {
+    view.append(h("p", { class: "lead" }, "Tick what to import. Expand folders to pick individual items. Nothing is ticked to start with."));
+    const roots = items().map((i) => ({ key: i.key, category: i.category, bytes: i.bytes, fileCount: i.fileCount, isDirectory: i.fileCount > 1 || i.category !== "preferences" }));
+    const tree = new SelectionTree(roots, f.selected, app.i.categories, (k) => api.children(k, f.archive!.id), () => {
+      app.view().querySelector(".footer")?.replaceWith(chooseFooter());
+    });
+    view.append(h("div", { class: "card" }, tree.el));
+  } else {
+    view.append(h("p", { class: "lead" }, `Everything in the archive: ${items().length} items, ${bytes(f.archive!.manifest.totalBytes)}.`));
+    for (const t of riskyTiers()) {
+      const text = t === "setup"
+        ? `This replaces this computer's screens, outputs, Looks, stage layouts and audio routing with “${src}”'s. Only right when the hardware matches. A restore point lets you undo it.`
+        : prefsAllowed() ? "This replaces this Mac's ProPresenter preferences. A restore point lets you undo it." : "App preferences only move between Macs, so they'll be left out.";
+      const box = h("div", { class: "adv danger" }, h("div", {}, h("span", { class: "sev" }, "Warning"), h("strong", {}, t === "setup" ? "Screen & output setup is included" : "App preferences are included")), h("p", { class: "detail" }, text));
+      box.append(toggle("I understand", f.everythingAcks.has(t), (on) => { if (on) f.everythingAcks.add(t); else f.everythingAcks.delete(t); draw(); }));
+      view.append(box);
+    }
+  }
+  view.append(chooseFooter());
+}
+
+function chooseFooter(): HTMLElement {
+  const n = selection().length;
+  return footer([{ label: "Back", onClick: () => go(1) }, { label: "Next", primary: true, disabled: !canLeaveChooser(), onClick: nextFromChoose }], `${n} item${n === 1 ? "" : "s"} selected`);
+}
+
+// MARK: - Outside files ----------------------------------------------------------------------------
+
+function placementFor(key: string): Placement {
+  const g = f.archive!.externalGroups.find((x) => x.key === key);
+  const a = f.placements[key];
+  if (a === "same") return "sameLocation";
+  if (a === "folder") return "chosenFolder";
+  if (a === "skip") return "skip";
+  return g?.sameLocationAllowed ? "sameLocation" : "chosenFolder"; // "Not sure"
+}
+
+function stepOutside(view: HTMLElement): void {
+  view.append(h("p", { class: "lead" }, `These files lived outside ProPresenter's folders on “${sourceName()}”. Choose where each group goes on this computer. Folder structure is kept either way.`));
+  for (const key of chosenExternalGroups()) {
+    const g = f.archive!.externalGroups.find((x) => x.key === key)!;
+    view.append(radioQuestion(`${g.title} (${g.files} files, ${bytes(g.bytes)})`, null, [
+      ...(g.sameLocationAllowed ? [{ id: "same", title: "The same place", detail: "The matching folder for this computer's user (or the same-named drive)." }] : []),
+      { id: "folder", title: "A folder I choose", detail: "Kept together under the folder below." },
+      { id: "skip", title: "Don't bring these" },
+      { id: "notSure", title: "Not sure", detail: g.sameLocationAllowed ? "The same place, adjusted for this computer's user." : "Into the folder you choose below.", safe: true },
+    ], f.placements[key] ?? null, (id) => { f.placements[key] = id; draw(); }));
+  }
+  const needsFolder = chosenExternalGroups().some((k) => placementFor(k) === "chosenFolder");
+  if (needsFolder) {
+    view.append(h("div", { class: "question" }, h("h3", {}, "Folder for outside files"), h("p", { class: "mono" }, f.chosenFolder ?? "None chosen yet"),
+      h("button", { class: "btn", onclick: async () => { const p = await pick.folder("Choose where outside files go"); if (p) { f.chosenFolder = p; draw(); } } }, "Choose folder…")));
+  }
+  if (app.isOn("updateLinks")) {
+    view.append(h("div", { class: "question" }, toggle("Update links in ProPresenter files to point at the new places", f.relink, (on) => { f.relink = on; }, true),
+      h("p", { class: "help" }, "Each changed file is saved in the restore point first, so Undo puts it back. ProPresenter's workspace database is never edited.")));
+  }
+  const answered = chosenExternalGroups().every((k) => f.placements[k]);
+  view.append(footer([{ label: "Back", onClick: () => go(2) }, { label: "Next", primary: true, disabled: !answered || (needsFolder && !f.chosenFolder), onClick: () => { f.plan = null; go(4); } }]));
+}
+
+// MARK: - Existing files ---------------------------------------------------------------------------
+
+function defaultPolicy(): Policy {
+  return f.basicPolicy === "notSure" || !f.basicPolicy ? "replace" : (f.basicPolicy as Policy);
+}
+
+function planArgs(): PlanArgs {
+  const placements: Record<string, Placement> = {};
+  for (const k of chosenExternalGroups()) placements[k] = placementFor(k);
+  return {
+    archiveId: f.archive!.id,
+    selection: selection(),
+    defaultPolicy: defaultPolicy(),
+    policies: f.mode === "basic" ? {} : f.policies,
+    includeProgramFiles: false,
+    placements,
+    chosenFolder: f.chosenFolder,
+    extraBackupFolder: wantsBackup() ? f.backupFolder : null,
+  };
+}
+
+function wantsBackup(): boolean {
+  return (f.backup === "yes" || f.backup === "notSure") && !!f.backupFolder;
+}
+
+function replan(): void {
+  f.plan = null;
+  f.planError = null;
+  draw();
+}
+
+function stepExisting(view: HTMLElement): void {
+  if (!f.plan && !f.planError) {
+    if (!f.planning) {
+      f.planning = true;
+      const panel = new ProgressPanel("Comparing with this computer", "Reading only. Nothing is changed.");
+      view.append(panel.el);
+      api.importPlan(planArgs(), (u) => panel.update(u))
+        .then((p) => { f.plan = p; })
+        .catch((e) => { f.planError = e; })
+        .finally(() => { f.planning = false; draw(); });
+    }
+    return;
+  }
+  if (f.planError) {
+    view.append(errorBox("Couldn't compare with this computer", f.planError), footer([{ label: "Back", onClick: () => go(2) }, { label: "Try again", onClick: replan }]));
+    return;
+  }
+  const plan = f.plan!;
+  const groups = plan.plan.groups;
+  const touching = groups.filter((g) => g.files.some((x) => x.state !== "new") || g.existingOnly.length > 0);
+  view.append(h("p", { class: "lead" }, "A restore point is always made first, so every change here can be undone."));
+  if (!touching.length) {
+    view.append(h("div", { class: "success" }, "None of this exists on this computer yet. Everything will simply be added."));
+  } else if (f.mode === "basic") {
+    view.append(existingSummary(touching));
+    view.append(radioQuestion("Some of this already exists on this computer. What should happen?", null,
+      [...POLICIES.filter((p) => p.id !== "skip").map((p) => ({ id: p.id, title: p.title, detail: p.detail })),
+        { id: "notSure", title: "Not sure", detail: "Replace changed files. Everything replaced is kept in the restore point.", safe: true }],
+      f.basicPolicy, (id) => { f.basicPolicy = id; replan(); }));
+  } else {
+    for (const g of groups) view.append(groupEditor(g, plan.summaries[g.key] ?? ""));
+  }
+  if (plan.displacedCount > 0) {
+    const q = radioQuestion(`Also save a backup copy of the ${plan.displacedCount} file(s) that will be replaced or cleared?`, "The restore point already keeps them on this computer. An extra copy can go to Dropbox or a drive as well.", [
+      { id: "yes", title: "Yes, also save a backup copy" },
+      { id: "no", title: "No, the restore point is enough" },
+      { id: "notSure", title: "Not sure", detail: "Save a backup copy.", safe: true },
+    ], f.backup, (id) => { f.backup = id; replan(); });
+    if (f.backup === "yes" || f.backup === "notSure") {
+      q.append(h("p", { class: "mono" }, f.backupFolder ?? "No folder chosen yet"),
+        h("button", { class: "btn", onclick: async () => { const p = await pick.folder("Where should the backup copy go?"); if (p) { f.backupFolder = p; replan(); } } }, "Choose folder…"));
+    }
+    view.append(q);
+  }
+  const policyOk = !touching.length || f.mode !== "basic" || f.basicPolicy !== null;
+  const backupOk = plan.displacedCount === 0 || f.backup === "no" || ((f.backup === "yes" || f.backup === "notSure") && !!f.backupFolder);
+  view.append(footer([
+    { label: "Back", onClick: () => go(chosenExternalGroups().length ? 3 : 2) },
+    { label: "Review", primary: true, disabled: !policyOk || !backupOk, onClick: () => { f.acks.clear(); go(5); } },
+  ]));
+}
+
+function existingSummary(groups: PlanGroup[]): HTMLElement {
+  return h("div", { class: "card" }, h("h3", {}, "Already on this computer"), h("ul", {}, groups.map((g) => {
+    const c = (s: string) => g.files.filter((x) => x.state === s).length;
+    return h("li", {}, h("span", { class: "mono" }, g.key), ` · ${c("changed")} different, ${c("identical")} identical, ${g.existingOnly.length} only here, ${c("new")} new`);
+  })));
+}
+
+function groupEditor(g: PlanGroup, summary: string): HTMLElement {
+  const box = h("div", { class: "question" }, h("h3", {}, g.key));
+  const sel = h("select", {}, POLICIES.filter((p) => p.id !== "clearAndReplace" || g.key.split("/")[0] !== "external").map((p) => h("option", { value: p.id }, p.title)));
+  sel.value = g.policy;
+  sel.addEventListener("change", () => { f.policies[g.key] = sel.value as Policy; replan(); });
+  box.append(h("div", { class: "row" }, h("label", {}, "Existing files: "), sel), h("p", { class: "help" }, POLICIES.find((p) => p.id === g.policy)?.detail ?? ""), h("p", {}, summary));
+  const list = (title: string, names: string[]) => names.length ? h("details", {}, h("summary", {}, `${title} (${names.length})`), h("ul", {}, names.slice(0, 300).map((n) => h("li", { class: "mono small" }, n)), names.length > 300 ? h("li", { class: "muted" }, `…and ${names.length - 300} more`) : null)) : null;
+  box.append(h("div", {},
+    list("Different here (would be replaced)", g.files.filter((x) => x.state === "changed" || x.state === "blocked").map((x) => x.payloadPath)),
+    list("Identical (left alone)", g.files.filter((x) => x.state === "identical").map((x) => x.payloadPath)),
+    list("Only on this computer", g.existingOnly),
+    list("New", g.files.filter((x) => x.state === "new").map((x) => x.payloadPath))));
+  return box;
+}
+
+// MARK: - Review -----------------------------------------------------------------------------------
+
+function stepReview(view: HTMLElement): void {
+  const plan = f.plan!;
+  view.append(h("div", { class: "card" }, h("div", { class: "kv" },
+    h("div", {}, "From"), h("div", {}, sourceName()),
+    h("div", {}, "Will write"), h("div", {}, `${plan.writeCount} file(s), ${bytes(plan.writeBytes)}`),
+    h("div", {}, "Kept in restore point"), h("div", {}, `${plan.displacedCount} existing file(s) or folder(s)`),
+    h("div", {}, "Extra backup"), h("div", {}, wantsBackup() ? f.backupFolder! : "No"),
+    h("div", {}, "Update links"), h("div", {}, f.relink ? "Yes (experimental)" : "No"))));
+  view.append(h("h2", {}, "Plan"), h("ul", {}, plan.plan.groups.map((g) => h("li", {}, h("span", { class: "mono" }, g.key), ` · ${plan.summaries[g.key] ?? ""}`))));
+  view.append(estimateBox(plan.estimate));
+  view.append(h("h2", {}, "Free space"), spaceTable(plan.space));
+  if (plan.advisories.length) view.append(h("h2", {}, "Before you continue"), advisoryList(plan.advisories, f.acks, () => draw()));
+
+  const setupChosen = selection().some((k) => tierOf(items().find((i) => i.key === k || k.startsWith(`${i.key}/`))?.category ?? "") === "setup");
+  if (setupChosen && app.isOn("screenConfigCapture")) {
+    view.append(h("div", { class: "question" }, h("h3", {}, "Screenshot Screen Configuration first", h("span", { class: "exp" }, "experimental")),
+      h("p", { class: "help" }, "Open ProPresenter's Screen Configuration window, then take a screenshot so you have a record of this computer's current setup."),
+      f.screenshot ? h("p", { class: "mono" }, f.screenshot) : null,
+      h("button", { class: "btn", onclick: async () => { try { f.screenshot = await api.captureScreenConfig(); draw(); } catch (e) { view.append(errorBox("Screenshot", e)); } } }, "Take screenshot…")));
+  }
+  view.append(h("div", { class: "question" }, toggle("Dry run: check and plan everything, but change nothing", f.dryRun, (on) => { f.dryRun = on; draw(); })));
+  saveProfileBox(view);
+  const blocked = hasBlocker(plan.advisories) && !f.dryRun;
+  const unacked = dangerIds(plan.advisories).some((id) => !f.acks.has(id)) && !f.dryRun;
+  view.append(footer([
+    { label: "Back", onClick: () => go(4) },
+    { label: f.dryRun ? "Run dry run" : "Import", primary: true, disabled: blocked || unacked, onClick: async () => {
+      if (!f.dryRun) {
+        const ok = await pick.ask(`Import ${plan.writeCount} file(s) from “${sourceName()}”? A restore point is made first, so you can undo it.`, "Import", "Import");
+        if (!ok) return;
+      }
+      go(6);
+    } },
+  ], blocked ? "Fix the items marked “Can't continue” first." : unacked ? "Tick “I understand” on each warning." : "ProPresenter must be closed while importing."));
+}
+
+function saveProfileBox(view: HTMLElement): void {
+  const nameIn = h("input", { placeholder: "Profile name" });
+  view.append(h("details", {}, h("summary", {}, "Save these choices as a profile"), h("div", { class: "question" },
+    h("p", { class: "help" }, "Saved by category, so it works with future archives too."), nameIn, " ",
+    h("button", { class: "btn", onclick: async () => {
+      if (!nameIn.value.trim()) return;
+      const sel = selection();
+      const cats = [...new Set(items().filter((i) => sel.some((k) => k === i.key || k.startsWith(`${i.key}/`))).map((i) => i.category))];
+      const placements: Record<string, Placement> = {};
+      for (const k of chosenExternalGroups()) placements[k] = placementFor(k);
+      const byCat: Record<string, Policy> = {};
+      for (const [k, v] of Object.entries(f.policies)) { const c = items().find((i) => i.key === k)?.category; if (c) byCat[c] = v; }
+      const backup = await pick.folder("Optionally also save a copy (Cancel to skip)");
+      await api.profileSave({ schemaVersion: 1, id: "", name: nameIn.value.trim(), kind: "import", createdAt: "", createdOn: "", export: null,
+        import: { mode: f.mode, categories: cats.filter((c) => tierOf(c) === "content"), includeSetup: cats.some((c) => tierOf(c) === "setup"), includePreferences: cats.some((c) => tierOf(c) === "preferences"),
+          defaultPolicy: defaultPolicy(), policiesByCategory: byCat, extraBackupFolder: wantsBackup() ? f.backupFolder : null, includeExternal: cats.includes("external"), externalPlacements: placements, externalFolder: f.chosenFolder } }, backup);
+      nameIn.value = "";
+    } }, "Save profile"))));
+}
+
+// MARK: - Run --------------------------------------------------------------------------------------
+
+function stepRun(view: HTMLElement): void {
+  if (f.result) return done(view, f.result);
+  if (f.runError) {
+    view.append(errorBox("The import didn't finish", f.runError), h("p", {}, "Roadie undid everything it had changed, so this computer is as it was. The log has the details."));
+    view.append(footer([{ label: "Back to review", onClick: () => { f.runError = null; go(5); } }]));
+    return;
+  }
+  const panel = new ProgressPanel(f.dryRun ? "Dry run" : "Importing", "A restore point is saved first. If anything goes wrong, every change is rolled back automatically.")
+    .withOutline(f.plan?.plan.groups.map((g) => ({ ...g.item, note: f.plan?.summaries[g.key] })) ?? [], f.plan?.estimate.steps ?? []);
+  view.append(panel.el);
+  app.busy = true;
+  api.importRun({ archiveId: f.archive!.id, mode: f.mode ?? "advanced", extraBackupFolder: wantsBackup() ? f.backupFolder : null, dryRun: f.dryRun, relinkLinks: f.relink }, (u) => panel.update(u))
+    .then((r) => { f.result = r; })
+    .catch((e) => { f.runError = e; })
+    .finally(() => { app.busy = false; draw(); });
+}
+
+function done(view: HTMLElement, r: ImportResult): void {
+  if (r.dryRun) {
+    view.append(h("div", { class: "success" }, h("strong", {}, "Dry run complete. Nothing was changed."), h("ul", {}, r.summary.map((s) => h("li", {}, s)))));
+    view.append(footer([{ label: "Back to review", onClick: () => { f.result = null; f.dryRun = false; go(5); } }, { label: "Done", primary: true, onClick: () => app.go("home") }]));
+    return;
+  }
+  const rp = r.restorePoint;
+  view.append(h("div", { class: "success" }, h("strong", {}, `Imported ${r.written} file(s) and verified them.`),
+    h("p", {}, `${r.displaced} original(s) kept in restore point ${rp?.id ?? ""}.`), h("ul", {}, r.summary.map((s) => h("li", {}, s)))));
+  if (r.guard.openedAnyway) {
+    view.append(h("div", { class: "adv danger" }, h("div", {}, h("span", { class: "sev" }, "Warning"), h("strong", {}, "ProPresenter was open during the import")),
+      h("p", { class: "detail" }, "Everything Roadie wrote was checked afterwards, but quit ProPresenter without saving anything, reopen it, and check the shows you imported. If something looks wrong, use Undo or Choose items on the restore point.")));
+  } else if (r.guard.launchesCancelled) {
+    view.append(h("p", { class: "muted small" }, `ProPresenter was opened ${plural(r.guard.launchesCancelled, "time")} during the import and closed again before it could change anything.`));
+  }
+  if (r.relink) {
+    view.append(h("div", { class: "card" }, h("h3", {}, "Link updates ", h("span", { class: "exp" }, "experimental")),
+      h("p", {}, `${r.relink.linksChanged} link(s) updated in ${r.relink.updatedFiles.length} file(s).`),
+      r.relink.notUpdated.length ? h("details", {}, h("summary", {}, `${r.relink.notUpdated.length} file(s) left as they are`), h("ul", {}, r.relink.notUpdated.map((n) => h("li", { class: "mono small" }, n)))) : null));
+  }
+  if (app.i.settings.rehearsalReminder) {
+    view.append(h("div", { class: "adv info" }, h("div", {}, h("span", { class: "sev" }, "Reminder"), h("strong", {}, "Rehearse before it counts")),
+      h("p", { class: "detail" }, "Open ProPresenter, click through the service, and check screens, audio, fonts and media before the service.")));
+  }
+  if (r.guard.openedAnyway && rp && f.archive && !f.undone) {
+    const archiveId = f.archive.id;
+    view.append(repairCard({
+      kind: "import",
+      check: async (p) => {
+        const c = await api.importRepairCheck(archiveId, rp.id, p);
+        const ok = c.items.filter((i) => i.repairable);
+        return {
+          affected: ok.map((i) => ({ label: i.displayPath, note: i.problem === "removedSinceImport" ? "deleted" : "changed" })),
+          cannotRepair: c.items.filter((i) => !i.repairable).map((i) => i.displayPath),
+          checkedFiles: c.checked, redoBytes: ok.reduce((s, i) => s + i.size, 0), suggestion: c.suggestion,
+          repairEstimate: c.repairEstimate, fullEstimate: f.plan?.estimate ?? null,
+          fullNote: "The import is undone first from its restore point. Then you go back to the comparison and review with all the same choices. The archive is already verified, so that step is skipped.",
+        };
+      },
+      repair: async (p) => {
+        const x = await api.importRepair(archiveId, rp.id, p);
+        return `Put back ${plural(x.repaired, "file")} from the archive; all ${plural(x.verified, "imported file")} verified. The repair has its own restore point (${x.restorePoint.id}), so it can be undone too.`;
+      },
+      fullRetry: async () => {
+        if (!(await pick.ask("Undo this import, then go back to compare and review it again with the same choices?", "Redo the whole import", "Undo and redo"))) return;
+        const panel = new ProgressPanel("Undoing", "Putting the originals back before redoing the import.", false);
+        app.view().append(panel.el);
+        app.busy = true;
+        try {
+          await api.restoreUndo(rp.id, (u) => panel.update(u));
+          f.result = null; f.plan = null; f.acks = new Set();
+          app.busy = false;
+          go(4);
+        } catch (e) {
+          app.busy = false;
+          app.view().append(errorBox("Undo didn't finish", e));
+        }
+      },
+    }));
+  }
+  if (f.undone) view.append(h("div", { class: "success" }, `Undone. That undo is restore point ${f.undone} (undo it to redo).`));
+  view.append(h("div", { class: "row" },
+    rp && !f.undone ? h("button", { class: "btn danger", onclick: async () => {
+      if (!(await pick.ask("Undo this import and put everything back as it was?", "Undo import", "Undo"))) return;
+      const panel = new ProgressPanel("Undoing", "Putting the originals back.", false);
+      view.append(panel.el);
+      app.busy = true;
+      try { f.undone = (await api.restoreUndo(rp.id, (u) => panel.update(u))).id; } catch (e) { view.append(errorBox("Undo didn't finish", e)); } finally { app.busy = false; draw(); }
+    } }, "Undo this import") : null,
+    h("button", { class: "btn", onclick: () => api.reveal(r.log) }, "Show the log"),
+    r.backupPackage ? h("button", { class: "btn", onclick: () => api.reveal(r.backupPackage!) }, "Show the backup copy") : null));
+  view.append(footer([{ label: "Done", primary: true, onClick: () => { if (f.archive) void api.closeArchive(f.archive.id); app.go("home"); } }]));
+}

@@ -1,0 +1,74 @@
+<!--
+=============================================================================
+ File        : SECURITY.md
+ Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+ Description : Threat model, what Roadie does and doesn't protect against,
+               and how to report problems.
+ Author      : Rocky Cooper (id10tmau5)
+ Version     : 1.0.0
+ Created     : 2026-12-21
+ License     : MIT
+=============================================================================
+-->
+
+# Security
+
+## Threat model
+
+Archives move between computers through Dropbox, USB drives and network shares, so the importer treats every archive as **untrusted input**. That includes archives from a "trusted" system.
+
+| Risk | Mitigation |
+|---|---|
+| Path traversal or zip slip (writing outside the allowed folders) | Every path is validated: no `..`, no absolute paths, drive letters or control characters, at most 255 bytes per name and 64 levels deep. Zip entry names, types and sizes are checked before anything is extracted, and the number of bytes actually extracted is counted. Each destination must stay inside its root folder. |
+| Writing through links | Archives containing symbolic links are rejected. A destination path that passes through a symbolic link or junction is refused. Exports never follow links. |
+| Smuggled or altered files | Strict checksum list: an extra, missing or changed file rejects the whole archive. |
+| Manifest edited after export | The hashes in `Seal.json` must match. |
+| Executables hidden in content | Detected by the executable bit, `#!`, Mach-O magic or a Windows `MZ` header. They're left out unless you explicitly include them, and imported files are never made executable. |
+| Malicious preference files | Only `com.renewedvision.propresenter*` domains are accepted, and each file must be a property list. Preferences are applied with `defaults import`, and only on macOS. |
+| Command injection | A shell is never used. Tools run by absolute path with argument lists. On Windows, tools are found under the System folder that Windows reports, never on `PATH`. |
+| Oversized metadata (memory exhaustion) | Size limits on the manifest, checksum list, seal, profiles and snapshots. |
+| Running out of disk space part-way | Every drive a task writes to is checked before anything starts, and again right before writing. A short drive stops the task before any change. |
+| Partial or interrupted operations | Journal-first restore points and automatic rollback. Interrupted imports are detected at launch. Moves between drives are copied, verified, and only then removed. |
+| Running as root, or two runs at once | Running as root is refused. Concurrent runs are blocked by an exclusive file lock. |
+| Hostile compressed data (decompression bombs, malformed blocks) | The experimental decoders (Snappy, LevelDB tables, gzip, zip) are read-only and work in memory, with limits of 64 MB input, 256 MB output and 200,000 entries. Every length and offset is bounds-checked, and the test suite feeds them thousands of damaged inputs. Malformed data just means "scan the raw bytes". |
+| Link rewriting corrupting ProPresenter files | Experimental and off by default. Only URL fields that exactly match a moved file change. A reverse pass must reproduce the original file byte-for-byte, or nothing is written. The original goes into the restore point first. |
+| Font files | Experimental and off by default. Only user-installed fonts are copied, never system fonts. They're installed for the receiving user only (on Windows, one per-user registry value per font), and every step is journaled and undoable. |
+| ProPresenter opened mid-task | Only processes named exactly `ProPresenter` (macOS) or `ProPresenter*.exe` (Windows) are watched. They're frozen and either resumed or closed, by the person's choice only; no answer within 2 minutes closes them. A resumed process is never touched again. Nothing is installed to block launches, and no system setting changes. |
+| Repairs after ProPresenter changed files | Read-only check first, and nothing changes until the person chooses. Export repairs never edit the existing archive: a new one is built beside it, fully verified, then swapped in, and the old one is restored if the swap fails. Unchanged files are hard-linked and still re-verified. Import repairs use only the archive's own verified files, matched by checksum, in a new restore point; every imported file is re-checked, and a mismatch undoes the repair. Only real Roadie archives (with a manifest and seal) can be removed by a full retry. |
+| Partial restores and copy-out | Each selected change goes back through the same journal-first undo, and whatever is there now is saved before it's replaced. Copy-out writes only to a new folder of your choosing (never inside ProPresenter's folders), checks free space first, and verifies every copy with SHA-256. |
+| Changing system settings | Never. The update, backup, cloud and license checks only read. |
+| The app's window being abused | The window can only call Roadie's own commands and the native file pickers (Tauri capabilities). The Content-Security-Policy allows only bundled scripts and styles, so no remote code is loaded. All text is inserted as text, never as HTML. Archives opened in the app stay in memory under an ID, so the window never passes payload paths to the engine. |
+| Supply chain | A small set of well-known Rust crates (serde, sha2, uuid, zip, flate2, skrifa, dirs, libc/windows-sys, Tauri and its official plugins). CI checks every dependency's license and the RustSec advisory database with `cargo-deny`. The UI has no runtime npm dependencies; only TypeScript and the Tauri CLI are used to build it. |
+
+## What the seal is not
+
+`Seal.json` is **tamper evidence, not a signature**. Anyone who modifies an archive *and* regenerates every hash can produce an archive that validates. The seal reliably catches accidental damage (incomplete Dropbox syncs, failing drives) and casual edits. Only import archives you expected to receive. The source details shown before every import (computer name, machine ID, date) help you confirm where an archive came from.
+
+## Unsigned builds
+
+Release builds aren't code-signed or notarized yet. macOS and Windows will warn the first time you open the app (see the README). Every release lists SHA-256 checksums, and the builds are produced by the public CI workflow in this repository.
+
+## Privacy
+
+Archives record details about the source computer:
+
+- computer name, model, machine ID (macOS hardware UUID or Windows MachineGuid) and user name
+- OS and ProPresenter versions
+- installed font families and the fonts the show uses
+- Bible module names
+- display and audio device names (no serial numbers)
+- a readiness summary
+
+You can turn off the machine ID and the font list in Settings. Fleet snapshots hold the same kind of information.
+
+Some things stay on the computer and are never put in archives:
+
+- **Restore points.** These record each saved file's size, dates, drive and owner (best effort), so the partial-restore list can group them.
+- **`speeds.json`.** This holds measured drive speeds, keyed by drive name and file system.
+- **The speed test file.** It's a 64 MB temporary file that's deleted straight away.
+
+The license check never reads license values, and nothing is ever sent over the network.
+
+## Reporting
+
+Please open a GitHub issue. For anything sensitive, use the repository's private vulnerability reporting (Security tab).

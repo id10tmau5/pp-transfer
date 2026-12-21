@@ -1,0 +1,199 @@
+// =============================================================================
+// File        : paths.rs
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Description : Path safety. Every name that comes from an archive is
+//               checked here before it touches the disk: no "..", absolute
+//               paths, separators or control characters, no links anywhere
+//               on the way to a destination, and Windows' extra rules
+//               (reserved names, forbidden characters) are reported.
+// Author      : Rocky Cooper (id10tmau5)
+// Version     : 1.0.0
+// Created     : 2026-12-21
+// License     : MIT
+// =============================================================================
+
+use crate::error::{Result, RoadieError};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+/// Longest name (bytes) and deepest path accepted from an archive.
+pub const MAX_COMPONENT_BYTES: usize = 255;
+pub const MAX_DEPTH: usize = 64;
+
+/// What is at a path, without following links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    Missing,
+    File,
+    Dir,
+    Link,
+    Other,
+}
+
+/// Looks at a path without following a final link.
+pub fn file_kind(path: &Path) -> FileKind {
+    match fs::symlink_metadata(path) {
+        Err(_) => FileKind::Missing,
+        Ok(m) => {
+            let t = m.file_type();
+            if t.is_symlink() {
+                FileKind::Link
+            } else if t.is_dir() {
+                FileKind::Dir
+            } else if t.is_file() {
+                FileKind::File
+            } else {
+                FileKind::Other
+            }
+        }
+    }
+}
+
+/// One path component from an archive or a user: must be a plain name.
+pub fn validate_component(name: &str) -> Result<()> {
+    let bad = name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.len() > MAX_COMPONENT_BYTES
+        || name.contains('/')
+        || name.contains('\\')
+        || name.chars().any(|c| c.is_control());
+    if bad {
+        Err(RoadieError::InvalidPath(name.chars().take(80).collect()))
+    } else {
+        Ok(())
+    }
+}
+
+/// A relative "a/b/c" path (forward slashes) with valid components.
+pub fn validate_relative(path: &str) -> Result<Vec<String>> {
+    if path.is_empty() || path.starts_with('/') || path.contains('\\') {
+        return Err(RoadieError::InvalidPath(path.chars().take(80).collect()));
+    }
+    let parts: Vec<String> = path.split('/').map(str::to_string).collect();
+    if parts.len() > MAX_DEPTH {
+        return Err(RoadieError::InvalidPath(path.chars().take(80).collect()));
+    }
+    for p in &parts {
+        validate_component(p)?;
+    }
+    Ok(parts)
+}
+
+/// Why a name can't exist on Windows (used to warn before cross-OS
+/// transfers and to refuse such names on a Windows import).
+pub fn windows_name_problem(name: &str) -> Option<&'static str> {
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4",
+        "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if name.chars().any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')) {
+        return Some("contains a character Windows doesn't allow (< > : \" | ? *)");
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Some("ends with a dot or a space");
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    if RESERVED.contains(&stem.as_str()) {
+        return Some("is a name Windows reserves for devices");
+    }
+    None
+}
+
+/// `base` joined with `relative`, refusing any link (symlink, junction)
+/// on the way. Parts that don't exist yet are fine; they'll be created.
+pub fn safe_destination(base: &Path, relative: &str) -> Result<PathBuf> {
+    let parts = validate_relative(relative)?;
+    if file_kind(base) == FileKind::Link {
+        return Err(RoadieError::UnsafePath(base.display().to_string()));
+    }
+    let mut current = base.to_path_buf();
+    for part in parts {
+        current.push(part);
+        match file_kind(&current) {
+            FileKind::Link | FileKind::Other => return Err(RoadieError::UnsafePath(current.display().to_string())),
+            _ => {}
+        }
+    }
+    Ok(current)
+}
+
+/// Normal-form components (lexical), case-folded on Windows/macOS where
+/// file systems are usually case-insensitive.
+fn norm(path: &Path) -> Vec<String> {
+    path.components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().to_lowercase()),
+            Component::Prefix(p) => Some(p.as_os_str().to_string_lossy().to_lowercase()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// True when `child` is `parent` or inside it (lexically).
+pub fn is_inside(child: &Path, parent: &Path) -> bool {
+    let c = norm(child);
+    let p = norm(parent);
+    c.len() >= p.len() && c[..p.len()] == p[..]
+}
+
+/// "a/b" (forward slashes) for `path` under `base`, if it is inside.
+pub fn relative_path(path: &Path, base: &Path) -> Option<String> {
+    let rel = path.strip_prefix(base).ok()?;
+    let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    Some(parts.join("/"))
+}
+
+/// Joins a forward-slash relative path onto a base using the OS separator.
+pub fn join_rel(base: &Path, rel: &str) -> PathBuf {
+    let mut p = base.to_path_buf();
+    for part in rel.split('/').filter(|s| !s.is_empty()) {
+        p.push(part);
+    }
+    p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn components() {
+        assert!(validate_component("Song.pro").is_ok());
+        for bad in ["", ".", "..", "a/b", "a\\b", "x\u{0}", "tab\t"] {
+            assert!(validate_component(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_relative("a/b/c").is_ok());
+        assert!(validate_relative("/abs").is_err());
+        assert!(validate_relative("a/../b").is_err());
+        assert!(validate_relative(&"a/".repeat(70)).is_err());
+    }
+
+    #[test]
+    fn windows_names() {
+        assert!(windows_name_problem("Song.pro").is_none());
+        assert!(windows_name_problem("CON.txt").is_some());
+        assert!(windows_name_problem("a:b").is_some());
+        assert!(windows_name_problem("trailing.").is_some());
+        assert!(windows_name_problem("Console").is_none());
+    }
+
+    #[test]
+    fn inside() {
+        assert!(is_inside(Path::new("/a/b/c"), Path::new("/a/b")));
+        assert!(is_inside(Path::new("/A/B"), Path::new("/a/b")));
+        assert!(!is_inside(Path::new("/a/bc"), Path::new("/a/b")));
+        assert_eq!(relative_path(Path::new("/a/b/c/d"), Path::new("/a/b")).unwrap(), "c/d");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_links() {
+        let dir = std::env::temp_dir().join(format!("roadie-paths-{}", crate::util::new_id()));
+        fs::create_dir_all(dir.join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        assert!(safe_destination(&dir, "real/x").is_ok());
+        assert!(safe_destination(&dir, "link/x").is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

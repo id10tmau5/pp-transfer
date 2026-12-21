@@ -1,11 +1,15 @@
 # =============================================================================
 # File        : ci.yml
-# Project     : PP Transfer (https://github.com/id10tmau5/pp-transfer)
-# Description : Builds and tests on real macOS for every push, packages the
-#               app + CLI, and publishes a GitHub Release for v* tags.
+# Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+# Description : For every push and pull request: format, lint and test the
+#               engine on Apple Silicon and Intel Macs, Windows and Linux;
+#               check dependencies (cargo-deny); type-check the UI; run the
+#               read-only layout capture scripts on macOS and Windows; build
+#               the desktop apps and the CLI. Tags v* publish a GitHub
+#               Release with SHA256SUMS.txt.
 # Author      : Rocky Cooper (id10tmau5)
-# Version     : 3.0.0
-# Created     : 2026-12-20
+# Version     : 1.0.0
+# Created     : 2026-12-21
 # License     : MIT
 # =============================================================================
 
@@ -19,52 +23,195 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
 
 jobs:
-  build-test-package:
-    runs-on: macos-latest
-    timeout-minutes: 45
+  test:
+    name: Test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS Apple Silicon, os: macos-15 }
+          - { name: macOS Intel, os: macos-15-intel }
+          - { name: Windows, os: windows-latest }
+          - { name: Linux, os: ubuntu-24.04 }
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Toolchain
-        run: |
-          sw_vers
-          xcodebuild -version
-          swift --version
-
-      - name: Build (debug)
-        run: |
-          set -o pipefail
-          swift build 2>&1 | tee build.log
-
-      - name: Test
-        run: |
-          set -o pipefail
-          swift test 2>&1 | tee test.log
-
-      - name: Report errors as annotations
-        if: failure()
-        run: bash scripts/ci-annotate.sh build.log test.log
-
-      - name: Legacy bash script syntax check (macOS Bash 3.2)
-        run: /bin/bash -n legacy/pp-template-transfer.sh && /bin/bash --version | head -1
-
-      - name: Package app and CLI (universal)
-        run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF_NAME#v}"; else V="$(cat VERSION)-ci.${GITHUB_RUN_NUMBER}"; fi
-          bash scripts/build-app.sh "$V"
-
-      - name: Upload build
-        uses: actions/upload-artifact@v4
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          name: PP-Transfer-${{ github.run_number }}
-          path: dist/
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux app libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Build the UI
+        working-directory: app
+        run: |
+          npm ci
+          npm run build:ui
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: CLI smoke test
+        shell: bash
+        run: |
+          cargo build -p roadie-cli --locked
+          BIN=target/debug/roadie-pp
+          $BIN version
+          $BIN help > /dev/null
+          $BIN readiness --json > /dev/null
+
+  deny:
+    name: Dependencies (licenses, advisories, sources)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
+  scripts:
+    name: Layout capture script (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS, os: macos-15 }
+          - { name: Windows, os: windows-latest }
+    steps:
+      - uses: actions/checkout@v5
+      - name: Run (macOS, Bash 3.2)
+        if: runner.os == 'macOS'
+        env:
+          ROADIE_CAPTURE_DEST: ${{ runner.temp }}
+        run: |
+          /bin/bash -n tools/roadie-layout-capture.sh
+          /bin/bash tools/roadie-layout-capture.sh
+          ls "$RUNNER_TEMP"/Roadie-Layout_*.zip
+      - name: Analyze and run (Windows PowerShell 5.1)
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          ROADIE_CAPTURE_DEST: ${{ runner.temp }}
+        run: |
+          Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+          $issues = Invoke-ScriptAnalyzer -Path tools/roadie-layout-capture.ps1 -Severity Error
+          if ($issues) { $issues | Format-Table -AutoSize; exit 1 }
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/roadie-layout-capture.ps1
+          if (-not (Get-ChildItem "$env:RUNNER_TEMP\Roadie-Layout_*.zip")) { exit 1 }
+
+  build:
+    name: Build (${{ matrix.name }})
+    needs: [test]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS universal
+            os: macos-15
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            tauri: --target universal-apple-darwin --bundles app,dmg
+            cli: aarch64-apple-darwin x86_64-apple-darwin
+          - name: Windows x64
+            os: windows-latest
+            targets: x86_64-pc-windows-msvc
+            tauri: --bundles nsis,msi
+            cli: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then echo "V=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"; else echo "V=1.0.0-ci.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"; fi
+      - name: Build the app
+        working-directory: app
+        run: |
+          npm ci
+          npx tauri build ${{ matrix.tauri }}
+      - name: Build the CLI
+        shell: bash
+        run: |
+          mkdir -p dist
+          for t in ${{ matrix.cli }}; do
+            cargo build --release --locked -p roadie-cli --target "$t"
+          done
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            lipo -create -output dist/roadie-pp target/aarch64-apple-darwin/release/roadie-pp target/x86_64-apple-darwin/release/roadie-pp
+            (cd dist && zip -q "roadie-pp-$V-macos-universal.zip" roadie-pp && rm roadie-pp)
+          else
+            cp target/x86_64-pc-windows-msvc/release/roadie-pp.exe dist/
+            (cd dist && 7z a -bd "roadie-pp-$V-windows-x64.zip" roadie-pp.exe > /dev/null && rm roadie-pp.exe)
+          fi
+      - name: Collect installers
+        shell: bash
+        run: |
+          B=target/universal-apple-darwin/release/bundle
+          [[ -d "$B" ]] || B=target/release/bundle
+          find "$B" -maxdepth 2 \( -name '*.dmg' -o -name '*-setup.exe' -o -name '*.msi' \) -exec cp {} dist/ \;
+          if [[ -d "$B/macos" ]]; then (cd "$B/macos" && ditto -c -k --keepParent "Roadie for ProPresenter.app" "$GITHUB_WORKSPACE/dist/Roadie-for-ProPresenter-$V-macos-universal.app.zip"); fi
+          ls -la dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: roadie-${{ runner.os }}
+          path: dist/*
           if-no-files-found: error
 
-      - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.zip dist/pptransfer dist/SHA256SUMS.txt --title "PP Transfer $GITHUB_REF_NAME" --notes-file CHANGELOG.md
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, deny, scripts]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: false
+          body: |
+            See [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/CHANGELOG.md) for what's in this release.
+
+            The builds aren't code-signed yet: see the README for opening them the first time. Check downloads with `SHA256SUMS.txt`.

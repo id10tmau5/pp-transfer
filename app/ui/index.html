@@ -1,0 +1,58 @@
+<!doctype html>
+<!--
+  File        : index.html
+  Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+  Description : App shell and splash screen. All text is inserted with textContent (never as
+                HTML), and the Content-Security-Policy allows only Roadie's
+                own scripts and styles.
+  Author      : Rocky Cooper (id10tmau5)
+  Version     : 1.0.0
+  Created     : 2026-12-21
+  License     : MIT
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Roadie for ProPresenter</title>
+    <link rel="stylesheet" href="css/app.css" />
+    <script type="module" src="js/app.js"></script>
+  </head>
+  <body class="booting">
+    <!-- Splash: plain HTML so it shows the instant the window opens, before any script runs. -->
+    <div id="splash" role="status" aria-live="polite">
+      <div class="splash-card">
+        <div class="splash-mark">
+          <span class="ring r1"></span><span class="ring r2"></span><span class="ring r3"></span>
+          <img src="icon.svg" alt="" width="96" height="96" />
+        </div>
+        <h1 class="splash-word">Roadie</h1>
+        <p class="splash-sub">for ProPresenter</p>
+        <!-- Heart-monitor trace: a faint line, with a bright blip and fading tail sweeping across it. -->
+        <svg class="splash-pulse" viewBox="0 0 240 40" aria-hidden="true">
+          <path class="ecg-base" pathLength="300" d="M0 20 H70 L82 6 L96 34 L110 10 L122 26 L132 20 H240" />
+          <path class="ecg-tail" pathLength="300" d="M0 20 H70 L82 6 L96 34 L110 10 L122 26 L132 20 H240" />
+          <path class="ecg-head" id="ecg-head" pathLength="300" d="M0 20 H70 L82 6 L96 34 L110 10 L122 26 L132 20 H240" />
+        </svg>
+        <p class="splash-status" id="splash-status">Getting ready…</p>
+      </div>
+    </div>
+    <div class="shell">
+      <nav class="sidebar" aria-label="Sections">
+        <div class="brand"><img src="icon.svg" alt="" width="34" height="34" /><div><strong>Roadie</strong><span>for ProPresenter</span></div></div>
+        <button data-route="home" class="nav">Home</button>
+        <button data-route="export" class="nav">Export a show</button>
+        <button data-route="import" class="nav">Import a show</button>
+        <button data-route="restore" class="nav">Restore points</button>
+        <div class="nav-sep">Check &amp; manage</div>
+        <button data-route="readiness" class="nav">Readiness</button>
+        <button data-route="fleet" class="nav">Fleet</button>
+        <button data-route="systems" class="nav">Systems</button>
+        <button data-route="profiles" class="nav">Profiles</button>
+        <button data-route="settings" class="nav">Settings</button>
+        <div class="sidebar-foot" id="foot"></div>
+      </nav>
+      <main id="view" tabindex="-1"></main>
+    </div>
+  </body>
+</html>

@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0D131A"/>
+      <stop offset="1" stop-color="#04060A"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="0.5" cy="0.62" r="0.5">
+      <stop offset="0" stop-color="#19E3D8" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#19E3D8" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#halo)"/>
+  <rect x="101.5" y="101.5" width="821" height="821" rx="184" fill="none" stroke="#FFFFFF" stroke-opacity="0.06" stroke-width="3"/>
+  <!-- road case handle -->
+  <rect x="432" y="306" width="160" height="46" rx="22" fill="none" stroke="#19E3D8" stroke-width="24"/>
+  <!-- road case body -->
+  <rect x="262" y="398" width="500" height="348" rx="44" fill="#0A1117" stroke="#19E3D8" stroke-width="30"/>
+  <path d="M262 472h500" stroke="#0B8F8A" stroke-width="10" stroke-linecap="round"/>
+    <g fill="#5CF6FF">
+      <path d="M246 382h86v26h-60v60h-26z"/>
+      <path d="M778 382h-86v26h60v60h26z"/>
+      <path d="M246 762h86v-26h-60v-60h-26z"/>
+      <path d="M778 762h-86v-26h60v-60h26z"/>
+    </g>
+  <!-- signal pulse with arrow: the show travelling -->
+    <path d="M300 600h92l40-86 60 168 52-128 34 46h88" fill="none" stroke="#19E3D8" stroke-opacity="0.10" stroke-width="64" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M300 600h92l40-86 60 168 52-128 34 46h88" fill="none" stroke="#19E3D8" stroke-opacity="0.20" stroke-width="40" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M300 600h92l40-86 60 168 52-128 34 46h88" fill="none" stroke="#5CF6FF" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M676 566l40 34-40 34" fill="none" stroke="#5CF6FF" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

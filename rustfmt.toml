@@ -1,0 +1,11 @@
+# =============================================================================
+# File        : rustfmt.toml
+# Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+# Description : Formatting rules (checked in CI).
+# Author      : Rocky Cooper (id10tmau5)
+# Version     : 1.0.0
+# Created     : 2026-12-21
+# License     : MIT
+# =============================================================================
+max_width = 140
+use_small_heuristics = "Max"

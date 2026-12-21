@@ -1,0 +1,17 @@
+{
+  "name": "roadie-app",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Roadie for ProPresenter desktop app (Tauri 2).",
+  "author": "Rocky Cooper (id10tmau5)",
+  "license": "MIT",
+  "scripts": {
+    "build:ui": "tsc -p ui",
+    "check:ui": "tsc -p ui --noEmit",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1",
+    "typescript": "5.9.3"
+  }
+}

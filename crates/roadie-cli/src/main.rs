@@ -1,0 +1,981 @@
+// =============================================================================
+// File        : main.rs (roadie-pp command-line tool)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Description : Terminal front-end to the same engine the app uses, on
+//               macOS and Windows. Nothing is ever selected by default:
+//               every export/import names what it includes. Imports and
+//               undos need --yes or typing the confirmation word. --json
+//               prints machine-readable results for scripting.
+// Author      : Rocky Cooper (id10tmau5)
+// Version     : 1.0.0
+// Created     : 2026-12-21
+// License     : MIT
+// =============================================================================
+
+use roadie_core::advisories::{self, Advisory};
+use roadie_core::engine::Engine;
+use roadie_core::error::{bytes, RoadieError};
+use roadie_core::export::{self, ExportRequest};
+use roadie_core::external::{ExternalPlacement, ExternalReference, ReferenceScanner};
+use roadie_core::fleet::{self, FleetSnapshot};
+use roadie_core::guard::{LaunchDecision, LaunchPrompt, TaskKind};
+use roadie_core::import::{self, ImportRequest, PlanOptions};
+use roadie_core::model::{ItemCategory, ItemKey, Tier};
+use roadie_core::settings::{ConflictPolicy, ExperimentalFeature, ProfileStore, SystemsStore, TransferMode};
+use roadie_core::support::{Cancel, Progress, ProgressUpdate};
+use roadie_core::{archive, facts, fonts, hardware, layout, scan, validate};
+use roadie_core::{recovery, repair, restore};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const VALUE_FLAGS: [&str; 15] = [
+    "--archive",
+    "--select",
+    "--category",
+    "--to",
+    "--name",
+    "--notes",
+    "--policy",
+    "--backup-to",
+    "--docs-dir",
+    "--support-dir",
+    "--external-placement",
+    "--out",
+    "--nickname",
+    "--depth",
+    "--only",
+];
+
+/// Parsed command line.
+#[derive(Default)]
+struct Args {
+    positional: Vec<String>,
+    flags: BTreeSet<String>,
+    values: BTreeMap<String, Vec<String>>,
+}
+
+impl Args {
+    fn parse(argv: &[String]) -> Result<Args, String> {
+        let mut a = Args::default();
+        let mut i = 0;
+        while i < argv.len() {
+            let arg = argv[i].as_str();
+            if let Some((flag, value)) = arg.split_once('=').filter(|(f, _)| VALUE_FLAGS.contains(f)) {
+                a.values.entry(flag.into()).or_default().push(value.into());
+                i += 1;
+            } else if VALUE_FLAGS.contains(&arg) {
+                let v = argv.get(i + 1).ok_or_else(|| format!("{arg} needs a value"))?;
+                a.values.entry(arg.into()).or_default().push(v.clone());
+                i += 2;
+            } else if arg.starts_with("--") || arg == "-y" || arg == "-h" {
+                a.flags.insert(match arg {
+                    "-y" => "--yes".into(),
+                    "-h" => "--help".into(),
+                    _ => arg.into(),
+                });
+                i += 1;
+            } else {
+                a.positional.push(arg.into());
+                i += 1;
+            }
+        }
+        Ok(a)
+    }
+    fn has(&self, f: &str) -> bool {
+        self.flags.contains(f)
+    }
+    fn all(&self, k: &str) -> Vec<String> {
+        self.values.get(k).cloned().unwrap_or_default()
+    }
+    fn one(&self, k: &str) -> Option<String> {
+        self.values.get(k).and_then(|v| v.last().cloned())
+    }
+    fn pos(&self, i: usize) -> Option<&str> {
+        self.positional.get(i).map(String::as_str)
+    }
+}
+
+/// An error that should print and exit non-zero.
+struct CliError(String);
+
+impl From<RoadieError> for CliError {
+    fn from(e: RoadieError) -> Self {
+        CliError(e.to_string())
+    }
+}
+impl From<std::io::Error> for CliError {
+    fn from(e: std::io::Error) -> Self {
+        CliError(e.to_string())
+    }
+}
+impl From<serde_json::Error> for CliError {
+    fn from(e: serde_json::Error) -> Self {
+        CliError(e.to_string())
+    }
+}
+
+type R<T> = Result<T, CliError>;
+
+fn usage() -> String {
+    let cats: Vec<&str> = ItemCategory::ALL.iter().map(|c| c.as_str()).collect();
+    format!(
+        "{name} {ver} - move ProPresenter show content between computers (macOS and Windows) safely.
+
+USAGE
+  roadie-pp scan [--external] [--json]
+  roadie-pp layout [--out report.md] [--depth 3]
+  roadie-pp export --to <folder> (--select <key>... | --category <cat>... | --everything)
+                   [--include-setup] [--include-preferences] [--include-external]
+                   [--include-fonts] [--zip] [--name <n>] [--notes <t>] [--dry-run]
+  roadie-pp verify  <archive.roadie|.zip> [--json]
+  roadie-pp inspect <archive> [--json]
+  roadie-pp import  <archive> (--select <key>... | --category <cat>... | --everything)
+                    --policy <replace|keep|clear|skip>
+                    [--include-setup] [--include-preferences]
+                    [--external-placement same|skip|<folder>] [--update-links]
+                    [--backup-to <folder>] [--include-program-files] [--dry-run] [--yes]
+  roadie-pp readiness [--json]
+  roadie-pp fleet snapshot [--to <folder>] [--nickname <name>]
+  roadie-pp fleet compare <a.roadiesystem> <b.roadiesystem>... [--out drift.md]
+  roadie-pp restore list [--json]
+  roadie-pp restore show <id> [--only <filter>]... [--json]
+  roadie-pp restore check <id> [--only <filter>]...
+  roadie-pp restore undo <id> [--only <filter>]... [--yes]
+  roadie-pp restore copy <id> --to <folder> [--with-current] [--only <filter>]...
+  roadie-pp repair export <archive.roadie> [--check] [--yes]
+  roadie-pp repair import <restore-id> --archive <archive> [--check] [--yes]
+  roadie-pp profiles | systems | version
+
+NOTES
+  Nothing is selected unless you say so. Screen/output setup and app preferences
+  are only included with --include-setup / --include-preferences (or --everything).
+  Keys look like docs/Themes, support/Macros, prefs/<file>.plist (see `scan`).
+  Files ProPresenter uses from outside its folders: `scan --external` lists them,
+  `export --include-external` packs them (--everything also does), and on import
+  select them with --category external plus --external-placement.
+  Every export and import first checks free space on every drive involved and
+  stops before changing anything if one is short.
+  Categories: {cats}
+  `readiness` reports update settings, backups, cloud folders, NDI and more.
+  It only reads settings and never changes them.
+  `fleet snapshot` saves this computer's state; `fleet compare` lines up several.
+  Partial restores: `restore show` numbers every change; pick some with --only
+  (a number, a path or key prefix, category:media, type:added, ext:mov,
+  drive:<name>). `restore copy` copies originals (and with --with-current the
+  current versions) to a folder for inspection and changes nothing.
+  Repairs (after ProPresenter was opened during a task; quit it first):
+  `repair export` re-copies only the files that changed since the export and
+  verifies the whole archive again before swapping it in. `repair import` puts
+  back the archive's copy of imported files that changed, in a new restore
+  point, then verifies every imported file. --check only reports; otherwise
+  type REPAIR (or pass --yes).
+  If ProPresenter starts during an export, import or undo, it's frozen and the
+  task pauses. In a terminal: Enter cancels the launch, or type OPEN and then
+  I UNDERSTAND to let it open. Without a terminal the launch is cancelled.
+  Exports and imports print a time estimate first, then live progress.
+
+EXPERIMENTAL (off unless you pass the flag or turn it on in the app)
+  --read-compressed  scans also look inside gzip, zip and LevelDB files
+  --include-fonts    pack the font files the show uses (user-installed only)
+  --update-links     on import, update links to outside files that land in a new place
+  --check-license    readiness also guesses whether ProPresenter is licensed
+
+GLOBAL
+  --docs-dir <path> --support-dir <path>  override ProPresenter's folders
+",
+        name = roadie_core::NAME,
+        ver = roadie_core::VERSION,
+        cats = cats.join(", ")
+    )
+}
+
+// MARK: - Output helpers -------------------------------------------------------------
+
+/// "1:05" / "1:02:05" for seconds.
+fn clock(secs: f64) -> String {
+    let s = secs.max(0.0).round() as u64;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+/// Progress on stderr: one updating line in a terminal, plain lines
+/// otherwise. Shows the whole task's progress when there's a time plan,
+/// plus speed, elapsed time and time left.
+fn reporter() -> Progress {
+    let tty = std::io::stderr().is_terminal();
+    let last_plain = std::sync::Mutex::new(std::time::Instant::now() - std::time::Duration::from_secs(10));
+    Progress::new(move |u: &ProgressUpdate| {
+        let step = if u.bytes_total > 0 {
+            Some(u.bytes_done as f64 / u.bytes_total as f64)
+        } else if u.files_total > 0 {
+            Some(u.files_done as f64 / u.files_total as f64)
+        } else {
+            None
+        };
+        let pct = |f: Option<f64>| f.map(|f| format!("{:5.1}%", (f * 100.0).min(100.0))).unwrap_or_else(|| "  ... ".into());
+        let mut line = match u.overall {
+            Some(o) => format!("{} overall | {}: {}  {}/{} files", pct(Some(o)), u.phase_title, pct(step), u.files_done, u.files_total),
+            None => format!("{}: {}  {}/{} files", u.phase_title, pct(step), u.files_done, u.files_total),
+        };
+        if let Some(bps) = u.bytes_per_sec {
+            line.push_str(&format!("  {}/s", bytes(bps as u64)));
+        }
+        line.push_str(&format!("  elapsed {}", clock(u.elapsed_secs)));
+        if let Some(eta) = u.eta_secs {
+            line.push_str(&format!("  about {} left", clock(eta)));
+        }
+        let mut e = std::io::stderr();
+        if tty {
+            let _ = write!(e, "\r\x1b[2K{line}");
+        } else {
+            // Plain output (logs, pipes): at most one line every 2 seconds.
+            let mut t = last_plain.lock().unwrap_or_else(|p| p.into_inner());
+            if t.elapsed().as_secs_f64() >= 2.0 || step.is_some_and(|f| f >= 1.0) {
+                *t = std::time::Instant::now();
+                let _ = writeln!(e, "{line}");
+            }
+        }
+        let _ = e.flush();
+    })
+}
+
+fn print_estimate(label: &str, est: &roadie_core::speed::Estimate) {
+    let basis = match est.basis {
+        roadie_core::speed::Basis::History => "from earlier runs on these drives",
+        roadie_core::speed::Basis::QuickTest => "from a quick speed test",
+        roadie_core::speed::Basis::Assumed => "typical speeds; it gets more accurate after the first run",
+    };
+    println!("{label}: {} ({basis})", roadie_core::speed::range_text(est.low_secs, est.high_secs));
+    for n in &est.notes {
+        println!("  Note: {n}");
+    }
+}
+
+fn end_progress() {
+    if std::io::stderr().is_terminal() {
+        eprintln!();
+    }
+}
+
+fn print_advisories(list: &[Advisory]) {
+    for a in advisories::visible(list, &BTreeSet::new()) {
+        println!("[{}] {}\n    {}", a.severity.title().to_uppercase(), a.title, a.detail);
+    }
+}
+
+fn json<T: serde::Serialize>(v: &T) -> R<()> {
+    println!("{}", serde_json::to_string_pretty(v)?);
+    Ok(())
+}
+
+fn confirm(word: &str, yes: bool) -> bool {
+    if yes {
+        return true;
+    }
+    if !std::io::stdin().is_terminal() {
+        eprintln!("Refusing to continue without --yes (not an interactive terminal).");
+        return false;
+    }
+    print!("Type {word} to continue: ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    line.trim() == word
+}
+
+// MARK: - ProPresenter launched mid-task ---------------------------------------------------
+
+/// Asks in the terminal; without a terminal the engine's default (cancel the
+/// launch) applies.
+struct TerminalPrompt;
+
+impl LaunchPrompt for TerminalPrompt {
+    fn ask(&self, task: TaskKind, timeout: std::time::Duration) -> LaunchDecision {
+        let read = || {
+            let mut line = String::new();
+            let _ = std::io::stdin().lock().read_line(&mut line);
+            line.trim().to_string()
+        };
+        let w = task.word();
+        eprintln!("\n\n!! ProPresenter was just opened while Roadie is running an {w}.");
+        eprintln!("   Roadie froze it before it finished opening and paused the {w}. Opening it now isn't advised.");
+        eprintln!("   Press Enter to CANCEL THE LAUNCH (recommended): ProPresenter closes and the {w} carries on.");
+        eprintln!("   Type OPEN to open it anyway. (No answer in {} min cancels the launch.)", timeout.as_secs() / 60);
+        if read() != "OPEN" {
+            eprintln!("   Launch cancelled. Carrying on.");
+            return LaunchDecision::CancelLaunch;
+        }
+        eprintln!("\n   At your own risk: {}", task.risk());
+        eprintln!("   Any change made in ProPresenter now (presentations, playlists, settings, preferences) can corrupt the {w}, so it may have to be repeated from scratch, or the working setup may need a partial or full restore.");
+        eprintln!("   Type I UNDERSTAND to open ProPresenter anyway, or press Enter to cancel the launch.");
+        if read() == "I UNDERSTAND" {
+            eprintln!("   Opening ProPresenter. The {w} carries on. Look, but don't change anything until it finishes.");
+            LaunchDecision::OpenAnyway
+        } else {
+            eprintln!("   Launch cancelled. Carrying on.");
+            LaunchDecision::CancelLaunch
+        }
+    }
+}
+
+// MARK: - Engine and selection ---------------------------------------------------------
+
+fn make_engine(a: &Args) -> Engine {
+    let mut e = Engine::for_this_computer();
+    if std::io::stdin().is_terminal() {
+        e.launch_prompt = Some(std::sync::Arc::new(TerminalPrompt));
+    }
+    if let Some(d) = a.one("--docs-dir") {
+        e.locations.docs = PathBuf::from(d);
+    }
+    if let Some(s) = a.one("--support-dir") {
+        e.locations.support = PathBuf::from(s);
+    }
+    e
+}
+
+/// An explicit selection; never defaults to anything.
+fn selection(a: &Args, available: &[(ItemKey, ItemCategory)]) -> R<Vec<ItemKey>> {
+    let mut keys = Vec::new();
+    if a.has("--everything") {
+        keys.extend(available.iter().map(|(k, _)| k.clone()));
+    }
+    for s in a.all("--select") {
+        keys.push(ItemKey::parse(&s)?);
+    }
+    for c in a.all("--category") {
+        let cat = ItemCategory::parse(&c).ok_or_else(|| CliError(format!("Unknown category {c}")))?;
+        keys.extend(available.iter().filter(|(_, k)| *k == cat).map(|(k, _)| k.clone()));
+    }
+    if a.has("--include-setup") {
+        keys.extend(available.iter().filter(|(_, c)| c.tier() == Tier::Setup).map(|(k, _)| k.clone()));
+    }
+    if a.has("--include-preferences") {
+        keys.extend(available.iter().filter(|(_, c)| c.tier() == Tier::Preferences).map(|(k, _)| k.clone()));
+    }
+    Ok(ItemKey::normalize(&keys))
+}
+
+fn nothing_selected() -> CliError {
+    CliError("Nothing selected. Use --select, --category or --everything (see `roadie-pp scan`).".into())
+}
+
+// MARK: - Commands ------------------------------------------------------------------------
+
+fn cmd_scan(e: &Engine, a: &Args) -> R<()> {
+    let items = scan::scan_live(&e.locations);
+    if a.has("--json") {
+        return json(&items);
+    }
+    println!("Data folder   : {}", e.locations.docs.display());
+    println!("Support folder: {}", e.locations.support.display());
+    println!();
+    for i in &items {
+        let flag = if i.category.tier() == Tier::Content { ' ' } else { '!' };
+        println!("{flag} {:<52} {:>10}  {}", i.key.to_string(), bytes(i.bytes), i.category.title());
+    }
+    println!("\n! = screen/output setup or app preferences (only with --include-setup / --include-preferences)");
+    Ok(())
+}
+
+fn scan_external(e: &Engine, a: &Args) -> R<roadie_core::external::ExternalScanResult> {
+    let mut s = ReferenceScanner::new(&e.locations);
+    s.expand_compressed = a.has("--read-compressed") || e.settings.is_on(ExperimentalFeature::ReadCompressed);
+    let r = s.scan(&reporter(), &Cancel::new())?;
+    end_progress();
+    Ok(r)
+}
+
+fn cmd_scan_external(e: &Engine, a: &Args) -> R<()> {
+    let r = scan_external(e, a)?;
+    if a.has("--json") {
+        return json(&r);
+    }
+    println!("Scanned {} ProPresenter files; {} outside path(s) referenced.\n", r.scanned_files, r.references.len());
+    for x in &r.references {
+        let state = if x.exists { bytes(x.size) } else { "MISSING".into() };
+        let by: Vec<&str> = x.referenced_by.iter().take(3).map(String::as_str).collect();
+        println!(
+            "{} {}\n    {} / {}  [{state}]  used by {}",
+            if x.exists { ' ' } else { '!' },
+            x.original_path,
+            x.location_title(),
+            x.relative_path,
+            by.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn cmd_layout(e: &Engine, a: &Args) -> R<()> {
+    let ext = scan_external(e, a).ok();
+    let depth = a.one("--depth").and_then(|d| d.parse().ok()).unwrap_or(3);
+    let report = layout::generate(&e.locations, e.snapshot(), depth, ext.as_ref());
+    match a.one("--out") {
+        Some(out) => {
+            std::fs::write(&out, report)?;
+            println!("Wrote {out}");
+        }
+        None => print!("{report}"),
+    }
+    Ok(())
+}
+
+fn cmd_export(e: &Engine, a: &Args) -> R<()> {
+    let to = a.one("--to").ok_or_else(|| CliError("export needs --to <folder>".into()))?;
+    let catalog: Vec<(ItemKey, ItemCategory)> = scan::scan_live(&e.locations).into_iter().map(|i| (i.key, i.category)).collect();
+    let keys = selection(a, &catalog)?;
+    let with_external = a.has("--include-external") || a.has("--everything");
+    let with_fonts = a.has("--include-fonts");
+    if keys.is_empty() && !with_external && !with_fonts {
+        return Err(nothing_selected());
+    }
+    let mut refs: Vec<ExternalReference> = Vec::new();
+    if with_external {
+        refs = scan_external(e, a)?
+            .references
+            .into_iter()
+            .map(|mut r| {
+                r.included = r.exists && !r.is_program;
+                r
+            })
+            .collect();
+        println!(
+            "Including {} file(s)/folder(s) from outside ProPresenter's folders ({} already missing).",
+            refs.iter().filter(|r| r.included).count(),
+            refs.iter().filter(|r| !r.exists).count()
+        );
+    }
+    let extras = facts::show_extras(e, a.has("--read-compressed"), a.has("--check-license"), &reporter(), &Cancel::new());
+    end_progress();
+    if with_fonts {
+        let f = fonts::references(extras.used_fonts.as_deref().unwrap_or(&[]), true);
+        println!("Including {} font file(s) the show uses. Check that their licenses allow copying.", f.len());
+        refs.extend(f);
+    }
+    let mut req = ExportRequest::new(keys, PathBuf::from(&to));
+    req.package_name = a.one("--name");
+    req.notes = a.one("--notes");
+    req.also_zip = a.has("--zip");
+    req.dry_run = a.has("--dry-run");
+    req.mode = if a.has("--everything") { TransferMode::Everything } else { TransferMode::Advanced };
+    req.external_references = refs;
+    req.extras = Some(extras);
+
+    let pf = export::preflight(e, &req, &roadie_core::support::RunLog::null())?;
+    println!("Exporting {} item(s), {} files, {}:", pf.items.len(), pf.files.len(), bytes(pf.total_bytes));
+    for i in &pf.items {
+        println!("  {} {}", if i.category.tier() == Tier::Content { ' ' } else { '!' }, i.key);
+    }
+    for d in &pf.space.drives {
+        println!(
+            "Space: {} needs about {} ({}), {} free",
+            d.example_path,
+            bytes(d.needed_with_margin),
+            d.purposes.join(", "),
+            d.available.map(bytes).unwrap_or_else(|| "unknown".into())
+        );
+    }
+    print_advisories(&pf.advisories);
+    print_estimate("Estimated time", &pf.estimate);
+    let r = export::run(e, &req, &reporter(), &Cancel::new())?;
+    end_progress();
+    if r.dry_run {
+        println!("Dry run complete. Nothing was written. Log: {}", r.log.display());
+    } else {
+        println!("Created: {}", r.package.as_deref().unwrap_or(Path::new("?")).display());
+        if r.guard.opened_anyway || !r.changed_during.is_empty() {
+            println!("!! ProPresenter was open during the export, or files changed while being copied.");
+            for c in &r.changed_during {
+                println!("   changed while copying: {c}");
+            }
+            println!(
+                "   Quit ProPresenter, then run: roadie-pp repair export \"{}\"",
+                r.package.as_deref().unwrap_or(Path::new("?")).display()
+            );
+        }
+        if let Some(z) = &r.zip {
+            println!("Zip copy: {}", z.display());
+        }
+        println!("Log: {}", r.log.display());
+    }
+    Ok(())
+}
+
+fn open_archive(e: &Engine, path: Option<&str>) -> R<validate::ValidatedArchive> {
+    let p = path.ok_or_else(|| CliError("Give the archive path.".into()))?;
+    let v = validate::open(e, Path::new(p), &reporter(), &Cancel::new())?;
+    end_progress();
+    Ok(v)
+}
+
+fn archive_folder(v: &validate::ValidatedArchive) -> Option<PathBuf> {
+    v.original.parent().map(Path::to_path_buf)
+}
+
+fn cmd_inspect(e: &Engine, a: &Args) -> R<()> {
+    let v = open_archive(e, a.pos(1))?;
+    let local = e.snapshot();
+    let comps = advisories::version_comparisons(&v.manifest.source, local);
+    let mut adv = advisories::versions(&v.manifest.source, local);
+    let cats: BTreeSet<ItemCategory> = v.manifest.items.iter().map(|i| i.category).collect();
+    adv.extend(advisories::cross_platform(v.manifest.source.platform, local.platform, &cats));
+    adv.extend(advisories::show_extras(&v.manifest, &facts::local(e, archive_folder(&v))));
+    adv.extend(advisories::program_files(&v.program_files));
+    if a.has("--json") {
+        return json(&serde_json::json!({ "manifest": v.manifest, "versions": comps, "advisories": adv, "verified": true }));
+    }
+    print!("{}", archive::provenance(&v.manifest));
+    for c in &comps {
+        println!("{}: source {} | this computer {} -> {:?}", c.label, c.source_text, c.local_text, c.difference);
+    }
+    print_advisories(&adv);
+    println!("\nChecksums verified for all {} files.", v.manifest.total_files);
+    Ok(())
+}
+
+fn cmd_import(e: &Engine, a: &Args) -> R<()> {
+    let v = open_archive(e, a.pos(1))?;
+    let available: Vec<(ItemKey, ItemCategory)> = v.manifest.items.iter().map(|i| (i.key.clone(), i.category)).collect();
+    let keys = selection(a, &available)?;
+    if keys.is_empty() {
+        return Err(nothing_selected());
+    }
+    let policy = match a.one("--policy").as_deref() {
+        Some("replace") => ConflictPolicy::Replace,
+        Some("keep") => ConflictPolicy::KeepExisting,
+        Some("clear") => ConflictPolicy::ClearAndReplace,
+        Some("skip") => ConflictPolicy::Skip,
+        _ => return Err(CliError("import needs --policy replace|keep|clear|skip (what to do with files that already exist).".into())),
+    };
+    let mut opts = PlanOptions::new(policy, e.locations.home.clone());
+    opts.include_program_files = a.has("--include-program-files");
+    let groups: Vec<String> = keys
+        .iter()
+        .filter_map(|k| v.manifest.item_containing(k))
+        .filter(|i| i.key.root == roadie_core::model::Root::External)
+        .map(|i| i.key.to_string())
+        .collect();
+    if !groups.is_empty() {
+        let choice = a.one("--external-placement").ok_or_else(|| {
+            CliError(
+                "This selection includes files from outside ProPresenter's folders. Add --external-placement same|skip|<folder>.".into(),
+            )
+        })?;
+        let placement = match choice.as_str() {
+            "same" => ExternalPlacement::SameLocation,
+            "skip" => ExternalPlacement::Skip,
+            folder => {
+                opts.external.chosen_folder = Some(PathBuf::from(folder));
+                ExternalPlacement::ChosenFolder
+            }
+        };
+        for g in groups {
+            opts.external.placements.insert(g, placement);
+        }
+    }
+    let plan = import::plan(e, &v, &keys, &opts, &reporter(), &Cancel::new())?;
+    end_progress();
+    let known = SystemsStore::new(&e.paths).find(&v.manifest.source.system_id());
+    let adv = import::review_advisories(e, &v, &plan, &facts::local(e, archive_folder(&v)), known.as_ref());
+    println!("From {}, created {} (UTC).", v.manifest.source.computer_name, v.manifest.created_at);
+    for c in advisories::version_comparisons(&v.manifest.source, e.snapshot()) {
+        println!("{}: source {} | this computer {} -> {:?}", c.label, c.source_text, c.local_text, c.difference);
+    }
+    print_advisories(&adv);
+    println!("\nPLAN");
+    for g in &plan.groups {
+        println!("  {} [{}]: {}", g.key, g.policy.title(), g.action_summary());
+    }
+    println!(
+        "  Total: write {} file(s), {}; {} original(s) kept in a restore point.",
+        plan.write_count(),
+        bytes(plan.write_bytes()),
+        plan.displaced_count()
+    );
+    let backup = a.one("--backup-to").map(PathBuf::from);
+    let report = import::check_space(e, &plan, backup.as_deref());
+    for d in &report.drives {
+        println!(
+            "  Space: {} needs about {} ({}), {} free{}",
+            d.example_path,
+            bytes(d.needed_with_margin),
+            d.purposes.join(", "),
+            d.available.map(bytes).unwrap_or_else(|| "unknown".into()),
+            if d.ok { "" } else { "  <-- NOT ENOUGH" }
+        );
+    }
+    print_estimate("  Estimated time", &import::estimate(e, &v, &plan, backup.as_deref(), !a.has("--dry-run")));
+    let risky: Vec<String> = keys.iter().filter(|k| scan::category_for(k).tier() != Tier::Content).map(|k| k.to_string()).collect();
+    if !risky.is_empty() {
+        println!("\n!! Includes screen/output setup or preferences: {}", risky.join(", "));
+    }
+    let dry = a.has("--dry-run");
+    if let Some(b) = advisories::blocker(&adv).filter(|_| !dry) {
+        return Err(CliError(format!("{}. {}", b.title, b.detail)));
+    }
+    if !dry && !confirm("IMPORT", a.has("--yes")) {
+        return Err(CliError("Cancelled. Nothing changed.".into()));
+    }
+    let req = ImportRequest {
+        archive: &v,
+        plan,
+        mode: TransferMode::Advanced,
+        extra_backup_folder: backup,
+        dry_run: dry,
+        relink_links: a.has("--update-links"),
+    };
+    let r = import::run(e, &req, &reporter(), &Cancel::new())?;
+    end_progress();
+    if r.dry_run {
+        for s in &r.summary {
+            println!("{s}");
+        }
+        println!("Dry run complete. Nothing was changed. Log: {}", r.log.display());
+        return Ok(());
+    }
+    let id = r.restore_point.as_ref().map(|i| i.id.clone()).unwrap_or_else(|| "-".into());
+    println!("Imported {} file(s). Restore point: {id}", r.written);
+    println!("Undo any time: roadie-pp restore undo {id}");
+    if let Some(b) = &r.backup_package {
+        println!("Extra backup: {}", b.display());
+    }
+    if let Some(s) = &r.relink {
+        println!(
+            "Links updated in {} file(s) ({} link(s)); {} left as they are.",
+            s.updated_files.len(),
+            s.links_changed,
+            s.not_updated.len()
+        );
+        for n in s.not_updated.iter().take(20) {
+            println!("  not updated: {n}");
+        }
+    }
+    if e.settings.rehearsal_reminder {
+        println!("\nReminder: open ProPresenter and run through the service once before it counts.");
+    }
+    println!("Log: {}", r.log.display());
+    Ok(())
+}
+
+fn cmd_readiness(e: &Engine, a: &Args) -> R<()> {
+    let r = facts::readiness(e, a.has("--check-license"), vec![]);
+    if a.has("--json") {
+        return json(&r);
+    }
+    let mut items = r.items.clone();
+    items.sort_by_key(|i| i.status);
+    for i in &items {
+        println!("[{}] {}: {}", i.status.title(), i.title, i.summary);
+        if let Some(d) = &i.detail {
+            for l in d.lines() {
+                println!("    {l}");
+            }
+        }
+        if let Some(h) = &i.how_to_change {
+            println!("    Change it in: {h}");
+        }
+    }
+    println!("\nRoadie only reads these settings; it never changes them.");
+    Ok(())
+}
+
+fn cmd_fleet(e: &Engine, a: &Args) -> R<()> {
+    match a.pos(1).unwrap_or("") {
+        "snapshot" => {
+            let snap = FleetSnapshot::new(
+                a.one("--nickname"),
+                e.snapshot().clone(),
+                hardware::capture(),
+                Some(facts::readiness(e, false, vec![])),
+            );
+            let folder = a.one("--to").map(PathBuf::from).unwrap_or_else(|| e.paths.fleet());
+            std::fs::create_dir_all(&folder)?;
+            println!("Saved {}", snap.save(&folder)?.display());
+            Ok(())
+        }
+        "compare" => {
+            let files: Vec<&String> = a.positional.iter().skip(2).collect();
+            if files.len() < 2 {
+                return Err(CliError("fleet compare needs at least two .roadiesystem files".into()));
+            }
+            let snaps = files.iter().map(|f| FleetSnapshot::load(Path::new(f))).collect::<Result<Vec<_>, _>>()?;
+            let table = fleet::markdown(&snaps);
+            match a.one("--out") {
+                Some(out) => {
+                    std::fs::write(&out, table)?;
+                    println!("Wrote {out}");
+                }
+                None => print!("{table}"),
+            }
+            Ok(())
+        }
+        _ => Err(CliError("Use `fleet snapshot` or `fleet compare <files...>`.".into())),
+    }
+}
+
+fn suggestion_text(s: repair::Suggestion) -> &'static str {
+    match s {
+        repair::Suggestion::NothingToDo => "Nothing to repair.",
+        repair::Suggestion::Repair => "Suggested: repair just these files.",
+        repair::Suggestion::FullRetry => "Suggested: redo the whole task (most of it changed).",
+    }
+}
+
+fn cmd_repair(e: &Engine, a: &Args) -> R<()> {
+    let cancel = Cancel::new();
+    match a.pos(1) {
+        Some("export") => {
+            let pkg = PathBuf::from(a.pos(2).ok_or_else(|| CliError("repair export needs a .roadie folder".into()))?);
+            let manifest: archive::Manifest = roadie_core::util::load_json(&pkg.join(archive::MANIFEST), 8 << 20)?;
+            let req = repair::request_from_archive(&pkg, &manifest)?;
+            println!("Checking every file against the archive (reads only)…");
+            let c = repair::check_export(e, &pkg, &req, None, &reporter(), &cancel)?;
+            for (list, what) in [(&c.changed, "changed"), (&c.added, "new"), (&c.removed, "removed")] {
+                for x in list.iter() {
+                    println!("  {what:<8} {x}");
+                }
+            }
+            println!(
+                "{} of {} file(s) to redo ({}). {}",
+                c.changed.len() + c.added.len(),
+                c.total_files,
+                bytes(c.redo_bytes),
+                suggestion_text(c.suggestion)
+            );
+            print_estimate("Repair", &c.repair_estimate);
+            print_estimate("Whole export", &c.full_estimate);
+            if a.has("--check") || c.suggestion == repair::Suggestion::NothingToDo || !confirm("REPAIR", a.has("--yes")) {
+                return Ok(());
+            }
+            let r = repair::repair_export(e, &pkg, &req, None, &reporter(), &cancel)?;
+            println!("Repaired: {} file(s) redone, {} removed; all {} verified. {}", r.redone, r.removed, r.verified, r.package.display());
+            Ok(())
+        }
+        Some("import") => {
+            let id = a.pos(2).ok_or_else(|| CliError("repair import needs a restore point id (see `restore list`)".into()))?;
+            let path =
+                a.one("--archive").ok_or_else(|| CliError("repair import needs --archive <the archive that was imported>".into()))?;
+            let archive = validate::open(e, Path::new(&path), &reporter(), &cancel)?;
+            let c = repair::check_import(e, &archive, id, &reporter(), &cancel)?;
+            for i in &c.items {
+                println!(
+                    "  {:<10} {}{}",
+                    format!("{:?}", i.problem),
+                    i.display_path,
+                    if i.repairable { "" } else { "  (can't repair: use undo)" }
+                );
+            }
+            println!("{} of {} imported file(s) differ. {}", c.items.len(), c.checked, suggestion_text(c.suggestion));
+            print_estimate("Repair", &c.repair_estimate);
+            if a.has("--check") || c.items.iter().all(|i| !i.repairable) || !confirm("REPAIR", a.has("--yes")) {
+                return Ok(());
+            }
+            let r = repair::repair_import(e, &archive, id, &reporter(), &cancel)?;
+            println!(
+                "Repaired {} file(s); all {} imported files verified. Undo the repair with: roadie-pp restore undo {}",
+                r.repaired, r.verified, r.restore_point.id
+            );
+            Ok(())
+        }
+        _ => Err(CliError("repair export <archive.roadie> | repair import <restore-id> --archive <archive>".into())),
+    }
+}
+
+fn cmd_restore(e: &Engine, a: &Args) -> R<()> {
+    let store = e.paths.restore_points();
+    match a.pos(1).unwrap_or("list") {
+        "list" => {
+            let list = restore::list(&store);
+            if a.has("--json") {
+                return json(&list);
+            }
+            if list.is_empty() {
+                println!("No restore points yet.");
+            }
+            for i in &list {
+                println!("{}  [{:?}]  {}  {} change(s)", i.id, i.status, i.title, i.change_count);
+            }
+            if !restore::interrupted(&store).is_empty() {
+                println!("\n!! An import was interrupted. Undo the \"InProgress\" restore point to put everything back.");
+            }
+            Ok(())
+        }
+        "show" => {
+            let id = a.pos(2).ok_or_else(|| CliError("restore show needs an id (see `restore list`)".into()))?;
+            let c = recovery::contents(e, id)?;
+            let picked = pick_changes(&c, &a.all("--only"))?;
+            let list: Vec<&recovery::ChangeItem> =
+                c.changes.iter().filter(|x| picked.as_ref().is_none_or(|p| p.contains(&x.seq))).collect();
+            if a.has("--json") {
+                return json(&list);
+            }
+            println!("{}  [{:?}]  {}", c.info.id, c.info.status, c.info.title);
+            for x in list {
+                println!(
+                    "{:>6}  {:<24} {:<52} {:>10}  {}{}",
+                    x.seq,
+                    x.kind.title(),
+                    x.display_path,
+                    if x.meta.is_dir { format!("{} files", x.meta.file_count) } else { bytes(x.meta.size) },
+                    x.meta.drive,
+                    if x.reverted { "  (already undone)" } else { "" }
+                );
+            }
+            println!("\nPick with --only: a number, a path or key prefix, or category:<name>, type:<replaced|removed|added|folder|preferences|font>, ext:<extension>, drive:<name>.");
+            Ok(())
+        }
+        "check" | "undo" | "copy" => {
+            let sub = a.pos(1).unwrap_or_default().to_string();
+            let id = a.pos(2).ok_or_else(|| CliError(format!("restore {sub} needs an id (see `restore list`)")))?;
+            let c = recovery::contents(e, id)?;
+            let picked = pick_changes(&c, &a.all("--only"))?;
+            if picked.as_ref().is_some_and(|p| p.is_empty()) {
+                return Err(CliError("Nothing matches --only.".into()));
+            }
+            if sub == "copy" {
+                let to = a.one("--to").ok_or_else(|| CliError("restore copy needs --to <folder>".into()))?;
+                let r = recovery::extract(e, id, picked.as_ref(), Path::new(&to), a.has("--with-current"), &reporter(), &Cancel::new())?;
+                end_progress();
+                println!(
+                    "Copied {} original(s) and {} current file(s) ({}) to {}",
+                    r.originals,
+                    r.current,
+                    bytes(r.bytes),
+                    r.folder.display()
+                );
+                println!("Nothing in ProPresenter was changed.");
+                return Ok(());
+            }
+            let conflicts = recovery::check(e, id, picked.as_ref(), &reporter(), &Cancel::new())?;
+            end_progress();
+            for x in &conflicts {
+                println!("!! {}\n   {}", x.path, x.problem.explanation());
+            }
+            if sub == "check" {
+                if conflicts.is_empty() {
+                    println!("No problems: everything chosen can be undone cleanly.");
+                }
+                return Ok(());
+            }
+            let n = c.changes.iter().filter(|x| !x.reverted && picked.as_ref().is_none_or(|p| p.contains(&x.seq))).count();
+            println!("Undo {n} change(s){}.", if picked.is_some() { " (partial)" } else { "" });
+            if !confirm("UNDO", a.has("--yes")) {
+                return Err(CliError("Cancelled.".into()));
+            }
+            let info = restore::revert_selected(e, id, picked.as_ref(), &reporter(), &Cancel::new())?;
+            end_progress();
+            println!("Undone. The undo itself is restore point {} (undo that to redo).", info.id);
+            Ok(())
+        }
+        other => Err(CliError(format!("Unknown restore command {other}"))),
+    }
+}
+
+/// Turns --only filters into journal numbers (None = everything).
+fn pick_changes(c: &recovery::RestoreContents, only: &[String]) -> R<Option<BTreeSet<u64>>> {
+    if only.is_empty() {
+        return Ok(None);
+    }
+    let mut out = BTreeSet::new();
+    for f in only {
+        let (field, value) = f.split_once(':').filter(|(k, _)| ["category", "type", "ext", "drive"].contains(k)).unwrap_or(("", f));
+        let value_l = value.to_lowercase();
+        for x in &c.changes {
+            let kind = format!("{:?}", x.kind).to_lowercase();
+            let hit = match field {
+                "category" => x.category.as_deref() == Some(value_l.as_str()),
+                "type" => {
+                    kind.starts_with(&value_l)
+                        || (value_l == "folder" && kind == "folderremoved")
+                        || (value_l == "font" && kind == "fontregistration")
+                }
+                "ext" => x.extension == value_l.trim_start_matches('.'),
+                "drive" => x.meta.drive.to_lowercase() == value_l,
+                _ => {
+                    value.parse::<u64>().ok() == Some(x.seq)
+                        || x.key.as_deref().is_some_and(|k| k == value || k.starts_with(&format!("{value}/")))
+                        || x.display_path == value
+                        || x.display_path.starts_with(&format!("{value}/"))
+                        || x.path == value
+                        || Path::new(&x.path).starts_with(value)
+                }
+            };
+            if hit {
+                out.insert(x.seq);
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+fn run(argv: &[String]) -> R<()> {
+    let a = Args::parse(argv).map_err(CliError)?;
+    let cmd = a.pos(0).unwrap_or("help").to_string();
+    if a.has("--help") || cmd == "help" {
+        print!("{}", usage());
+        return Ok(());
+    }
+    if cmd == "version" {
+        println!("{} {}", roadie_core::NAME, roadie_core::VERSION);
+        return Ok(());
+    }
+    let e = make_engine(&a);
+    match cmd.as_str() {
+        "scan" if a.has("--external") => cmd_scan_external(&e, &a),
+        "scan" => cmd_scan(&e, &a),
+        "layout" => cmd_layout(&e, &a),
+        "export" => cmd_export(&e, &a),
+        "verify" | "inspect" => cmd_inspect(&e, &a),
+        "import" => cmd_import(&e, &a),
+        "readiness" => cmd_readiness(&e, &a),
+        "fleet" => cmd_fleet(&e, &a),
+        "restore" => cmd_restore(&e, &a),
+        "repair" => cmd_repair(&e, &a),
+        "profiles" => {
+            let list = ProfileStore::new(&e.paths).list();
+            if a.has("--json") {
+                return json(&list);
+            }
+            for p in list {
+                println!("{}  {:?}  {}", p.id, p.kind, p.name);
+            }
+            Ok(())
+        }
+        "systems" => {
+            let list = SystemsStore::new(&e.paths).list();
+            if a.has("--json") {
+                return json(&list);
+            }
+            for s in list {
+                println!(
+                    "{}  role={:?} trusted={} favorite={}{}",
+                    s.nickname,
+                    s.role,
+                    s.trusted,
+                    s.favorite,
+                    if s.is_this_computer { " (this computer)" } else { "" }
+                );
+            }
+            Ok(())
+        }
+        other => Err(CliError(format!("Unknown command {other}. Run `roadie-pp help`."))),
+    }
+}
+
+fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    match run(&argv) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(CliError(m)) => {
+            end_progress();
+            eprintln!("Error: {m}");
+            ExitCode::from(1)
+        }
+    }
+}

@@ -1,0 +1,675 @@
+// =============================================================================
+// File        : external.rs
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Description : Files a show uses from OUTSIDE ProPresenter's folders
+//               (Dropbox, Desktop, Downloads, Videos, other drives). Finds
+//               them by scanning ProPresenter's files for links, documents
+//               every one (even missing ones), packs the chosen ones, and
+//               on import puts them back in the matching standard folder
+//               of the receiving computer - which may be the other OS:
+//               "Movies" on a Mac becomes "Videos" on Windows, and drives
+//               are matched by name/label, never by drive letter.
+// Author      : Rocky Cooper (id10tmau5)
+// Version     : 1.0.0
+// Created     : 2026-12-21
+// License     : MIT
+// =============================================================================
+
+use crate::decoders;
+use crate::error::{Result, RoadieError};
+use crate::model::{ItemKey, Locations, Platform, Root};
+use crate::paths::{self, file_kind, FileKind};
+use crate::platform;
+use crate::scan;
+use crate::support::{Cancel, Phase, Progress};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+/// Which standard place an outside file lives in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExternalRootTag {
+    Home,
+    Documents,
+    Downloads,
+    Music,
+    Pictures,
+    /// Movies (macOS) / Videos (Windows).
+    Movies,
+    Desktop,
+    AppSupport,
+    Shared,
+    /// Another drive or volume, matched by name/label.
+    Volume,
+    /// Somewhere else on the startup/system disk (never placed back there).
+    Boot,
+    /// Font files the show uses (experimental transfer).
+    Fonts,
+}
+
+impl ExternalRootTag {
+    pub const ALL: [ExternalRootTag; 12] = [
+        Self::Home,
+        Self::Documents,
+        Self::Downloads,
+        Self::Music,
+        Self::Pictures,
+        Self::Movies,
+        Self::Desktop,
+        Self::AppSupport,
+        Self::Shared,
+        Self::Volume,
+        Self::Boot,
+        Self::Fonts,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::Documents => "documents",
+            Self::Downloads => "downloads",
+            Self::Music => "music",
+            Self::Pictures => "pictures",
+            Self::Movies => "movies",
+            Self::Desktop => "desktop",
+            Self::AppSupport => "appSupport",
+            Self::Shared => "shared",
+            Self::Volume => "volume",
+            Self::Boot => "boot",
+            Self::Fonts => "fonts",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|t| t.as_str() == s)
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Home => "Home folder",
+            Self::Documents => "Documents",
+            Self::Downloads => "Downloads",
+            Self::Music => "Music",
+            Self::Pictures => "Pictures",
+            Self::Movies => "Movies / Videos",
+            Self::Desktop => "Desktop",
+            Self::AppSupport => "Application data",
+            Self::Shared => "Shared / Public folder",
+            Self::Volume => "Another drive",
+            Self::Boot => "Elsewhere on the startup disk",
+            Self::Fonts => "Fonts used by the show",
+        }
+    }
+}
+
+/// This computer's folder for a tag. Windows uses Known Folders (which may
+/// be redirected to any drive); macOS uses the fixed folders under `home`.
+pub fn tag_folder(tag: ExternalRootTag, home: &Path) -> Option<PathBuf> {
+    // Known Folders describe the signed-in user; a different `home` (tests,
+    // another profile) falls back to the standard names below it.
+    let known = Platform::current() == Platform::Windows && dirs::home_dir().as_deref() == Some(home);
+    let win = Platform::current() == Platform::Windows;
+    let pick = |k: Option<PathBuf>, name: &str| if known { k.or_else(|| Some(home.join(name))) } else { Some(home.join(name)) };
+    match tag {
+        ExternalRootTag::Home => Some(home.to_path_buf()),
+        ExternalRootTag::Documents => pick(dirs::document_dir(), "Documents"),
+        ExternalRootTag::Downloads => pick(dirs::download_dir(), "Downloads"),
+        ExternalRootTag::Music => pick(dirs::audio_dir(), "Music"),
+        ExternalRootTag::Pictures => pick(dirs::picture_dir(), "Pictures"),
+        ExternalRootTag::Movies => pick(dirs::video_dir(), if win { "Videos" } else { "Movies" }),
+        ExternalRootTag::Desktop => pick(dirs::desktop_dir(), "Desktop"),
+        ExternalRootTag::AppSupport => {
+            if win {
+                pick(dirs::config_dir(), "AppData/Roaming")
+            } else {
+                Some(home.join("Library/Application Support"))
+            }
+        }
+        ExternalRootTag::Shared => {
+            if win {
+                dirs::public_dir()
+            } else {
+                Some(PathBuf::from("/Users/Shared"))
+            }
+        }
+        ExternalRootTag::Fonts => Some(platform::user_font_dir(home)),
+        ExternalRootTag::Volume | ExternalRootTag::Boot => None,
+    }
+}
+
+/// One outside file or folder the show refers to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalReference {
+    pub original_path: String,
+    pub exists: bool,
+    pub is_directory: bool,
+    pub size: u64,
+    pub file_count: u64,
+    pub root_tag: ExternalRootTag,
+    pub volume_name: Option<String>,
+    /// Forward-slash path below the tag folder (or volume root).
+    pub relative_path: String,
+    /// ProPresenter files that use it (first 20).
+    pub referenced_by: Vec<String>,
+    pub is_program: bool,
+    pub included: bool,
+}
+
+impl ExternalReference {
+    /// "<tag>/<rel>" or "volume/<name>/<rel>".
+    pub fn key_path(&self) -> String {
+        match (&self.root_tag, &self.volume_name) {
+            (ExternalRootTag::Volume, Some(v)) => format!("volume/{v}/{}", self.relative_path),
+            (tag, _) => format!("{}/{}", tag.as_str(), self.relative_path),
+        }
+    }
+
+    pub fn key(&self) -> Option<ItemKey> {
+        ItemKey::new(Root::External, &self.key_path()).ok()
+    }
+
+    /// "external/<tag>" or "external/volume/<name>": placement is chosen per group.
+    pub fn group_key(&self) -> String {
+        group_key_for(&self.key_path())
+    }
+
+    pub fn location_title(&self) -> String {
+        match (&self.root_tag, &self.volume_name) {
+            (ExternalRootTag::Volume, Some(v)) => format!("Drive \"{v}\""),
+            (t, _) => t.title().to_string(),
+        }
+    }
+}
+
+/// Group for an external key path ("movies/a/b" -> "external/movies").
+pub fn group_key_for(key_path: &str) -> String {
+    let parts: Vec<&str> = key_path.split('/').collect();
+    if parts.first() == Some(&"volume") && parts.len() > 1 {
+        format!("external/volume/{}", parts[1])
+    } else {
+        format!("external/{}", parts.first().copied().unwrap_or(""))
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalScanResult {
+    pub references: Vec<ExternalReference>,
+    pub scanned_files: u64,
+}
+
+impl ExternalScanResult {
+    pub fn found(&self) -> Vec<&ExternalReference> {
+        self.references.iter().filter(|r| r.exists).collect()
+    }
+    pub fn missing(&self) -> Vec<&ExternalReference> {
+        self.references.iter().filter(|r| !r.exists).collect()
+    }
+}
+
+/// Extensions never scanned for links (media, fonts, archives).
+pub const SKIP_EXTENSIONS: [&str; 36] = [
+    "mov", "mp4", "m4v", "avi", "mkv", "mpg", "mpeg", "webm", "mxf", "wmv", "mp3", "m4a", "wav", "aif", "aiff", "aac", "flac", "ogg",
+    "jpg", "jpeg", "png", "gif", "tif", "tiff", "heic", "bmp", "psd", "webp", "ttf", "otf", "ttc", "dfont", "woff", "woff2", "zip", "pdf",
+];
+
+pub fn skip_extension(path: &Path) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    SKIP_EXTENSIONS.contains(&ext.as_str())
+}
+
+/// Finds outside files referenced by ProPresenter's files.
+pub struct ReferenceScanner<'a> {
+    pub locations: &'a Locations,
+    pub home: PathBuf,
+    /// Experimental: also look inside gzip, zip and LevelDB files.
+    pub expand_compressed: bool,
+}
+
+impl<'a> ReferenceScanner<'a> {
+    pub fn new(locations: &'a Locations) -> Self {
+        ReferenceScanner { locations, home: locations.home.clone(), expand_compressed: false }
+    }
+
+    /// Scans; every reference is documented (missing ones too).
+    pub fn scan(&self, progress: &Progress, cancel: &Cancel) -> Result<ExternalScanResult> {
+        let mut files: Vec<(PathBuf, String)> = Vec::new();
+        for (root, base) in [(Root::Docs, &self.locations.docs), (Root::Support, &self.locations.support)] {
+            for f in scan::walk(base).files {
+                if f.relative.starts_with("Media/") || f.size > decoders::MAX_INPUT as u64 {
+                    continue;
+                }
+                let ext = f.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+                if skip_extension(&f.path) && !(self.expand_compressed && ext == "zip") {
+                    continue;
+                }
+                files.push((f.path, format!("{}/{}", root.as_str(), f.relative)));
+            }
+        }
+        progress.begin(Phase::Scanning, files.len() as u64, 0);
+        let mut referenced_by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (path, label) in &files {
+            cancel.check()?;
+            progress.advance(1, label);
+            for buf in decoders::buffers(path, self.expand_compressed) {
+                for cand in candidates(&buf) {
+                    if let Some(resolved) = self.resolve(&cand) {
+                        let list = referenced_by.entry(resolved).or_default();
+                        if list.len() < 20 && !list.contains(label) {
+                            list.push(label.clone());
+                        }
+                    }
+                }
+            }
+        }
+        progress.finish_phase();
+        let mut refs: Vec<ExternalReference> = referenced_by.into_iter().filter_map(|(p, by)| self.classify(&p, by)).collect();
+        refs.sort_by_key(|r| r.key_path());
+        Ok(ExternalScanResult { references: refs, scanned_files: files.len() as u64 })
+    }
+
+    /// Normalizes a candidate to an absolute path on this computer, or
+    /// None when it's inside ProPresenter/Roadie or a system location.
+    /// Missing files are kept (documented as missing).
+    fn resolve(&self, candidate: &str) -> Option<String> {
+        let mut c = candidate.to_string();
+        let mut tries = 0;
+        loop {
+            let path = PathBuf::from(&c);
+            if path.exists() || tries >= 3 || c.len() < 4 {
+                break;
+            }
+            c.pop();
+            tries += 1;
+        }
+        if !PathBuf::from(&c).exists() {
+            c = candidate.to_string();
+        }
+        let path = PathBuf::from(&c);
+        if !path.is_absolute() {
+            return None;
+        }
+        for own in self.locations.protected() {
+            if paths::is_inside(&path, &own) {
+                return None;
+            }
+        }
+        let under_home = paths::is_inside(&path, &self.home);
+        if !under_home && platform::system_prefixes().iter().any(|s| !s.as_os_str().is_empty() && paths::is_inside(&path, s)) {
+            return None;
+        }
+        Some(c)
+    }
+
+    /// Tag + relative path for an absolute path on this computer.
+    pub fn classify(&self, path_str: &str, referenced_by: Vec<String>) -> Option<ExternalReference> {
+        let path = PathBuf::from(path_str);
+        let kind = file_kind(&path);
+        let exists = matches!(kind, FileKind::File | FileKind::Dir);
+        let is_directory = kind == FileKind::Dir;
+        let (tag, volume, rel) = self.tag_for(&path)?;
+        if rel.is_empty() || paths::validate_relative(&rel).is_err() {
+            return None;
+        }
+        let (size, count, is_program) = if exists {
+            let w = scan::walk(&path);
+            let prog = w.files.iter().any(|f| crate::validate::looks_like_program(&f.path));
+            (w.total_bytes(), w.files.len() as u64, prog)
+        } else {
+            (0, 0, false)
+        };
+        Some(ExternalReference {
+            original_path: path_str.to_string(),
+            exists,
+            is_directory,
+            size,
+            file_count: count,
+            root_tag: tag,
+            volume_name: volume,
+            relative_path: rel,
+            referenced_by,
+            is_program,
+            included: false,
+        })
+    }
+
+    fn tag_for(&self, path: &Path) -> Option<(ExternalRootTag, Option<String>, String)> {
+        // Known folders first: on Windows they may live on any drive
+        // letter (Documents on D:, say), and that must still read as
+        // "Documents", not as a separate drive.
+        let mut candidates: Vec<(ExternalRootTag, PathBuf)> = [
+            ExternalRootTag::Documents,
+            ExternalRootTag::Downloads,
+            ExternalRootTag::Music,
+            ExternalRootTag::Pictures,
+            ExternalRootTag::Movies,
+            ExternalRootTag::Desktop,
+            ExternalRootTag::AppSupport,
+            ExternalRootTag::Shared,
+            ExternalRootTag::Home,
+        ]
+        .iter()
+        .filter_map(|t| tag_folder(*t, &self.home).map(|p| (*t, p)))
+        .collect();
+        candidates.sort_by_key(|(_, p)| std::cmp::Reverse(p.components().count()));
+        for (tag, base) in candidates {
+            if paths::is_inside(path, &base) && path != base {
+                let rel = paths::relative_path(path, &base).or_else(|| {
+                    // Case differs (macOS/Windows file systems): rebuild by count.
+                    let n = base.components().count();
+                    let parts: Vec<String> = path.components().skip(n).map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+                    Some(parts.join("/"))
+                })?;
+                return Some((tag, None, rel));
+            }
+        }
+        if let Some((name, root)) = platform::volume_of(path) {
+            let rel = paths::relative_path(path, &root)?;
+            if paths::validate_component(&name).is_err() {
+                return None;
+            }
+            return Some((ExternalRootTag::Volume, Some(name), rel));
+        }
+        let parts: Vec<String> = path
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        Some((ExternalRootTag::Boot, None, parts.join("/")))
+    }
+}
+
+/// Percent-decodes a URL path.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Turns a file URL into a local path for this OS.
+pub fn file_url_to_path(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("file://")?;
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    let decoded = percent_decode(rest);
+    if !decoded.starts_with('/') {
+        return None;
+    }
+    let b = decoded.as_bytes();
+    // file:///C:/x -> C:\x
+    if b.len() >= 3 && b[1].is_ascii_alphabetic() && b[2] == b':' {
+        return Some(decoded[1..].replace('/', "\\"));
+    }
+    Some(decoded)
+}
+
+/// Absolute path for this OS from a link.
+pub fn path_to_file_url(path: &str) -> String {
+    let mut out = String::from("file://");
+    let normalized = path.replace('\\', "/");
+    if !normalized.starts_with('/') {
+        out.push('/');
+    }
+    for ch in normalized.chars() {
+        match ch {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '/' | '-' | '_' | '.' | '~' | ':' => out.push(ch),
+            c => {
+                let mut buf = [0u8; 4];
+                for byte in c.encode_utf8(&mut buf).bytes() {
+                    out.push_str(&format!("%{byte:02X}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Candidate paths in a buffer: file:// URLs plus raw absolute paths.
+pub fn candidates(data: &[u8]) -> Vec<String> {
+    fn stop(b: u8) -> bool {
+        b < 0x20 || b == b'"' || b == b'<' || b == b'>' || b == 0x7F
+    }
+    let mut out = Vec::new();
+    let n = data.len();
+    let mut i = 0;
+    while i < n {
+        let rest = &data[i..];
+        let url = rest.starts_with(b"file://");
+        let raw_unix = rest.starts_with(b"/Users/") || rest.starts_with(b"/Volumes/");
+        let raw_win = rest.len() > 3
+            && rest[0].is_ascii_alphabetic()
+            && rest[1] == b':'
+            && rest[2] == b'\\'
+            && (i == 0 || stop(data[i - 1]) || data[i - 1] == b' ');
+        if url || raw_unix || raw_win {
+            let mut j = i;
+            while j < n && !stop(data[j]) && j - i < 2048 {
+                j += 1;
+            }
+            let s = String::from_utf8_lossy(&data[i..j]).into_owned();
+            if url {
+                if let Some(p) = file_url_to_path(&s) {
+                    out.push(p);
+                }
+            } else {
+                out.push(s);
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+// MARK: - Placement on import ------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExternalPlacement {
+    /// The matching standard folder for this computer's user.
+    SameLocation,
+    /// Under a folder the user picks (structure kept).
+    ChosenFolder,
+    Skip,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternalOptions {
+    /// Placement per group key ("external/movies").
+    pub placements: HashMap<String, ExternalPlacement>,
+    pub chosen_folder: Option<PathBuf>,
+    pub home: PathBuf,
+}
+
+impl ExternalOptions {
+    pub fn new(home: PathBuf) -> Self {
+        ExternalOptions { placements: HashMap::new(), chosen_folder: None, home }
+    }
+}
+
+/// Where outside files land on this computer.
+pub struct ExternalMapper<'a> {
+    pub options: &'a ExternalOptions,
+}
+
+impl ExternalMapper<'_> {
+    /// True when "same place" works for this group here.
+    pub fn same_location_allowed(&self, group_key: &str) -> bool {
+        let probe = format!("{}/x", group_key.trim_start_matches("external/"));
+        let probe = if probe.starts_with("appSupport/") { "appSupport/RenewedVision/x".to_string() } else { probe };
+        self.same_location_base(&probe).is_some()
+    }
+
+    /// (base folder, number of key components the base consumes).
+    fn same_location_base(&self, key_path: &str) -> Option<(PathBuf, usize)> {
+        let comps: Vec<&str> = key_path.split('/').collect();
+        let tag = ExternalRootTag::parse(comps.first()?)?;
+        match tag {
+            ExternalRootTag::Boot => None,
+            ExternalRootTag::Volume => {
+                let base = platform::find_volume(comps.get(1)?)?;
+                let probe = base.join(format!(".roadie-write-test-{}", crate::util::new_id()));
+                let ok = std::fs::write(&probe, b"x").is_ok();
+                let _ = std::fs::remove_file(&probe);
+                if ok {
+                    Some((base, 2))
+                } else {
+                    None
+                }
+            }
+            ExternalRootTag::AppSupport => {
+                // Only ProPresenter's own vendor folder, never the rest.
+                if comps.get(1) != Some(&"RenewedVision") {
+                    return None;
+                }
+                Some((tag_folder(tag, &self.options.home)?, 1))
+            }
+            ExternalRootTag::Fonts => {
+                if comps.len() != 2 {
+                    return None;
+                }
+                Some((tag_folder(tag, &self.options.home)?, 1))
+            }
+            _ => {
+                let base = tag_folder(tag, &self.options.home)?;
+                // Never into hidden folders or ~/Library.
+                let rest = &comps[1..];
+                if rest.first().is_some_and(|c| c.starts_with('.') || c.eq_ignore_ascii_case("Library")) && tag == ExternalRootTag::Home {
+                    return None;
+                }
+                Some((base, 1))
+            }
+        }
+    }
+
+    /// Destination for one external payload path.
+    pub fn destination(&self, key: &ItemKey, placement: ExternalPlacement) -> Result<PathBuf> {
+        if key.root != Root::External {
+            return Err(RoadieError::InvalidPath(key.to_string()));
+        }
+        match placement {
+            ExternalPlacement::Skip => Err(RoadieError::Unsupported("This group is set to Skip.".into())),
+            ExternalPlacement::SameLocation => {
+                let (base, used) = self.same_location_base(&key.path).ok_or_else(|| {
+                    RoadieError::Unsupported(format!(
+                        "\"{}\" can't go back to the same place on this computer. Choose a folder instead.",
+                        key.path
+                    ))
+                })?;
+                let rest: Vec<&str> = key.path.split('/').skip(used).collect();
+                paths::safe_destination(&base, &rest.join("/"))
+            }
+            ExternalPlacement::ChosenFolder => {
+                let base = self.options.chosen_folder.as_ref().ok_or_else(|| RoadieError::Unsupported("Choose a folder first.".into()))?;
+                paths::safe_destination(base, &key.path)
+            }
+        }
+    }
+
+    /// Folder a whole group lands in for a placement (None = not possible here).
+    pub fn base_folder(&self, group_key: &str, placement: ExternalPlacement) -> Option<PathBuf> {
+        let tail = group_key.trim_start_matches("external/");
+        match placement {
+            ExternalPlacement::Skip => None,
+            ExternalPlacement::ChosenFolder => self.options.chosen_folder.as_ref().map(|b| paths::join_rel(b, tail)),
+            ExternalPlacement::SameLocation => {
+                if !self.same_location_allowed(group_key) {
+                    return None;
+                }
+                let probe = if tail.starts_with("appSupport") { "appSupport/RenewedVision/x".to_string() } else { format!("{tail}/x") };
+                let (base, _) = self.same_location_base(&probe)?;
+                Some(base)
+            }
+        }
+    }
+
+    /// Placement for a group (default: same place when possible).
+    pub fn placement_for(&self, group_key: &str) -> ExternalPlacement {
+        match self.options.placements.get(group_key) {
+            Some(p) => *p,
+            None if self.same_location_allowed(group_key) => ExternalPlacement::SameLocation,
+            None if self.options.chosen_folder.is_some() => ExternalPlacement::ChosenFolder,
+            None => ExternalPlacement::Skip,
+        }
+    }
+
+    /// Folders to add as ProPresenter Search Paths after a chosen-folder import.
+    pub fn search_paths(&self, groups: &[String]) -> Vec<PathBuf> {
+        let Some(base) = &self.options.chosen_folder else { return vec![] };
+        groups.iter().map(|g| paths::join_rel(base, g.trim_start_matches("external/"))).collect()
+    }
+}
+
+/// EXTERNAL-FILES.txt for an archive.
+pub fn report(refs: &[ExternalReference]) -> String {
+    let mut lines = vec![
+        "ROADIE FOR PROPRESENTER - FILES OUTSIDE PROPRESENTER'S FOLDERS".to_string(),
+        "=".repeat(62),
+        String::new(),
+        "These are files the show links to that live outside ProPresenter's own folders.".to_string(),
+        String::new(),
+    ];
+    for (title, filter) in [("INCLUDED IN THIS ARCHIVE", 0u8), ("FOUND BUT NOT INCLUDED", 1), ("ALREADY MISSING ON THE SOURCE COMPUTER", 2)]
+    {
+        let group: Vec<&ExternalReference> = refs
+            .iter()
+            .filter(|r| match filter {
+                0 => r.included,
+                1 => r.exists && !r.included,
+                _ => !r.exists,
+            })
+            .collect();
+        lines.push(format!("{title} ({})", group.len()));
+        lines.push("-".repeat(40));
+        if group.is_empty() {
+            lines.push("(none)".into());
+        }
+        for r in group {
+            lines.push(format!("- {}", r.original_path));
+            lines.push(format!("    place: {} / {}", r.location_title(), r.relative_path));
+            if !r.referenced_by.is_empty() {
+                lines.push(format!("    used by: {}", r.referenced_by.join(", ")));
+            }
+        }
+        lines.push(String::new());
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls_and_candidates() {
+        assert_eq!(file_url_to_path("file:///Users/a/My%20Movie.mov").unwrap(), "/Users/a/My Movie.mov");
+        assert_eq!(file_url_to_path("file:///C:/Users/a/x.mp4").unwrap(), "C:\\Users\\a\\x.mp4");
+        assert_eq!(path_to_file_url("/Users/a/My Movie.mov"), "file:///Users/a/My%20Movie.mov");
+        assert_eq!(path_to_file_url("C:\\Users\\a\\x.mp4"), "file:///C:/Users/a/x.mp4");
+        let data = b"\x0a\x30file:///Users/a/bg%20one.png\x22\x00 junk /Volumes/Show/loop.mov\x01 D:\\Media\\x.mp4\x00";
+        let c = candidates(data);
+        assert!(c.contains(&"/Users/a/bg one.png".to_string()));
+        assert!(c.contains(&"/Volumes/Show/loop.mov".to_string()));
+        assert!(c.contains(&"D:\\Media\\x.mp4".to_string()));
+        assert_eq!(group_key_for("volume/Show Drive/a/b"), "external/volume/Show Drive");
+        assert_eq!(group_key_for("movies/a"), "external/movies");
+    }
+}
