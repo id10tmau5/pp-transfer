@@ -184,7 +184,7 @@ jobs:
           find "$B" -maxdepth 2 \( -name '*.dmg' -o -name '*-setup.exe' -o -name '*.msi' \) -exec cp {} dist/ \;
           if [[ -d "$B/macos" ]]; then (cd "$B/macos" && ditto -c -k --keepParent "Roadie for ProPresenter.app" "$GITHUB_WORKSPACE/dist/Roadie-for-ProPresenter-$V-macos-universal.app.zip"); fi
           ls -la dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: roadie-${{ runner.os }}
           path: dist/*
