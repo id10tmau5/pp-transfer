@@ -583,10 +583,20 @@ impl RunLock {
             fs::create_dir_all(parent).ctx("create folder", parent)?;
         }
         let file = OpenOptions::new().create(true).truncate(false).write(true).open(path).ctx("open", path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(RunLock { _file: file }),
-            Err(fs::TryLockError::WouldBlock) => Err(RoadieError::AnotherRunInProgress),
-            Err(fs::TryLockError::Error(e)) => Err(RoadieError::Io(format!("Couldn't lock \"{}\": {e}", path.display()))),
+        // A lock that was released a moment ago can still look held for a
+        // few milliseconds (for example while a helper process another
+        // thread just started is still being set up), so a task that starts
+        // right after another finishes gets a short grace period.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(RunLock { _file: file }),
+                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(fs::TryLockError::WouldBlock) => return Err(RoadieError::AnotherRunInProgress),
+                Err(fs::TryLockError::Error(e)) => return Err(RoadieError::Io(format!("Couldn't lock \"{}\": {e}", path.display()))),
+            }
         }
     }
 }
