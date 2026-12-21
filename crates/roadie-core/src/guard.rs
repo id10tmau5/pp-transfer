@@ -221,35 +221,58 @@ mod tests {
             true
         }
     }
-    struct Answer(LaunchDecision, Duration);
+    /// Answers after a delay, noting whether the task was paused while asking.
+    struct Answer {
+        decision: LaunchDecision,
+        delay: Duration,
+        cancel: Cancel,
+        saw_paused: Arc<std::sync::atomic::AtomicBool>,
+    }
     impl LaunchPrompt for Answer {
         fn ask(&self, _: TaskKind, _: Duration) -> LaunchDecision {
-            std::thread::sleep(self.1);
-            self.0
+            self.saw_paused.store(self.cancel.is_paused(), Ordering::SeqCst);
+            std::thread::sleep(self.delay);
+            self.decision
         }
+    }
+
+    /// True once `f` holds, checking every 10 ms for up to 10 seconds.
+    fn wait_until(f: impl Fn() -> bool) -> bool {
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < end {
+            if f() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        f()
     }
 
     fn run(answer: LaunchDecision, delay: Duration, timeout: Duration) -> (GuardReport, Vec<(u32, ProcessAction)>, bool) {
         let fake = Arc::new(Fake { running: Mutex::new(vec![]), log: Mutex::new(vec![]) });
         let cancel = Cancel::new();
+        let saw_paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let prompt = Answer { decision: answer, delay, cancel: cancel.clone(), saw_paused: saw_paused.clone() };
         let g = LaunchGuard::start_with(
             TaskKind::Import,
             cancel.clone(),
             RunLog::null(),
-            Arc::new(Answer(answer, delay)),
+            Arc::new(prompt),
             fake.clone(),
             Duration::from_millis(20),
             timeout,
         );
         fake.running.lock().unwrap().push(42);
-        std::thread::sleep(Duration::from_millis(60));
-        let paused_meanwhile = cancel.is_paused();
-        std::thread::sleep(delay.min(timeout) + Duration::from_millis(150));
-        assert!(!cancel.is_paused(), "the task resumes after the answer");
+        // Wait for what should happen instead of fixed sleeps: busy CI
+        // machines can be slow to schedule the watcher thread.
+        assert!(wait_until(|| fake.log.lock().unwrap().len() >= 2), "frozen, then closed or resumed");
+        assert!(wait_until(|| !cancel.is_paused()), "the task resumes after the answer");
+        // A few more polls, so "isn't asked about again" is really tested.
+        std::thread::sleep(Duration::from_millis(100));
         let report = g.report();
         drop(g);
         let log = fake.log.lock().unwrap().clone();
-        (report, log, paused_meanwhile)
+        (report, log, saw_paused.load(Ordering::SeqCst))
     }
 
     #[test]

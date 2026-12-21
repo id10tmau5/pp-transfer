@@ -155,13 +155,14 @@ mod cancel_tests {
         c.pause();
         let c2 = c.clone();
         let t = std::thread::spawn(move || {
-            let start = Instant::now();
             c2.check().unwrap();
-            start.elapsed().as_millis()
+            Instant::now()
         });
         std::thread::sleep(std::time::Duration::from_millis(300));
+        let resumed_at = Instant::now();
         c.resume();
-        assert!(t.join().unwrap() >= 250);
+        // However late the thread got going, it can't get past check() before the resume.
+        assert!(t.join().unwrap() >= resumed_at);
         c.pause();
         let c3 = c.clone();
         let t = std::thread::spawn(move || c3.check());
