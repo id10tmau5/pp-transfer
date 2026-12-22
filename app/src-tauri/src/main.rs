@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : main.rs (Roadie desktop app)
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Tauri 2 shell around the shared engine. The web UI can only
 //               call the commands listed here (see capabilities/), and every
 //               command goes through the same engine checks as the
@@ -36,7 +36,7 @@ use roadie_core::space::SpaceReport;
 use roadie_core::support::{Cancel, Progress, ProgressUpdate};
 use roadie_core::system::{self, DestinationInfo, SystemSnapshot};
 use roadie_core::validate::{self, ValidatedArchive};
-use roadie_core::{facts, fonts, hardware, layout, recovery, repair, scan, speed, util};
+use roadie_core::{disclaimer, facts, fonts, hardware, layout, recovery, repair, scan, speed, util};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -256,8 +256,35 @@ async fn app_info(state: State<'_, AppState>) -> Res<AppInfo> {
 }
 
 #[tauri::command]
-fn save_settings(state: State<'_, AppState>, settings: ToolSettings) -> Res<()> {
+fn save_settings(state: State<'_, AppState>, mut settings: ToolSettings) -> Res<()> {
+    // Acceptance is only ever recorded by accept_disclaimer, never by a settings save.
+    let current = state.engine().settings.clone();
+    settings.disclaimer_version = current.disclaimer_version;
+    settings.disclaimer_accepted_at = current.disclaimer_accepted_at;
     state.reload(settings)
+}
+
+/// The disclaimer text, and when it was accepted here (if it was).
+#[tauri::command]
+fn disclaimer_info(state: State<'_, AppState>) -> disclaimer::DisclaimerText {
+    let s = &state.engine().settings;
+    disclaimer::text(s.disclaimer_accepted().then(|| s.disclaimer_accepted_at.clone()).flatten())
+}
+
+/// Records that the disclaimer was accepted on this computer.
+#[tauri::command]
+fn accept_disclaimer(state: State<'_, AppState>) -> Res<disclaimer::DisclaimerText> {
+    let mut s = state.engine().settings.clone();
+    s.accept_disclaimer();
+    let at = s.disclaimer_accepted_at.clone();
+    state.reload(s)?;
+    Ok(disclaimer::text(at))
+}
+
+/// "Quit" on the first-launch disclaimer.
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle) {
+    app.exit(0);
 }
 
 #[tauri::command]
@@ -1025,6 +1052,9 @@ fn main() {
             restore_copy,
             restore_delete,
             launch_guard_answer,
+            disclaimer_info,
+            accept_disclaimer,
+            quit_app,
             export_repair_check,
             export_repair,
             export_discard,

@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : manage.ts
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Home, restore points, readiness, fleet, systems, profiles
 //               and settings screens.
 // Author      : Rocky Cooper (id10tmau5)
@@ -11,6 +11,7 @@
 
 import { api, KnownSystem, pick, Profile, Settings } from "./api.js";
 import { bytes, clear, errorBox, h, ProgressPanel, toggle, when } from "./dom.js";
+import { aboutSection, beforeChanges, beforeChangesSentence } from "./disclaimer.js";
 import { renderPicker } from "./restorepick.js";
 import { app } from "./state.js";
 
@@ -39,7 +40,7 @@ export function renderHome(view: HTMLElement): void {
 // MARK: - Restore points ---------------------------------------------------------------------------
 
 export async function renderRestore(view: HTMLElement): Promise<void> {
-  view.append(h("h1", {}, "Restore points"), h("p", { class: "lead" }, "Each import saves what it replaced before changing anything. Undo puts it all back, and the undo gets its own restore point so it can be undone too. Restore points are never deleted automatically."));
+  view.append(h("h1", {}, "Restore points"), h("p", { class: "lead" }, "Each import saves what it replaced before changing anything. Undo puts it all back, and the undo gets its own restore point so it can be undone too. Restore points are never deleted automatically."), beforeChanges());
   const list = await api.restoreList();
   if (!list.length) {
     view.append(h("p", { class: "muted" }, "No restore points yet."));
@@ -58,7 +59,7 @@ export async function renderRestore(view: HTMLElement): Promise<void> {
       h("td", {}, h("span", { class: `tag ${cls}` }, label)),
       h("td", {}, h("div", { class: "row" },
         undoable ? h("button", { class: "btn primary", onclick: async () => {
-          if (!(await pick.ask(`Undo “${info.title}”? Everything it changed goes back to how it was.`, "Undo", "Undo"))) return;
+          if (!(await pick.ask(`Undo “${info.title}”? Everything it changed goes back to how it was.${beforeChangesSentence()}`, "Undo", "Undo"))) return;
           const panel = new ProgressPanel("Undoing", "Putting the originals back.", false);
           view.prepend(panel.el);
           app.busy = true;
@@ -258,5 +259,6 @@ export function renderSettings(view: HTMLElement): void {
 
   view.append(h("div", { class: "question" }, h("h3", {}, "Hidden notes"), h("p", { class: "help" }, `${s.suppressedAdvisories.length} note(s) hidden on this computer. Warnings are never hidden.`),
     h("button", { class: "btn", disabled: !s.suppressedAdvisories.length, onclick: async () => { s.suppressedAdvisories = []; await save(); app.go("settings"); } }, "Show all notes again")));
+  view.append(aboutSection());
   view.append(h("p", {}, status), h("p", { class: "muted small" }, `${app.i.name} ${app.i.version} · `, h("span", { class: "mono" }, app.i.homepage)));
 }

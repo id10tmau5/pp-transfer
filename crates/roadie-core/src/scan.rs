@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : scan.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Finds what exists: classifies ProPresenter folders into
 //               categories, walks folders without ever following links,
 //               and splits mixed folders (like Configuration) so setup items

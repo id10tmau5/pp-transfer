@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : app.ts
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Entry point: the splash (heartbeat runs at least six times
 //               and until Roadie is ready), loads this computer's details,
 //               wires the sidebar, registers every screen, and shows the
@@ -12,6 +12,7 @@
 // =============================================================================
 
 import { api, LaunchQuestion, onEvent } from "./api.js";
+import { loadDisclaimer, renderFinePrint, requireAcceptance } from "./disclaimer.js";
 import { clock, errorBox, h, ProgressPanel } from "./dom.js";
 import { renderExport } from "./export.js";
 import { renderImport } from "./import.js";
@@ -80,6 +81,7 @@ async function start(): Promise<void> {
   const status = document.getElementById("splash-status");
   if (status) status.textContent = "Checking this computer…";
   try {
+    await loadDisclaimer();
     await app.refresh();
   } catch (e) {
     view.replaceChildren(errorBox("Roadie couldn't start", e));
@@ -99,7 +101,11 @@ async function start(): Promise<void> {
   });
   if (status) status.textContent = "Ready";
   await app.go("home");
+  renderFinePrint();
   hideSplash(shown);
+  // First launch on this computer: the disclaimer must be accepted before anything else.
+  await splashGone;
+  await requireAcceptance();
 }
 
 /** Heartbeat passes always shown (each about 0.9 s). */
@@ -107,6 +113,8 @@ const MIN_BEATS = 6;
 let beats = 0;
 let appReady = false;
 let splashDone = false;
+let splashLeft: () => void = () => undefined;
+const splashGone = new Promise<void>((resolve) => { splashLeft = resolve; });
 
 /** Counts heartbeat passes from the moment the page loads. */
 document.getElementById("ecg-head")?.addEventListener("animationiteration", () => {
@@ -124,7 +132,7 @@ function maybeFinishSplash(): void {
   window.setTimeout(() => {
     splash?.classList.add("gone");
     document.body.classList.remove("booting");
-    window.setTimeout(() => splash?.remove(), 700);
+    window.setTimeout(() => { splash?.remove(); splashLeft(); }, 700);
   }, 450);
 }
 

@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : external.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Files a show uses from OUTSIDE ProPresenter's folders
 //               (Dropbox, Desktop, Downloads, Videos, other drives). Finds
 //               them by scanning ProPresenter's files for links, documents

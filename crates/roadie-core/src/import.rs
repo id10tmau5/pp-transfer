@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : import.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Imports a verified archive onto this computer.
 //                 1. Plan (read-only): compare each chosen item with what is
 //                    here: new, changed, identical, or blocked by something

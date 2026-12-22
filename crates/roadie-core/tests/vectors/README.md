@@ -1,7 +1,7 @@
 <!--
 =============================================================================
  File        : README.md (test vectors)
- Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+ Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
  Description : Where the binary test vectors come from.
  Author      : Rocky Cooper (id10tmau5)
  Version     : 1.0.0

@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : build.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Tauri build step (generates the command permission files).
 // Author      : Rocky Cooper (id10tmau5)
 // Version     : 1.0.0

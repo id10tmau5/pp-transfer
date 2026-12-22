@@ -1,6 +1,6 @@
 /* =============================================================================
    File        : app.css
-   Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+   Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
    Description : "Signal" theme: near-black with electric teal/cyan accents.
                  High contrast, large hit targets, visible keyboard focus.
                  Motion (splash heartbeat, fade-ins, progress pulse) is
@@ -276,3 +276,13 @@ body.booting #view { opacity: 0; }
 @keyframes blip { 0% { transform: translateX(-110%); } 70%, 100% { transform: translateX(260%); } }
 @keyframes bar-glow { 0%, 100% { box-shadow: 0 0 0 0 rgba(25, 227, 216, 0); } 50% { box-shadow: 0 0 10px 1px rgba(25, 227, 216, .35); } }
 @keyframes fill-pulse { 0%, 100% { filter: brightness(1); } 50% { filter: brightness(1.25) saturate(1.15); } }
+
+/* ---- Disclaimer ---------------------------------------------------------------------------------- */
+.modal.disclaimer { border-color: var(--teal-deep); max-width: 600px; max-height: 88vh; overflow-y: auto; }
+.modal.disclaimer p { line-height: 1.5; }
+#disclaimer-gate { z-index: 90; background: rgba(0, 0, 0, .85); }
+.fine-print { color: var(--muted); font-size: .72rem; line-height: 1.4; margin: 14px 0 0; opacity: .85; }
+.sidebar .fine-print { margin-top: 8px; }
+.link { background: none; border: 0; padding: 0; color: var(--cyan); font: inherit; text-decoration: underline; cursor: pointer; }
+.link:hover, .link:focus-visible { color: var(--teal); }
+.before-changes { color: var(--muted); border-left: 3px solid var(--caution); padding: 4px 10px; margin: 12px 0; }

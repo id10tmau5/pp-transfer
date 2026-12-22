@@ -1,6 +1,6 @@
 # =============================================================================
 # File        : deny.toml
-# Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+# Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 # Description : cargo-deny policy: known vulnerabilities fail the build,
 #               only permissive licenses are allowed, and crates only come
 #               from crates.io. Checked in CI.

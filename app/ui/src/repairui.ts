@@ -12,6 +12,7 @@
 
 import { Estimate, ProgressUpdate, Suggestion } from "./api.js";
 import { bytes, errorBox, h, plural, ProgressPanel, radioQuestion, rangeText, timeTip } from "./dom.js";
+import { beforeChanges } from "./disclaimer.js";
 import { app } from "./state.js";
 
 /** What the card needs to know about the finished task. */
@@ -107,7 +108,7 @@ export function repairCard(t: RepairTarget): HTMLElement {
       (go as HTMLButtonElement).disabled = false;
     });
     q.querySelector("h3")?.append(timeTip());
-    body.append(q, h("div", { class: "row" }, go, h("button", { class: "btn", onclick: () => void runCheck() }, "Check again")));
+    body.append(q, beforeChanges(), h("div", { class: "row" }, go, h("button", { class: "btn", onclick: () => void runCheck() }, "Check again")));
   }
 
   async function act(choice: string | null): Promise<void> {

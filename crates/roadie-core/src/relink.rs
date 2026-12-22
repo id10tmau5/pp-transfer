@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : relink.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Experimental, opt-in link rewriting. When outside files land
 //               somewhere new on this computer (a chosen folder, a different
 //               user name, or another drive letter), ProPresenter files that

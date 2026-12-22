@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : dom.ts
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Small DOM helpers and shared building blocks: question cards
 //               with a safe "Not sure" choice, advisory lists with "don't
 //               show again on this computer", progress panels with Cancel
@@ -15,6 +15,7 @@
 // =============================================================================
 
 import { api, Advisory, Estimate, ProgressUpdate, SpaceReport } from "./api.js";
+import { finePrint } from "./disclaimer.js";
 
 type Child = Node | string | null | undefined | false;
 type Attrs = Record<string, string | number | boolean | EventListener | null | undefined>;
@@ -267,7 +268,7 @@ export class ProgressPanel {
       await api.cancel();
     } }, "Cancel");
     this.main = h("div", { class: "progress", role: "status", "aria-live": "polite" }, h("h2", { style: "margin-top:0" }, title), h("p", { class: "muted" }, note),
-      this.paused, this.overallBox, this.stats, this.list, cancellable ? h("div", { class: "row" }, cancel) : null);
+      this.paused, this.overallBox, this.stats, this.list, cancellable ? h("div", { class: "row" }, cancel) : null, finePrint());
     this.el = h("div", { class: "progress-wrap" }, this.main);
     ProgressPanel.current = this;
   }

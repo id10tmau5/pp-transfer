@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : advisories.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Plain-language notes, cautions, warnings and blockers shown
 //               before anything happens: version differences (any at all),
 //               risky categories, missing fonts and Bibles, screen and audio

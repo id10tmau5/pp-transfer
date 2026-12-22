@@ -1,7 +1,7 @@
 <!--
 =============================================================================
  File        : README.md
- Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+ Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
  Description : Project overview, install, usage, safety model and limits.
  Author      : Rocky Cooper (id10tmau5)
  Version     : 1.0.0
@@ -18,7 +18,9 @@ Roadie moves a **ProPresenter** show (version 7 and later, including the newer y
 
 Roadie is a desktop app (Rust + Tauri) with a command-line twin (`roadie-pp`). Both run on one shared engine, written in Rust. Roadie has no accounts and no network services, and it never sends anything anywhere.
 
-> ProPresenter is a trademark of Renewed Vision. Roadie is an independent community tool. It is not affiliated with or endorsed by Renewed Vision.
+> **Use at your own risk.** Roadie is free, open-source software, provided "as is" with no warranty. It copies, replaces and removes files on the computers you run it on. It checks its work and keeps restore points, but no software is perfect: **keep your own, separate backup of every computer before using it.** You're responsible for the computers you use it on and the data on them, and the authors and contributors aren't liable for lost data, damaged files or any other problem that results. See the [Disclaimer](#disclaimer) and the [MIT License](LICENSE).
+>
+> Roadie isn't made by, affiliated with or endorsed by Renewed Vision. ProPresenter is a registered trademark of Renewed Vision, LLC.
 
 ---
 
@@ -64,6 +66,8 @@ Download the file for your system from [Releases](../../releases). Every release
 3. Roadie uses Microsoft Edge WebView2, which is built into Windows 11. On Windows 10, the installer downloads it if it's missing.
 
 The command-line tool `roadie-pp` is attached to each release as a separate download for each platform.
+
+**The first time Roadie runs on a computer**, it shows the [disclaimer](#disclaimer). Nothing else can be used until you tick *I've read this and accept the risk* and press **Accept and continue** (or **Quit**). The command line asks you to type `ACCEPT` instead. Accepting in either one counts for both, on that computer.
 
 ---
 
@@ -222,6 +226,7 @@ These are **off by default**, marked **EXPERIMENTAL** in the app, and turned on 
 - **Undo can itself be undone.** Reverting creates its own restore point.
 - **Repairs are safe too.** An export repair builds a new archive beside the old one and swaps it in only once it verifies. An import repair has its own restore point and undoes itself if anything fails to verify.
 - **No automatic deletion.** Restore points are never deleted automatically. Only you can delete one, and you have to confirm.
+- **Still keep your own backups.** None of this replaces a real backup of each computer. See the [Disclaimer](#disclaimer).
 
 **Checks before anything changes:**
 
@@ -253,7 +258,7 @@ Name.roadie/
   Manifest.json          items, categories, sizes, source system snapshot, outside-file references
   Checksums.sha256       SHA-256 of every payload file (shasum-compatible)
   Seal.json              hashes of Manifest.json and Checksums.sha256
-  PROVENANCE.txt         human-readable origin: computer, model, machine ID, OS and ProPresenter
+  PROVENANCE.txt         human-readable origin: computer, model, machine ID, OS and ProPresenter, plus the disclaimer line
                          version/build, date, contents
   EXTERNAL-FILES.txt     every link to a file outside ProPresenter's folders: included, skipped or missing
   SCREENS-AND-AUDIO.txt  the source computer's displays and audio devices
@@ -270,6 +275,7 @@ To verify by hand on macOS: `cd Name.roadie && shasum -a 256 -c Checksums.sha256
 ## Command line
 
 ```bash
+roadie-pp disclaimer                                   # read (and with --accept, accept) the disclaimer
 roadie-pp scan                                         # list everything (! = machine-specific)
 roadie-pp scan --external                              # files the show uses from outside ProPresenter's folders
 roadie-pp layout --out layout.md                       # folder layout report (no file contents)
@@ -295,6 +301,7 @@ On Windows, use the same commands with Windows paths, for example `roadie-pp exp
 
 - **Experimental flags** (all off unless given): `--read-compressed` (scan inside compressed files), `--include-fonts` (export), `--update-links` (import), `--check-license` (readiness).
 - **`--json`** prints machine-readable output for `scan`, `inspect`, `readiness`, `restore list`, `profiles` and `systems`.
+- **The disclaimer comes first.** The first command on a computer prints it and asks you to type `ACCEPT`. Scripts can pass `--accept-disclaimer`, and `roadie-pp disclaimer` shows it any time (`--accept` accepts it).
 - **Nothing is selected by default**, just like in the app. Imports need `--policy`, plus `--yes` or typing `IMPORT`. Repairs need `--yes` or typing `REPAIR`; `--check` only reports.
 - **`repair export`** on its own computer checks every file by checksum, because the original run's file list is gone. That takes longer than the app's repair straight after an export, which only compares sizes and dates.
 - **Free space.** Every export and import prints how much space each drive needs and has. Both stop before changing anything if a drive is short.
@@ -338,6 +345,27 @@ Layout of the repository:
 
 CI runs the tests, the linters and the license and advisory checks on Apple Silicon and Intel Macs, Windows and Linux. It also builds the apps on every push.
 
+## Disclaimer
+
+Roadie for ProPresenter is free, open-source software, provided "as is" with no warranty.
+
+It copies, replaces and removes files on the computers you run it on. Roadie checks its work and keeps restore points, but no software is perfect: keep your own, separate backup of every computer before using it.
+
+You're responsible for the computers you use it on and the data on them. The authors and contributors aren't liable for lost data, damaged files or any other problem that results. The full legal terms are in the [MIT License](LICENSE).
+
+Roadie isn't made by, affiliated with or endorsed by Renewed Vision. ProPresenter is a registered trademark of Renewed Vision, LLC. Other names are trademarks of their owners.
+
+Where it appears:
+
+- **First launch** on each computer: it must be accepted before anything else can be used. If the wording ever changes in substance, Roadie asks again.
+- **Settings ▸ About and disclaimer**, with the date it was accepted on this computer.
+- **Fine print** along the bottom of the sidebar and of every progress screen, with a **Details** link to the full text.
+- **Next to the final Import, Undo and Repair buttons**, and in their confirmation dialogs: a reminder to have your own backup.
+- **The command line**: the first command on a computer, and `roadie-pp disclaimer`.
+- **`PROVENANCE.txt`** in every archive ends with the same one-line notice.
+
+The text lives in one place, `crates/roadie-core/src/disclaimer.rs`, so the app, the command line and archives always say the same thing.
+
 ## License
 
-MIT, © Rocky Cooper (id10tmau5).
+MIT, © Rocky Cooper (id10tmau5). See [LICENSE](LICENSE).

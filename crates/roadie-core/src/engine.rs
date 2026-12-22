@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : engine.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Shared context for every engine operation: where
 //               ProPresenter keeps its files, where Roadie keeps its own
 //               state, this computer's settings, and the safety checks that
@@ -31,6 +31,9 @@ pub struct Engine {
     pub propresenter_running: RunningCheck,
     /// Allow running with admin/root rights (tests only).
     pub allow_root: bool,
+    /// Refuse to change anything until the disclaimer is accepted (on for
+    /// the real engine; tests and embedders build engines without it).
+    pub require_disclaimer: bool,
     /// Asks what to do if ProPresenter starts during a task (None: don't watch).
     pub launch_prompt: Option<Arc<dyn LaunchPrompt>>,
     snapshot: OnceLock<SystemSnapshot>,
@@ -50,6 +53,7 @@ impl Engine {
         }
         let mut e = Engine::new(locations, paths, settings, Arc::new(platform::propresenter_running));
         e.launch_prompt = Some(Arc::new(AlwaysCancel));
+        e.require_disclaimer = true;
         e
     }
 
@@ -65,6 +69,7 @@ impl Engine {
             settings,
             propresenter_running: running,
             allow_root: false,
+            require_disclaimer: false,
             launch_prompt: None,
             snapshot: OnceLock::new(),
         }
@@ -87,7 +92,16 @@ impl Engine {
     }
 
     /// Checks shared by every task that writes into ProPresenter's folders.
+    /// Fails until the disclaimer is accepted (when this engine requires it).
+    pub fn require_accepted(&self) -> Result<()> {
+        if self.require_disclaimer && !self.settings.disclaimer_accepted() {
+            return Err(RoadieError::DisclaimerNotAccepted);
+        }
+        Ok(())
+    }
+
     pub fn preconditions(&self) -> Result<()> {
+        self.require_accepted()?;
         if platform::is_root() && !self.allow_root {
             return Err(RoadieError::RunningAsAdmin);
         }

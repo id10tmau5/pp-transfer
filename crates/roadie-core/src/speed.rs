@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : speed.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Time estimates. A task's length depends almost entirely on
 //               how many bytes move and how fast the drives involved are.
 //               The first time a drive is used, a quick test (about 64 MB,

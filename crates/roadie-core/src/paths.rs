@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : paths.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Path safety. Every name that comes from an archive is
 //               checked here before it touches the disk: no "..", absolute
 //               paths, separators or control characters, no links anywhere

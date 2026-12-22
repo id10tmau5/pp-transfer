@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : fonts.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Finds the fonts a show actually uses by matching names in
 //               ProPresenter's files against the fonts installed on this
 //               computer (read straight from the font files with skrifa, so it

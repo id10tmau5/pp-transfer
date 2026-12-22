@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : hardware.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Documents displays, graphics and audio devices before any
 //               change (macOS: system_profiler; Windows: CIM via PowerShell),
 //               so both sides have a record of how screens and outputs were

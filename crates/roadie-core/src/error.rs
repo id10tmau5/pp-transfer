@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : error.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Every error the engine can return, each with a plain-English
 //               message that can be shown to a volunteer as-is.
 // Author      : Rocky Cooper (id10tmau5)
@@ -17,6 +17,7 @@ pub enum RoadieError {
     InvalidPath(String),
     UnsafePath(String),
     ProPresenterRunning,
+    DisclaimerNotAccepted,
     AnotherRunInProgress,
     RunningAsAdmin,
     ArchiveInvalid(String),
@@ -73,6 +74,9 @@ impl fmt::Display for RoadieError {
         match self {
             InvalidPath(p) => write!(f, "The name \"{p}\" can't be used safely."),
             UnsafePath(p) => write!(f, "Refused to touch \"{p}\": it goes through a link or leaves the allowed folder."),
+            DisclaimerNotAccepted => {
+                write!(f, "Please read and accept the disclaimer first: the app asks the first time it opens, or run `roadie-pp disclaimer --accept`.")
+            }
             ProPresenterRunning => write!(f, "Please quit ProPresenter first. Its files can't be copied safely while it's open."),
             AnotherRunInProgress => write!(f, "Another Roadie task is already running on this computer. Wait for it to finish."),
             RunningAsAdmin => write!(f, "Please run Roadie as your normal user, not as root/administrator."),

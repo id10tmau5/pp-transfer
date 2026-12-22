@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : decoders.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Read-only decoders so scans can look INSIDE compressed files
 //               (experimental, opt-in): Snappy blocks, LevelDB tables (.ldb/
 //               .sst, ProPresenter's workspace database), gzip and zip.

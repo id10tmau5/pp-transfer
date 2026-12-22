@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : settings.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Per-computer settings (hidden notes, experimental toggles,
 //               skipped readiness checks), transfer modes and conflict
 //               policies, saved profiles (.roadieprofile) and remembered
@@ -105,6 +105,9 @@ pub struct ToolSettings {
     pub skipped_checks: BTreeSet<String>,
     #[serde(default = "yes")]
     pub rehearsal_reminder: bool,
+    /// Which disclaimer version was accepted on this computer, and when.
+    pub disclaimer_version: u32,
+    pub disclaimer_accepted_at: Option<String>,
 }
 
 impl Default for ToolSettings {
@@ -119,6 +122,8 @@ impl Default for ToolSettings {
             experimental: BTreeMap::new(),
             skipped_checks: BTreeSet::new(),
             rehearsal_reminder: true,
+            disclaimer_version: 0,
+            disclaimer_accepted_at: None,
         }
     }
 }
@@ -130,6 +135,17 @@ impl ToolSettings {
 
     pub fn save(&self, paths: &AppPaths) -> Result<()> {
         util::save_json(self, &paths.settings_file())
+    }
+
+    /// True once the current disclaimer has been accepted on this computer.
+    pub fn disclaimer_accepted(&self) -> bool {
+        self.disclaimer_version >= crate::disclaimer::VERSION && self.disclaimer_accepted_at.is_some()
+    }
+
+    /// Records acceptance of the current disclaimer.
+    pub fn accept_disclaimer(&mut self) {
+        self.disclaimer_version = crate::disclaimer::VERSION;
+        self.disclaimer_accepted_at = Some(util::now_rfc3339());
     }
 
     pub fn is_on(&self, f: ExperimentalFeature) -> bool {

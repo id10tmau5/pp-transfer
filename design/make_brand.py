@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # =============================================================================
 # File        : make_brand.py
-# Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+# Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 # Description : Generates the "Signal" brand assets: app icon (SVG + PNGs +
 #               icns/ico/PNG app icons) and the wordmark (SVG with text converted to
 #               paths + PNG previews). Re-run after any design tweak.

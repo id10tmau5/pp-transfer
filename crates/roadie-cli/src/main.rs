@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : main.rs (roadie-pp command-line tool)
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Terminal front-end to the same engine the app uses, on
 //               macOS and Windows. Nothing is ever selected by default:
 //               every export/import names what it includes. Imports and
@@ -24,7 +24,7 @@ use roadie_core::model::{ItemCategory, ItemKey, Tier};
 use roadie_core::settings::{ConflictPolicy, ExperimentalFeature, ProfileStore, SystemsStore, TransferMode};
 use roadie_core::support::{Cancel, Progress, ProgressUpdate};
 use roadie_core::{archive, facts, fonts, hardware, layout, scan, validate};
-use roadie_core::{recovery, repair, restore};
+use roadie_core::{disclaimer, recovery, repair, restore};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -144,6 +144,7 @@ USAGE
   roadie-pp restore check <id> [--only <filter>]...
   roadie-pp restore undo <id> [--only <filter>]... [--yes]
   roadie-pp restore copy <id> --to <folder> [--with-current] [--only <filter>]...
+  roadie-pp disclaimer [--accept]
   roadie-pp repair export <archive.roadie> [--check] [--yes]
   roadie-pp repair import <restore-id> --archive <archive> [--check] [--yes]
   roadie-pp profiles | systems | version
@@ -184,10 +185,17 @@ EXPERIMENTAL (off unless you pass the flag or turn it on in the app)
 
 GLOBAL
   --docs-dir <path> --support-dir <path>  override ProPresenter's folders
+  --accept-disclaimer  accept the disclaimer without being asked (for scripts)
+
+DISCLAIMER
+  {fine} The first command on a computer shows the full
+  disclaimer and asks you to type ACCEPT. Accepting here or in the app counts
+  for both. Read it any time with `roadie-pp disclaimer`.
 ",
         name = roadie_core::NAME,
         ver = roadie_core::VERSION,
-        cats = cats.join(", ")
+        cats = cats.join(", "),
+        fine = disclaimer::FINE_PRINT
     )
 }
 
@@ -324,6 +332,53 @@ impl LaunchPrompt for TerminalPrompt {
 }
 
 // MARK: - Engine and selection ---------------------------------------------------------
+
+/// Shows the disclaimer, and records acceptance when asked to.
+fn cmd_disclaimer(a: &Args) -> R<()> {
+    let mut e = Engine::for_this_computer();
+    print!("{}", disclaimer::plain_text());
+    match &e.settings.disclaimer_accepted_at {
+        Some(at) if e.settings.disclaimer_accepted() => println!("Accepted on this computer: {at}"),
+        _ if a.has("--accept-disclaimer") || a.has("--accept") => {
+            e.settings.accept_disclaimer();
+            e.settings.save(&e.paths)?;
+            println!("Accepted.");
+        }
+        _ => println!("Not accepted yet on this computer. Run `roadie-pp disclaimer --accept` to accept it."),
+    }
+    Ok(())
+}
+
+/// Before the first real command on a computer: show the disclaimer and ask
+/// for ACCEPT (or take --accept-disclaimer, for scripts). Accepting here or
+/// in the app counts for both.
+fn ensure_disclaimer(e: &mut Engine, a: &Args) -> R<()> {
+    if e.settings.disclaimer_accepted() {
+        return Ok(());
+    }
+    // On stderr, so --json output stays clean.
+    eprint!("{}", disclaimer::plain_text());
+    let ok = if a.has("--accept-disclaimer") {
+        true
+    } else if !std::io::stdin().is_terminal() {
+        return Err(CliError(
+            "The disclaimer above hasn't been accepted on this computer yet. Run `roadie-pp disclaimer --accept`, or pass --accept-disclaimer.".into(),
+        ));
+    } else {
+        eprint!("Type ACCEPT to accept and continue: ");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut line);
+        line.trim() == "ACCEPT"
+    };
+    if !ok {
+        return Err(CliError("Not accepted, so nothing was done.".into()));
+    }
+    e.settings.accept_disclaimer();
+    e.settings.save(&e.paths)?;
+    eprintln!("Accepted. You won't be asked again on this computer.\n");
+    Ok(())
+}
 
 fn make_engine(a: &Args) -> Engine {
     let mut e = Engine::for_this_computer();
@@ -925,7 +980,11 @@ fn run(argv: &[String]) -> R<()> {
         println!("{} {}", roadie_core::NAME, roadie_core::VERSION);
         return Ok(());
     }
-    let e = make_engine(&a);
+    if cmd == "disclaimer" {
+        return cmd_disclaimer(&a);
+    }
+    let mut e = make_engine(&a);
+    ensure_disclaimer(&mut e, &a)?;
     match cmd.as_str() {
         "scan" if a.has("--external") => cmd_scan_external(&e, &a),
         "scan" => cmd_scan(&e, &a),

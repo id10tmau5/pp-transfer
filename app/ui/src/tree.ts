@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : tree.ts
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Advanced-mode chooser: every item, expandable down to single
 //               files, with nothing ticked to start with. Ticking a folder
 //               covers everything inside it.

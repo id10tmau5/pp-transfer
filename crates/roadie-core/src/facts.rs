@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : facts.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Gathers the facts recorded with an export (fonts the show
 //               uses, Bibles, screens and audio, readiness) and the facts
 //               about this computer that an import is compared against.

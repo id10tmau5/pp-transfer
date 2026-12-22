@@ -1,7 +1,7 @@
 <!--
 =============================================================================
  File        : PROPRESENTER_LAYOUT.md
- Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+ Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
  Description : What is publicly known about how ProPresenter (7 and later) stores data
                on macOS and Windows, how Roadie relies on it, open questions, and
                how to contribute verified layout reports. The working

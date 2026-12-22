@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : import.ts
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Import flow: open & verify -> about the archive -> choose ->
 //               outside files -> existing files -> review (free space,
 //               warnings) -> import. Every change goes through a restore
@@ -13,6 +13,7 @@
 
 import { api, ImportResult, Mode, OpenedArchive, Placement, PlanArgs, PlanGroup, PlanView, Policy, pick, ManifestItem } from "./api.js";
 import { advisoryList, bytes, checkQuestion, clear, dangerIds, errorBox, estimateBox, footer, plural, h, hasBlocker, ProgressPanel, radioQuestion, spaceTable, steps, toggle, when } from "./dom.js";
+import { beforeChanges, beforeChangesSentence } from "./disclaimer.js";
 import { repairCard } from "./repairui.js";
 import { app } from "./state.js";
 import { SelectionTree } from "./tree.js";
@@ -451,11 +452,12 @@ function stepReview(view: HTMLElement): void {
   saveProfileBox(view);
   const blocked = hasBlocker(plan.advisories) && !f.dryRun;
   const unacked = dangerIds(plan.advisories).some((id) => !f.acks.has(id)) && !f.dryRun;
+  if (!f.dryRun) view.append(beforeChanges());
   view.append(footer([
     { label: "Back", onClick: () => go(4) },
     { label: f.dryRun ? "Run dry run" : "Import", primary: true, disabled: blocked || unacked, onClick: async () => {
       if (!f.dryRun) {
-        const ok = await pick.ask(`Import ${plan.writeCount} file(s) from “${sourceName()}”? A restore point is made first, so you can undo it.`, "Import", "Import");
+        const ok = await pick.ask(`Import ${plan.writeCount} file(s) from “${sourceName()}”? A restore point is made first, so you can undo it.${beforeChangesSentence()}`, "Import", "Import");
         if (!ok) return;
       }
       go(6);
@@ -546,7 +548,7 @@ function done(view: HTMLElement, r: ImportResult): void {
         return `Put back ${plural(x.repaired, "file")} from the archive; all ${plural(x.verified, "imported file")} verified. The repair has its own restore point (${x.restorePoint.id}), so it can be undone too.`;
       },
       fullRetry: async () => {
-        if (!(await pick.ask("Undo this import, then go back to compare and review it again with the same choices?", "Redo the whole import", "Undo and redo"))) return;
+        if (!(await pick.ask(`Undo this import, then go back to compare and review it again with the same choices?${beforeChangesSentence()}`, "Redo the whole import", "Undo and redo"))) return;
         const panel = new ProgressPanel("Undoing", "Putting the originals back before redoing the import.", false);
         app.view().append(panel.el);
         app.busy = true;
@@ -565,7 +567,7 @@ function done(view: HTMLElement, r: ImportResult): void {
   if (f.undone) view.append(h("div", { class: "success" }, `Undone. That undo is restore point ${f.undone} (undo it to redo).`));
   view.append(h("div", { class: "row" },
     rp && !f.undone ? h("button", { class: "btn danger", onclick: async () => {
-      if (!(await pick.ask("Undo this import and put everything back as it was?", "Undo import", "Undo"))) return;
+      if (!(await pick.ask(`Undo this import and put everything back as it was?${beforeChangesSentence()}`, "Undo import", "Undo"))) return;
       const panel = new ProgressPanel("Undoing", "Putting the originals back.", false);
       view.append(panel.el);
       app.busy = true;

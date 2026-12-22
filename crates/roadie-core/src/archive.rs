@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : archive.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : The .roadie archive format (same on macOS and Windows):
 //
 //                 Name.roadie/
@@ -223,6 +223,8 @@ pub fn provenance(m: &Manifest) -> String {
     }
     l.push(String::new());
     l.push(format!("Verify by hand: in this folder run  shasum -a 256 -c {CHECKSUMS}  (macOS)"));
+    l.push(String::new());
+    l.push(crate::disclaimer::FINE_PRINT.to_string());
     l.join("\n") + "\n"
 }
 

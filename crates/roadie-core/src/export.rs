@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : export.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Creates a .roadie archive from the chosen items (and any
 //               outside files the user included). Order of work:
 //                 1. Preflight: resolve every file, check the destination,

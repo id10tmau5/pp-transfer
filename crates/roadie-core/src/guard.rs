@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : guard.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Watches for ProPresenter starting while an export, import
 //               or undo is running. The moment it appears, it's frozen
 //               (suspended) before it can read or write much, the task is

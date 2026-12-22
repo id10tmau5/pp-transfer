@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : lib.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : The shared engine behind the Roadie app and the roadie-pp
 //               command-line tool. Moves ProPresenter shows between
 //               computers (macOS and Windows) with verified archives,
@@ -16,6 +16,7 @@
 pub mod advisories;
 pub mod archive;
 pub mod decoders;
+pub mod disclaimer;
 pub mod engine;
 pub mod error;
 pub mod export;
@@ -49,4 +50,4 @@ pub use error::{Result, RoadieError};
 /// Product name and version.
 pub const NAME: &str = "Roadie for ProPresenter";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const HOMEPAGE: &str = "https://github.com/id10tmau5/roadie-for-propresenter";
+pub const HOMEPAGE: &str = "https://github.com/id10tmau5/roadie-pp";

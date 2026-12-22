@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : repair.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Repairs a finished export or import when ProPresenter changed
 //               a few files during it (usually after it was opened anyway).
 //               Only the affected files are redone, then the WHOLE export or

@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : space.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Free-space check at the very start of every export and
 //               import, before anything is written. Each place the task
 //               will write to (destination, ProPresenter's folders, outside-

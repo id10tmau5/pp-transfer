@@ -1,7 +1,7 @@
 <!--
 =============================================================================
  File        : CHANGELOG.md
- Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+ Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
  Description : Release history.
  Author      : Rocky Cooper (id10tmau5)
  Version     : 1.0.0
@@ -29,6 +29,7 @@ First release.
 - Live progress: an overall bar with elapsed time, speed, time left and finish time, taskbar/Dock progress, and a "Where it's at" panel showing each step, each chosen item and the current file. The command line shows the same.
 - If ProPresenter is opened mid-task, it is frozen and the task paused until you choose: cancel the launch (recommended), or open it anyway after confirming the risks.
 - Check and repair afterwards. Find exactly which files ProPresenter changed, then redo only those, followed by full verification, or redo everything with the same choices. Export repairs are rebuilt beside the old archive and swapped in once verified. Import repairs get their own restore point and undo themselves if verification fails. Also in the CLI as `roadie-pp repair`.
+- A plain-language disclaimer (provided as is, no warranty, keep your own backups, not affiliated with Renewed Vision). It must be accepted once per computer before anything runs, in the app or by typing `ACCEPT` on the command line (`--accept-disclaimer` for scripts). It can be reread in Settings and with `roadie-pp disclaimer`. Fine print appears along the bottom of the sidebar and progress screens, a backup reminder sits next to the final Import, Undo and Repair buttons, and every archive's `PROVENANCE.txt` ends with the same notice.
 - Splash screen with a heart-monitor sweep across the logo's pulse line. It runs at least six passes and keeps going until Roadie is ready.
 - Gentle fade-ins between screens. Progress bars pulse while working, turn amber while paused, and go still when finished. All motion is off when the system asks for reduced motion.
 - An **i** next to time estimates explains why safe transfers take longer and how estimates improve.

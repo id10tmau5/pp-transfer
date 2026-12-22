@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : support.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Plumbing shared by every task: streaming SHA-256 (hash while
 //               copying, read once), progress reporting (throttled, with a
 //               once-a-second heartbeat, overall progress and time left),

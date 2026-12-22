@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : recovery.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Partial restores. Lists every change a restore point holds
 //               (with what's needed to group them: item, category, folder,
 //               type of change, drive, dates, file type, size, owner),
@@ -311,6 +311,7 @@ pub fn extract(
     progress: &Progress,
     cancel: &Cancel,
 ) -> Result<ExtractResult> {
+    engine.require_accepted()?;
     let contents = contents(engine, id)?;
     let dir = dir_for(&engine.paths.restore_points(), id)?;
     let rp = RestorePoint::open(&dir)?;

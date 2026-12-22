@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : platform.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Everything that differs between macOS and Windows, behind
 //               one small interface. Locations always come from the OS
 //               (macOS home folders; Windows Known Folders, which follow

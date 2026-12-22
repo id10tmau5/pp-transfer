@@ -1,6 +1,6 @@
 # =============================================================================
 # File        : ci.yml
-# Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+# Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 # Description : For every push and pull request: format, lint and test the
 #               engine on Apple Silicon and Intel Macs, Windows and Linux;
 #               check dependencies (cargo-deny); type-check the UI; run the
@@ -79,7 +79,13 @@ jobs:
           BIN=target/debug/roadie-pp
           $BIN version
           $BIN help > /dev/null
-          $BIN readiness --json > /dev/null
+          $BIN disclaimer > /dev/null
+          # Nothing runs until the disclaimer is accepted on this computer...
+          if $BIN readiness --json < /dev/null > /dev/null 2>&1; then echo "ran without accepting the disclaimer"; exit 1; fi
+          # ...then --accept-disclaimer works, and --json output stays valid JSON.
+          PY=$(command -v python3 || command -v python)
+          $BIN readiness --json --accept-disclaimer < /dev/null | "$PY" -c "import json,sys; json.load(sys.stdin)"
+          $BIN readiness --json < /dev/null > /dev/null
 
   deny:
     name: Dependencies (licenses, advisories, sources)
@@ -215,3 +221,5 @@ jobs:
             See [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/CHANGELOG.md) for what's in this release.
 
             The builds aren't code-signed yet: see the README for opening them the first time. Check downloads with `SHA256SUMS.txt`.
+
+            Provided as is, without warranty: keep your own backups. See the Disclaimer in the README. ProPresenter is a registered trademark of Renewed Vision, LLC; this project isn't affiliated with Renewed Vision.

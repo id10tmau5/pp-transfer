@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : export.ts
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Export flow: mode -> choose -> outside files -> destination
 //               -> review (free space, warnings) -> run. Nothing is selected
 //               to start with; every guided question has a safe "Not sure".

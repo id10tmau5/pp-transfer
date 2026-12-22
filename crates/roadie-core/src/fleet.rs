@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : fleet.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : "Fleet" view of every computer that runs the show, Mac or
 //               Windows. Each saves a small system snapshot (.roadiesystem);
 //               loading several side by side shows where they drift apart.

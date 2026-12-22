@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : util.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Small shared helpers: UTC timestamps without a date crate,
 //               hex, atomic JSON files with size limits, and IDs.
 // Author      : Rocky Cooper (id10tmau5)

@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : engine.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : End-to-end tests of the engine on throwaway folders: export,
 //               verification and tamper detection, zips (including "zip
 //               slip"), every import policy, rollback after a failure,
@@ -567,4 +567,25 @@ fn import_repair_puts_back_changed_files_and_can_be_undone() {
     restore::revert(&dst.engine, &r.restore_point.id, &p, &c).unwrap();
     assert_eq!(fs::read(d.join("Themes/Lower Third.pro")).unwrap(), b"saved over by ProPresenter");
     assert!(!d.join("Libraries/Default/Amazing Grace.pro").exists());
+}
+
+#[test]
+fn nothing_changes_until_the_disclaimer_is_accepted() {
+    use roadie_core::error::RoadieError;
+    let mut src = fixture("disc");
+    show(&src);
+    src.engine.require_disclaimer = true;
+    let out = src.root.join("out");
+    let req = ExportRequest::new(vec![key("docs/Themes")], out.clone());
+    let (p, c) = (Progress::silent(), Cancel::new());
+    assert!(matches!(export::run(&src.engine, &req, &p, &c), Err(RoadieError::DisclaimerNotAccepted)));
+    assert!(!out.exists() || fs::read_dir(&out).unwrap().next().is_none(), "nothing written");
+    // Accepting records the version and time; then it works.
+    src.engine.settings.accept_disclaimer();
+    assert!(src.engine.settings.disclaimer_accepted());
+    fs::create_dir_all(&out).unwrap();
+    assert!(export::run(&src.engine, &req, &p, &c).unwrap().package.is_some());
+    // A newer disclaimer version asks again.
+    src.engine.settings.disclaimer_version = 0;
+    assert!(!src.engine.settings.disclaimer_accepted());
 }

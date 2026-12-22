@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : readiness.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Read-only "is this computer ready for Sunday?" checks:
 //               automatic updates (OS and ProPresenter), backups (Time
 //               Machine / File History), online-only cloud files, NDI,

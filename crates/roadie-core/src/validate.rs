@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : validate.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Opens a .roadie archive (folder or .zip) and proves it is
 //               intact before anything else looks at it: the seal matches
 //               the manifest and checksum list, every file is listed and

@@ -11,6 +11,7 @@
 
 import { api, ChangeItem, Conflict, pick, RestorePointInfo } from "./api.js";
 import { bytes, errorBox, h, plural, ProgressPanel, when } from "./dom.js";
+import { beforeChanges, beforeChangesSentence } from "./disclaimer.js";
 import { app } from "./state.js";
 
 /** Ways to group the list. Each returns a group label for a change. */
@@ -126,7 +127,7 @@ export async function renderPicker(view: HTMLElement, id: string): Promise<void>
     if (!conflicts) conflicts = await api.restoreCheck(id, seqs(), () => undefined);
     draw();
     const warn = conflicts.length ? ` ${plural(conflicts.length, "of them has", "of them have")} changed since the import; the current versions are saved first.` : "";
-    if (!(await pick.ask(`Undo ${plural(chosen.size, "selected change")} from “${info.title}”? Only these go back; everything else stays as it is. This undo gets its own restore point.${warn}`, "Partial undo", "Undo selected"))) return;
+    if (!(await pick.ask(`Undo ${plural(chosen.size, "selected change")} from “${info.title}”? Only these go back; everything else stays as it is. This undo gets its own restore point.${warn}${beforeChangesSentence()}`, "Partial undo", "Undo selected"))) return;
     await run("Undoing selected changes", "Putting the chosen originals back.", async (p) => { await api.restoreUndo(id, (u) => p.update(u), seqs()); });
     await app.refresh();
     app.go("restore");
@@ -155,6 +156,6 @@ export async function renderPicker(view: HTMLElement, id: string): Promise<void>
     h("p", { class: "lead" }, `${info.title} · ${when(info.createdAt)}. Pick individual files, folders or whole groups. Undo puts only those back; Copy out puts copies in a folder of your choice so you can look first, without changing anything.`),
     h("div", { class: "row", style: "gap:10px;flex-wrap:wrap" }, h("label", {}, "Group by "), groupSel, search, selAll, selNone),
     h("div", { class: "row", style: "position:sticky;top:0;background:var(--bg);padding:10px 0;z-index:2;gap:10px" }, status, h("span", { style: "margin-left:auto" }), checkBtn, copyBtn, undoBtn),
-    note, body);
+    note, beforeChanges(), body);
   draw();
 }

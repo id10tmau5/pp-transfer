@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : layout.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Read-only Markdown report of how ProPresenter's folders are
 //               laid out on this computer (folder names, counts, file types
 //               and sizes; never file contents or individual file names),

@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : state.ts
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Shared app state and navigation.
 // Author      : Rocky Cooper (id10tmau5)
 // Version     : 1.0.0

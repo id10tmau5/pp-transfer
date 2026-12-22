@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : system.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Facts about this computer: a system snapshot (recorded in
 //               every archive's provenance), ProPresenter's version, any-
 //               level version comparison, and destination checks (free

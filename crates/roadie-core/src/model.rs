@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : model.rs
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Core vocabulary: where ProPresenter keeps things (roots),
 //               what kind of thing each item is (categories and tiers),
 //               validated item keys, and Roadie's own folders. Works the

@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : api.ts
-// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-for-propresenter)
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Typed bindings to Roadie's commands (the only things the UI
 //               can ask the engine to do) and to the native file pickers.
 // Author      : Rocky Cooper (id10tmau5)
@@ -71,6 +71,10 @@ export interface ExportRepairResult { package: string; zip: string | null; redon
 export interface ImportRepairItem { path: string; displayPath: string; problem: Conflict["problem"]; repairable: boolean; size: number }
 export interface ImportRepairCheck { restorePoint: string; items: ImportRepairItem[]; checked: number; totalBytes: number; suggestion: Suggestion; repairEstimate: Estimate }
 export interface ImportRepairResult { restorePoint: RestorePointInfo; repaired: number; notRepairable: string[]; verified: number; log: string; guard: GuardReport }
+export interface DisclaimerText {
+  version: number; title: string; paragraphs: string[]; acceptLabel: string;
+  finePrint: string; beforeChanges: string; acceptedAt: string | null;
+}
 export interface LaunchQuestion { id: string; task: string; taskWord: string; risk: string; timeoutSecs: number }
 
 export interface CategoryInfo { id: string; title: string; tier: Tier; summary: string; importImplication: string }
@@ -336,6 +340,9 @@ export const api = {
     invoke<ImportRepairCheck>("import_repair_check", { archiveId, restoreId, onProgress: channel(p) }),
   importRepair: (archiveId: string, restoreId: string, p: (u: ProgressUpdate) => void) =>
     invoke<ImportRepairResult>("import_repair", { archiveId, restoreId, onProgress: channel(p) }),
+  disclaimerInfo: () => invoke<DisclaimerText>("disclaimer_info"),
+  acceptDisclaimer: () => invoke<DisclaimerText>("accept_disclaimer"),
+  quitApp: () => invoke<void>("quit_app"),
   launchAnswer: (id: string, decision: "cancelLaunch" | "openAnyway") => invoke<void>("launch_guard_answer", { id, decision }),
   roughExportEstimate: (bytes: number, files: number) => invoke<Estimate>("rough_export_estimate", { bytes, files }),
   restoreDelete: (id: string) => invoke<void>("restore_delete", { id }),
