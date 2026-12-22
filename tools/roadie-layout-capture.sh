@@ -347,31 +347,57 @@ app_archs() {
 #   Only a category is recorded (the usual folder, Documents, a drive...).
 # -----------------------------------------------------------------------------
 show_dir_pointers() {
-    local domain key raw p where any=0
+    local domain key raw json p where any=0 n keys
     for domain in com.renewedvision.propresenter com.renewedvision.ProPresenter7 com.renewedvision.propresenter7; do
         for key in applicationShowDirectory userWorkspaces searchPaths; do
             raw="$(defaults read "$domain" "$key" 2>/dev/null)" || continue
             any=1
-            # Plain paths, file:// links and ~/ paths (expanded to this home).
-            p="$(printf '%s' "$raw" | LC_ALL=C grep -Eo '(file://|~)?/[A-Za-z0-9/%._~ -]+' | head -n 1 | sed 's#^file://##')"
-            case "$p" in \~/*) p="$HOME/${p#\~/}" ;; esac
-            p="${p%/}"
-            case "$p" in
-                "")                                                where="set, but not as a plain folder path" ;;
-                "$HOME/Library/Application Support/RenewedVision"*) where="inside Application Support/RenewedVision (the usual place)" ;;
-                "$HOME/Documents"*)                                where="inside Documents" ;;
-                "$HOME"/*)                                         where="somewhere else in this user's home folder" ;;
-                /Volumes/*)                                        where="on another drive" ;;
-                /Users/*)                                          where="in another user's folder" ;;
-                *)                                                 where="elsewhere" ;;
+            case "$raw" in
+                "{length = "*)
+                    # Stored as data (ProPresenter 22 keeps JSON here). defaults
+                    # read shortens it, so take the full value from an export.
+                    json="$(defaults export "$domain" - 2>/dev/null | plutil -extract "$key" raw -o - - 2>/dev/null | base64 --decode 2>/dev/null | LC_ALL=C tr -d '\000')"
+                    if [ -z "$json" ]; then
+                        echo "- $domain: $key → stored as data (couldn't decode)"
+                        continue
+                    fi
+                    n="$(printf '%s' "$json" | LC_ALL=C grep -o '{' | wc -l | tr -d ' ')"
+                    keys="$(printf '%s' "$json" | LC_ALL=C grep -Eo '"[A-Za-z_][A-Za-z0-9_]{0,40}"[[:space:]]*:' | tr -d '": \t' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+                    echo "- $domain: $key → JSON data, $n entr$( [ "$n" = 1 ] && echo y || echo ies), fields: ${keys:-none}"
+                    printf '%s' "$json" | sed 's#\\/#/#g' | LC_ALL=C grep -Eo '(file://|~)?/[A-Za-z0-9/%._~ -]{2,}' | while IFS= read -r p; do
+                        echo "  - a path $(path_category "$p")"
+                    done
+                    ;;
+                *)
+                    p="$(printf '%s' "$raw" | LC_ALL=C grep -Eo '(file://|~)?/[A-Za-z0-9/%._~ -]+' | head -n 1)"
+                    if [ -z "$p" ]; then where="set, but not as a plain folder path"; else where="$(path_category "$p")"; fi
+                    echo "- $domain: $key → $where"
+                    ;;
             esac
-            if [ -n "$p" ]; then
-                if [ -d "$p" ]; then where="$where, folder exists"; else where="$where, folder not found"; fi
-            fi
-            echo "- $domain: $key → $where"
         done
     done
     [ "$any" -eq 1 ] || echo "- none of these settings are set"
+}
+
+# -----------------------------------------------------------------------------
+# path_category: where a path points, as a category (never the path itself)
+#   Understands plain paths, file:// links (with %20-style escapes) and ~/.
+# -----------------------------------------------------------------------------
+path_category() {
+    local p="$1" where
+    p="${p#file://}"
+    p="$(printf '%b' "$(printf '%s' "$p" | sed 's/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g')")"
+    case "$p" in \~/*) p="$HOME/${p#\~/}" ;; esac
+    p="${p%/}"
+    case "$p" in
+        "$HOME/Library/Application Support/RenewedVision"*) where="inside Application Support/RenewedVision (the usual place)" ;;
+        "$HOME/Documents"*)                                where="inside Documents" ;;
+        "$HOME"/*)                                         where="somewhere else in this user's home folder" ;;
+        /Volumes/*)                                        where="on another drive" ;;
+        /Users/*)                                          where="in another user's folder" ;;
+        *)                                                 where="elsewhere" ;;
+    esac
+    if [ -e "$p" ]; then echo "$where, exists"; else echo "$where, not found"; fi
 }
 
 # -----------------------------------------------------------------------------
