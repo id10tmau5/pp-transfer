@@ -145,6 +145,7 @@ USAGE
   roadie-pp restore undo <id> [--only <filter>]... [--yes]
   roadie-pp restore copy <id> --to <folder> [--with-current] [--only <filter>]...
   roadie-pp disclaimer [--accept]
+  roadie-pp license
   roadie-pp repair export <archive.roadie> [--check] [--yes]
   roadie-pp repair import <restore-id> --archive <archive> [--check] [--yes]
   roadie-pp profiles | systems | version
@@ -190,12 +191,14 @@ GLOBAL
 DISCLAIMER
   {fine} The first command on a computer shows the full
   disclaimer and asks you to type ACCEPT. Accepting here or in the app counts
-  for both. Read it any time with `roadie-pp disclaimer`.
+  for both. Read it any time with `roadie-pp disclaimer`, and the MIT License
+  with `roadie-pp license` ({license_url}).
 ",
         name = roadie_core::NAME,
         ver = roadie_core::VERSION,
         cats = cats.join(", "),
-        fine = disclaimer::FINE_PRINT
+        fine = disclaimer::FINE_PRINT,
+        license_url = disclaimer::LICENSE_URL
     )
 }
 
@@ -982,6 +985,11 @@ fn run(argv: &[String]) -> R<()> {
     }
     if cmd == "disclaimer" {
         return cmd_disclaimer(&a);
+    }
+    if cmd == "license" {
+        print!("{}", disclaimer::LICENSE_TEXT);
+        println!("\nOnline: {}", disclaimer::LICENSE_URL);
+        return Ok(());
     }
     let mut e = make_engine(&a);
     ensure_disclaimer(&mut e, &a)?;

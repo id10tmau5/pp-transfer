@@ -286,3 +286,5 @@ body.booting #view { opacity: 0; }
 .link { background: none; border: 0; padding: 0; color: var(--cyan); font: inherit; text-decoration: underline; cursor: pointer; }
 .link:hover, .link:focus-visible { color: var(--teal); }
 .before-changes { color: var(--muted); border-left: 3px solid var(--caution); padding: 4px 10px; margin: 12px 0; }
+.license-text { white-space: pre-wrap; font-family: var(--mono, ui-monospace, monospace); font-size: .78rem; line-height: 1.5; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; max-height: 50vh; overflow: auto; }
+#license-view { z-index: 95; }

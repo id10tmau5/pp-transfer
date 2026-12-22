@@ -27,6 +27,9 @@ export function h<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Attrs = 
     if (v === null || v === undefined || v === false) continue;
     if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2), v as EventListener);
     else if (k === "class") el.className = String(v);
+    // Through the style object, not the attribute: the Content-Security-Policy
+    // (style-src 'self') blocks style attributes but allows this.
+    else if (k === "style") el.style.cssText = String(v);
     else if (k === "value" && "value" in el) (el as HTMLInputElement).value = String(v);
     else if (k === "checked" && "checked" in el) (el as HTMLInputElement).checked = Boolean(v);
     else if (v === true) el.setAttribute(k, "");

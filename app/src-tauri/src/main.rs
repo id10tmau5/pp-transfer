@@ -281,6 +281,13 @@ fn accept_disclaimer(state: State<'_, AppState>) -> Res<disclaimer::DisclaimerTe
     Ok(disclaimer::text(at))
 }
 
+/// Opens the MIT License on GitHub in the default browser (the only link
+/// Roadie ever opens; the license is also built in and shown offline).
+#[tauri::command]
+fn open_license_online() -> Res<()> {
+    tauri_plugin_opener::open_url(disclaimer::LICENSE_URL, None::<&str>).map_err(|e| e.to_string())
+}
+
 /// "Quit" on the first-launch disclaimer.
 #[tauri::command]
 fn quit_app(app: tauri::AppHandle) {
@@ -1055,6 +1062,7 @@ fn main() {
             disclaimer_info,
             accept_disclaimer,
             quit_app,
+            open_license_online,
             export_repair_check,
             export_repair,
             export_discard,

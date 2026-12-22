@@ -69,7 +69,7 @@ Some things stay on the computer and are never put in archives:
 - **The speed test file.** It's a 64 MB temporary file that's deleted straight away.
 - **Disclaimer acceptance.** `Settings.json` records which version of the disclaimer was accepted and when.
 
-The license check never reads license values, and nothing is ever sent over the network.
+The license check never reads license values, and nothing is ever sent over the network. The only web page Roadie opens is its own MIT License on GitHub, in your browser, when you click **View on GitHub**.
 
 ## Reporting
 

@@ -26,6 +26,15 @@ pub const PARAGRAPHS: [&str; 4] = [
     "Roadie isn't made by, affiliated with or endorsed by Renewed Vision. ProPresenter is a registered trademark of Renewed Vision, LLC.",
 ];
 
+/// The words in the text that link to the license.
+pub const LICENSE_LINK_TEXT: &str = "the MIT License";
+
+/// The license itself, built into Roadie so it can be read offline.
+pub const LICENSE_TEXT: &str = include_str!("../../../LICENSE");
+
+/// The license online, in the project's repository.
+pub const LICENSE_URL: &str = concat!("https://github.com/id10tmau5/roadie-pp", "/blob/main/LICENSE");
+
 /// The checkbox next to Accept.
 pub const ACCEPT_LABEL: &str = "I've read this and accept the risk.";
 
@@ -43,6 +52,7 @@ pub fn plain_text() -> String {
         s.push_str(p);
         s.push_str("\n\n");
     }
+    s.push_str(&format!("Read the MIT License: `roadie-pp license`, or {LICENSE_URL}\n\n"));
     s
 }
 
@@ -56,6 +66,9 @@ pub struct DisclaimerText {
     pub accept_label: &'static str,
     pub fine_print: &'static str,
     pub before_changes: &'static str,
+    pub license_link_text: &'static str,
+    pub license_text: &'static str,
+    pub license_url: &'static str,
     /// When it was accepted on this computer (RFC 3339), if the current version was.
     pub accepted_at: Option<String>,
 }
@@ -68,6 +81,21 @@ pub fn text(accepted_at: Option<String>) -> DisclaimerText {
         accept_label: ACCEPT_LABEL,
         fine_print: FINE_PRINT,
         before_changes: BEFORE_CHANGES,
+        license_link_text: LICENSE_LINK_TEXT,
+        license_text: LICENSE_TEXT,
+        license_url: LICENSE_URL,
         accepted_at,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_license_link_points_at_real_text() {
+        assert!(PARAGRAPHS.iter().any(|p| p.contains(LICENSE_LINK_TEXT)), "the link words must appear in the text");
+        assert!(LICENSE_TEXT.starts_with("MIT License"));
+        assert!(LICENSE_URL.starts_with(crate::HOMEPAGE));
     }
 }

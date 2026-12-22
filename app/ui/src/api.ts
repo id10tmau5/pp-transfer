@@ -74,6 +74,7 @@ export interface ImportRepairResult { restorePoint: RestorePointInfo; repaired: 
 export interface DisclaimerText {
   version: number; title: string; paragraphs: string[]; acceptLabel: string;
   finePrint: string; beforeChanges: string; acceptedAt: string | null;
+  licenseLinkText: string; licenseText: string; licenseUrl: string;
 }
 export interface LaunchQuestion { id: string; task: string; taskWord: string; risk: string; timeoutSecs: number }
 
@@ -343,6 +344,7 @@ export const api = {
   disclaimerInfo: () => invoke<DisclaimerText>("disclaimer_info"),
   acceptDisclaimer: () => invoke<DisclaimerText>("accept_disclaimer"),
   quitApp: () => invoke<void>("quit_app"),
+  openLicenseOnline: () => invoke<void>("open_license_online"),
   launchAnswer: (id: string, decision: "cancelLaunch" | "openAnyway") => invoke<void>("launch_guard_answer", { id, decision }),
   roughExportEstimate: (bytes: number, files: number) => invoke<Estimate>("rough_export_estimate", { bytes, files }),
   restoreDelete: (id: string) => invoke<void>("restore_delete", { id }),

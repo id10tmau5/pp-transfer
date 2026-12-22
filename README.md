@@ -245,7 +245,7 @@ These are **off by default**, marked **EXPERIMENTAL** in the app, and turned on 
 - **No surprise files.** Archives with extra, missing or changed files, links or special files are rejected. Files that look like programs (`#!` scripts, Mach-O or Windows executables, the executable bit) are flagged and left out by default, and imported files are never made executable.
 - **Preferences.** Only ProPresenter's own domains are accepted, the file must be a real property list, and it's applied through macOS `defaults`. Preferences are only ever applied on a Mac.
 - **Commands.** System tools run by absolute path with argument lists, never through a shell.
-- **The app.** The window can only call Roadie's own commands and open native file pickers. A strict Content-Security-Policy allows only Roadie's bundled scripts and styles, and no remote content is ever loaded.
+- **The app.** The window can only call Roadie's own commands and open native file pickers. A strict Content-Security-Policy allows only Roadie's bundled scripts and styles, and no remote content is ever loaded. The only web page Roadie ever opens is the license on GitHub, in your own browser, and only when you click **View on GitHub**.
 
 ---
 
@@ -276,6 +276,7 @@ To verify by hand on macOS: `cd Name.roadie && shasum -a 256 -c Checksums.sha256
 
 ```bash
 roadie-pp disclaimer                                   # read (and with --accept, accept) the disclaimer
+roadie-pp license                                      # the MIT License
 roadie-pp scan                                         # list everything (! = machine-specific)
 roadie-pp scan --external                              # files the show uses from outside ProPresenter's folders
 roadie-pp layout --out layout.md                       # folder layout report (no file contents)
@@ -359,6 +360,7 @@ Where it appears:
 
 - **First launch** on each computer: it must be accepted before anything else can be used. If the wording ever changes in substance, Roadie asks again.
 - **Settings ▸ About and disclaimer**, with the date it was accepted on this computer.
+- **The MIT License is one click away** wherever the disclaimer mentions it: the words *the MIT License* open the full license, which is built into Roadie so it works offline, with a **View on GitHub** button. On the command line, `roadie-pp license` prints it.
 - **Fine print** along the bottom of the sidebar and of every progress screen, with a **Details** link to the full text.
 - **Next to the final Import, Undo and Repair buttons**, and in their confirmation dialogs: a reminder to have your own backup.
 - **The command line**: the first command on a computer, and `roadie-pp disclaimer`.
