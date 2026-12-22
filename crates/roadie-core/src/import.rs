@@ -937,6 +937,7 @@ pub fn review_advisories(
     v.extend(advisories::windows_names_on_import(&names));
     let incoming: Vec<&ItemKey> = plan.groups.iter().filter(|g| g.policy != ConflictPolicy::Skip).map(|g| &g.key).collect();
     v.extend(advisories::workspace_styles(&incoming, &engine.locations));
+    v.extend(advisories::calendar_note(&incoming));
     if let Some(e) = check_space(engine, plan, None).error() {
         v.push(advisories::Advisory::new("import.space", advisories::Severity::Blocker, "Not enough free space", e.to_string(), false));
     }

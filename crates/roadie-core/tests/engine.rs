@@ -17,7 +17,7 @@ use roadie_core::error::RoadieError;
 use roadie_core::export::{self, ExportRequest};
 use roadie_core::external::{ExternalPlacement, ReferenceScanner};
 use roadie_core::import::{self, FileState, ImportRequest, PlanOptions};
-use roadie_core::model::{AppPaths, ItemCategory, ItemKey, Locations, Platform};
+use roadie_core::model::{AppPaths, ItemCategory, ItemKey, Locations, Platform, Tier};
 use roadie_core::restore::{self, RestoreReason, RestoreStatus};
 use roadie_core::settings::{ConflictPolicy, ToolSettings, TransferMode};
 use roadie_core::space::{self, SpaceNeed};
@@ -753,4 +753,49 @@ fn a_classic_workspace_onto_a_database_computer_is_flagged() {
     assert_eq!(ids(roadie_core::advisories::workspace_styles(&[&db], here)), ["import.workspaceList"]);
     let other = key("docs/Themes");
     assert!(roadie_core::advisories::workspace_styles(&[&other], here).is_empty());
+}
+
+#[test]
+fn propresenter_22_configuration_names_are_sorted_into_the_right_places() {
+    let fx = fixture("config22");
+    let c = fx.engine.locations.support.join("UserWorkspaces/ProPresenter/Configuration");
+    for n in [
+        "CCLI",
+        "Calendar",
+        "ClearGroups",
+        "CommunicationDevices",
+        "Groups",
+        "KeyMappings",
+        "Labels",
+        "Macros",
+        "Messages",
+        "Props",
+        "Stage",
+        "TestPatterns",
+        "Timers",
+        "Workspace",
+    ] {
+        write(&c.join(n), b"x");
+    }
+    let cat = catalog(&fx);
+    let of = |n: &str| cat[&format!("support/UserWorkspaces/ProPresenter/Configuration/{n}")];
+    for n in ["CCLI", "ClearGroups", "Groups", "KeyMappings", "Labels"] {
+        assert_eq!(of(n), ItemCategory::Organization, "{n}");
+    }
+    assert_eq!(of("Calendar"), ItemCategory::Calendar);
+    assert_eq!(of("CommunicationDevices"), ItemCategory::Devices);
+    assert_eq!(of("TestPatterns"), ItemCategory::Screens);
+    assert_eq!(of("Workspace"), ItemCategory::Screens);
+    assert_eq!(of("Macros"), ItemCategory::Macros);
+    for n in ["CommunicationDevices", "TestPatterns", "Workspace", "Stage"] {
+        assert_eq!(of(n).tier(), Tier::Setup, "{n} stays put unless chosen");
+    }
+    for n in ["Calendar", "Groups", "Macros", "Props", "Timers", "Messages"] {
+        assert_eq!(of(n).tier(), Tier::Content, "{n} moves with the show");
+    }
+    assert!(cat.values().all(|c| *c != ItemCategory::Other), "nothing left as 'Other': {cat:?}");
+    let k = key("support/UserWorkspaces/ProPresenter/Configuration/Calendar");
+    let notes = roadie_core::advisories::calendar_note(&[&k]);
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].severity, roadie_core::advisories::Severity::Info, "a heads-up, not a warning");
 }

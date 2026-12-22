@@ -24,7 +24,8 @@ const GROUPS = [
   { id: "playlists", cats: ["playlists"], title: "Playlists (service orders)", detail: "" },
   { id: "themes", cats: ["themes"], title: "Themes / slide templates", detail: "" },
   { id: "media", cats: ["media"], title: "Media (videos, backgrounds, images, audio)", detail: "" },
-  { id: "controls", cats: ["props", "macros", "messages", "timers", "presets"], title: "Show controls (props, macros, messages, timers, presets)", detail: "" },
+  { id: "controls", cats: ["props", "macros", "messages", "timers", "presets", "organization"], title: "Show controls (props, macros, messages, timers, presets, groups)", detail: "" },
+  { id: "calendar", cats: ["calendar"], title: "Calendar (scheduled cues)", detail: "Runs presentations, macros or messages here at their set times. Include it if this computer should follow the same schedule." },
   { id: "thumbnails", cats: ["thumbnails"], title: "Thumbnail previews", detail: "Optional: ProPresenter makes them again by itself." },
   { id: "outside", cats: ["external"], title: "Files from outside ProPresenter's folders", detail: "You'll choose where they go next." },
   { id: "other", cats: ["other"], title: "Other ProPresenter files", detail: "" },
@@ -201,7 +202,7 @@ function prefsAllowed(): boolean {
 function selection(): string[] {
   if (f.mode === "everything") return items().filter((i) => tierOf(i.category) !== "preferences" || prefsAllowed()).map((i) => i.key);
   if (f.mode === "advanced") return [...f.selected];
-  const groups = f.groupsNotSure ? GROUPS.filter((g) => g.id !== "outside" && g.id !== "thumbnails").map((g) => g.id) : [...f.groups];
+  const groups = f.groupsNotSure ? GROUPS.filter((g) => g.id !== "outside" && g.id !== "thumbnails" && g.id !== "calendar").map((g) => g.id) : [...f.groups];
   const cats = new Set(GROUPS.filter((g) => groups.includes(g.id)).flatMap((g) => g.cats));
   const keys = items().filter((i) => tierOf(i.category) === "content" && cats.has(i.category)).map((i) => i.key);
   if (f.groupsNotSure && presentCats().has("external")) keys.push(...items().filter((i) => i.category === "external").map((i) => i.key));
@@ -233,7 +234,7 @@ function stepChoose(view: HTMLElement): void {
   if (f.mode === "basic") {
     const groups = GROUPS.filter((g) => g.cats.some((c) => presentCats().has(c)));
     view.append(checkQuestion(`What should this computer get from “${src}”?`, "Only what's in the archive is listed.",
-      [...groups.map((g) => ({ id: g.id, title: g.title, detail: g.detail || undefined })), { id: "notSure", title: "Not sure", detail: "Bring all show content, but no screen setup or app preferences.", safe: true }],
+      [...groups.map((g) => ({ id: g.id, title: g.title, detail: g.detail || undefined })), { id: "notSure", title: "Not sure", detail: "Bring all show content (the calendar's scheduled cues only if you pick them), but no screen setup or app preferences.", safe: true }],
       new Set(f.groupsNotSure ? ["notSure"] : f.groups), (id, on) => {
         if (id === "notSure") {
           f.groupsNotSure = on;

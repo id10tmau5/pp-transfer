@@ -23,7 +23,8 @@ const GROUPS = [
   { id: "playlists", cats: ["playlists"], title: "Playlists (service orders)", detail: "You can pick specific playlists next." },
   { id: "themes", cats: ["themes"], title: "Themes / slide templates", detail: "The look of your slides: fonts, colors, layouts." },
   { id: "media", cats: ["media"], title: "Media (videos, backgrounds, images, audio)", detail: "Can be large. Needed if presentations or props use these files." },
-  { id: "controls", cats: ["props", "macros", "messages", "timers", "presets"], title: "Show controls (props, macros, messages, timers, presets)", detail: "Lower thirds, one-click actions, nursery messages, countdowns, effect and transition presets." },
+  { id: "controls", cats: ["props", "macros", "messages", "timers", "presets", "organization"], title: "Show controls (props, macros, messages, timers, presets, groups)", detail: "Lower thirds, one-click actions, nursery messages, countdowns, effect and transition presets, song section groups, labels, keyboard shortcuts and CCLI details." },
+  { id: "calendar", cats: ["calendar"], title: "Calendar (scheduled cues)", detail: "Presentations, macros or messages ProPresenter starts by itself at set times. Include it if the other computer should run the same schedule." },
   { id: "other", cats: ["other"], title: "Other ProPresenter files", detail: "Files Roadie doesn't recognize. Usually safe." },
 ];
 

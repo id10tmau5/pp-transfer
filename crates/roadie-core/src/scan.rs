@@ -37,8 +37,17 @@ pub fn glob(pattern: &str, name: &str) -> bool {
 }
 
 /// Name patterns -> categories. First match wins.
-pub const RULES: [(&str, ItemCategory); 24] = [
+pub const RULES: [(&str, ItemCategory); 32] = [
     ("Thumbnails", ItemCategory::Thumbnails),
+    // ProPresenter 22 Configuration names (from the church Mac's report).
+    ("Groups", ItemCategory::Organization),
+    ("ClearGroups", ItemCategory::Organization),
+    ("Labels", ItemCategory::Organization),
+    ("KeyMappings", ItemCategory::Organization),
+    ("CCLI*", ItemCategory::Organization),
+    ("Calendar", ItemCategory::Calendar),
+    ("TestPatterns", ItemCategory::Screens),
+    ("CommunicationDevices", ItemCategory::Devices),
     ("Presets", ItemCategory::Presets),
     ("Themes", ItemCategory::Themes),
     ("Libraries", ItemCategory::Libraries),

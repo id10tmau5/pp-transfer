@@ -4,9 +4,11 @@
 // Description : Keeps secrets out of transferred ProPresenter preferences.
 //               ProPresenter's macOS preferences hold the ProPresenter
 //               Remote and Stage passwords, this computer's cloud
-//               collaboration identity and updater state. They are removed
-//               before preferences go into an archive, and on import the
-//               receiving computer keeps its own values. Works on XML
+//               collaboration identity and updater state, plus settings
+//               that describe that one computer (its network name, crash
+//               report ID, license acceptance, version markers). They are
+//               removed before preferences go into an archive, and on
+//               import the receiving computer keeps its own values. Works on XML
 //               property lists (plutil converts binary ones first); a small
 //               parser keeps every other entry byte for byte.
 // Author      : Rocky Cooper (id10tmau5)
@@ -19,14 +21,36 @@ use crate::error::{Result, RoadieError};
 use crate::support;
 use std::path::Path;
 
-/// Windows preference files that may hold network passwords or this
-/// computer's identity. They're left out of an export.
-pub const WINDOWS_PRIVATE_PREFS: [&str; 2] = ["NetworkPreferences.proPref", "CommunicationsPreferences.proPref"];
+/// Windows preference files that may hold sign-ins, network passwords or
+/// this computer's own screen setup. They're left out of an export.
+pub const WINDOWS_PRIVATE_PREFS: [&str; 4] =
+    ["NetworkPreferences.proPref", "CommunicationsPreferences.proPref", "ServicesPreferences.proPref", "DisplayPreferences.proPref"];
+
+/// Preferences that describe one computer (seen in ProPresenter 22's
+/// preferences). Each computer keeps its own.
+pub const THIS_COMPUTER_KEYS: [&str; 12] = [
+    "networkName",
+    "BugsnagUserName",
+    "userHasAcceptedSLA",
+    "MultiTracksSubscriptionState",
+    "windowPreviewScreenID",
+    "hasUnfinishedCapture",
+    "isFirstLaunch",
+    "lastOpenedVersion",
+    "highestOpenedVersion",
+    "highestWhatsNewVersionShownKey",
+    "hasSeenCloudCollabOnboarding",
+    "temporaryForAutomation-AppDidBecomeReady",
+];
 
 /// True for a preference that must never move to another computer:
 /// passwords and secrets, the cloud collaboration identity
-/// (CRDTPeerIdentifier) and Sparkle updater state (SU...).
+/// (CRDTPeerIdentifier), Sparkle updater state (SU...) and settings that
+/// describe one computer (THIS_COMPUTER_KEYS).
 pub fn is_secret_key(key: &str) -> bool {
+    if THIS_COMPUTER_KEYS.iter().any(|k| k.eq_ignore_ascii_case(key)) {
+        return true;
+    }
     let l = key.to_ascii_lowercase();
     // Sparkle's keys are CamelCase after "SU" (SUEnableAutomaticChecks).
     let rest: Vec<char> = key.chars().skip(2).take(2).collect();
@@ -262,13 +286,25 @@ mod tests {
 
     #[test]
     fn secrets_are_recognized() {
-        for k in ["proRemotePassword", "stagePassword", "CRDTPeerIdentifier", "SULastCheckTime", "someApiKey", "AuthToken"] {
+        for k in [
+            "proRemotePassword",
+            "stagePassword",
+            "CRDTPeerIdentifier",
+            "SULastCheckTime",
+            "someApiKey",
+            "AuthToken",
+            "networkName",
+            "BugsnagUserName",
+            "userHasAcceptedSLA",
+        ] {
             assert!(is_secret_key(k), "{k}");
         }
-        for k in ["SUNNY & dry", "Su", "userWorkspaces", "applicationShowDirectory", "searchPaths"] {
+        for k in ["SUNNY & dry", "Su", "userWorkspaces", "applicationShowDirectory", "searchPaths", "networkPort", "stageEnabled"] {
             assert!(!is_secret_key(k), "{k}");
         }
         assert!(is_windows_private_file("networkpreferences.proPref"));
+        assert!(is_windows_private_file("ServicesPreferences.proPref"));
+        assert!(is_windows_private_file("DisplayPreferences.proPref"));
         assert!(!is_windows_private_file("AppPreferences.proPref"));
     }
 

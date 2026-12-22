@@ -649,15 +649,17 @@ elseif ((Get-Item -LiteralPath $pathFile).Length -eq 0) { $r.Add('- PathSettings
 else {
     $text = ''
     try { $text = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($pathFile)) } catch { }
-    $paths = @([regex]::Matches($text, '[A-Za-z]:\\[^\x00-\x1f"<>|*?]{1,260}|\\\\[^\x00-\x1f"<>|*?]{1,260}') | ForEach-Object { $_.Value })
+    $paths = @([regex]::Matches($text, '[A-Za-z]:\\[^\x00-\x1f"<>|*?]{1,260}|\\\\[^\x00-\x1f"<>|*?]{1,260}|%[A-Za-z_]+%\\[^\x00-\x1f"<>|*?]{1,260}') | ForEach-Object { $_.Value })
     if ($paths.Count -eq 0) { $r.Add('- PathSettings.proPaths: set, but no plain folder path found') }
-    foreach ($p in $paths) {
+    foreach ($raw in $paths) {
+        $p = [Environment]::ExpandEnvironmentVariables($raw).TrimEnd('\')
         $where = 'elsewhere'
         if ($p.StartsWith($Roaming, [System.StringComparison]::OrdinalIgnoreCase)) { $where = 'inside AppData\Roaming\RenewedVision (the usual place)' }
         elseif ($p.StartsWith((Split-Path $Docs -Parent), [System.StringComparison]::OrdinalIgnoreCase)) { $where = 'inside Documents' }
         elseif ($p.StartsWith($env:USERPROFILE, [System.StringComparison]::OrdinalIgnoreCase)) { $where = "somewhere else in this user's folder" }
         elseif ($p.StartsWith('\\')) { $where = 'on a network share' }
         elseif ($p -match '^([A-Za-z]):') { $where = ('on drive ' + $Matches[1].ToUpper() + ':') }
+        $where += $(if (Test-Path -LiteralPath $p -PathType Container) { ', folder exists' } else { ', folder not found' })
         $r.Add('- PathSettings.proPaths points ' + $where)
     }
 }

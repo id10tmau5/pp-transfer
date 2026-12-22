@@ -86,10 +86,13 @@ pub enum ItemCategory {
     Macros,
     Messages,
     Timers,
+    Organization,
+    Calendar,
     Looks,
     Stage,
     Screens,
     Audio,
+    Devices,
     Preferences,
     Workspace,
     Presets,
@@ -99,7 +102,7 @@ pub enum ItemCategory {
 }
 
 impl ItemCategory {
-    pub const ALL: [ItemCategory; 18] = [
+    pub const ALL: [ItemCategory; 21] = [
         ItemCategory::Themes,
         ItemCategory::Libraries,
         ItemCategory::Playlists,
@@ -108,10 +111,13 @@ impl ItemCategory {
         ItemCategory::Macros,
         ItemCategory::Messages,
         ItemCategory::Timers,
+        ItemCategory::Organization,
+        ItemCategory::Calendar,
         ItemCategory::Looks,
         ItemCategory::Stage,
         ItemCategory::Screens,
         ItemCategory::Audio,
+        ItemCategory::Devices,
         ItemCategory::Preferences,
         ItemCategory::Workspace,
         ItemCategory::Presets,
@@ -135,6 +141,9 @@ impl ItemCategory {
             Stage => "stage",
             Screens => "screens",
             Audio => "audio",
+            Organization => "organization",
+            Calendar => "calendar",
+            Devices => "devices",
             Preferences => "preferences",
             Workspace => "workspace",
             Presets => "presets",
@@ -163,6 +172,9 @@ impl ItemCategory {
             Stage => "Stage layouts",
             Screens => "Screens & outputs",
             Audio => "Audio devices & routing",
+            Organization => "Groups, labels & shortcuts",
+            Calendar => "Calendar (scheduled cues)",
+            Devices => "Connected devices (MIDI, switchers, network)",
             Preferences => "ProPresenter preferences",
             Workspace => "Workspace library (ProPresenter 22 and later)",
             Presets => "Effect & transition presets",
@@ -175,7 +187,7 @@ impl ItemCategory {
     pub fn tier(self) -> Tier {
         use ItemCategory::*;
         match self {
-            Looks | Stage | Screens | Audio => Tier::Setup,
+            Looks | Stage | Screens | Audio | Devices => Tier::Setup,
             Preferences => Tier::Preferences,
             _ => Tier::Content,
         }
@@ -215,6 +227,9 @@ impl ItemCategory {
             Stage => "Confidence-monitor layouts for the stage.",
             Screens => "Projector, TV, NDI and other output configuration.",
             Audio => "Audio output devices and routing.",
+            Organization => "Song section groups (Verse, Chorus...), slide labels, keyboard shortcuts and CCLI license details.",
+            Calendar => "Scheduled cues: presentations, macros or messages ProPresenter starts by itself at set times.",
+            Devices => "MIDI, video switcher and network devices ProPresenter talks to.",
             Preferences => "ProPresenter's app settings for this computer. Passwords and this computer's identity are never included.",
             Workspace => "ProPresenter 22's library database: presentations, playlists, media and themes, plus the list of workspaces. Cloud workspaces are never included.",
             Presets => "Saved effect and transition presets.",
@@ -242,6 +257,9 @@ impl ItemCategory {
             Stage => "Stage layouts are assigned to stage screens. Different screens can show the wrong layout or nothing.",
             Screens => "Replaces how this computer's outputs are configured. Different hardware can leave outputs black or on the wrong display until reconfigured.",
             Audio => "Points audio at specific devices. Missing devices can mean audio plays on the wrong output or not at all.",
+            Organization => "Adds or replaces group names and colors, labels, keyboard shortcuts and CCLI details.",
+            Calendar => "Adds the scheduled cues. They run on their own at their times, so check the times suit this location.",
+            Devices => "Points ProPresenter at specific MIDI, switcher and network devices. Devices that aren't here show as disconnected until set up.",
             Preferences => "Overwrites this computer's ProPresenter settings, which can include folder locations, network, sync and machine-specific options. This computer keeps its own passwords and identity.",
             Workspace => "Replaces this computer's local workspaces and its list of workspaces with the incoming ones. ProPresenter must be closed. Cloud workspaces here are left alone; sign in to ProPresenter Cloud to get those.",
             Presets => "Adds or replaces effect and transition presets.",

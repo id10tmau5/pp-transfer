@@ -245,7 +245,7 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
             paths::validate_relative(&payload)?;
             let file_name = payload.rsplit('/').next().unwrap_or_default();
             if key.root == Root::Support && crate::prefs::is_windows_private_file(file_name) {
-                left_out.push(format!("{payload} (may hold network passwords or this computer's identity)"));
+                left_out.push(format!("{payload} (may hold sign-ins, network passwords or this computer's screen setup)"));
                 continue;
             }
             b += f.size;
@@ -330,7 +330,7 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
             Severity::Info,
             format!("{} left out on purpose", left_out.len()),
             format!(
-                "Cloud workspaces sync through ProPresenter Cloud, thumbnail previews are only copied when chosen on their own, and passwords stay on this computer: {}",
+                "Cloud workspaces sync through ProPresenter Cloud, thumbnail previews are only copied when chosen on their own, and passwords and this computer's own settings stay here: {}",
                 crate::error::short_list(&left_out)
             ),
             false,

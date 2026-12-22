@@ -43,11 +43,29 @@ Two reports, captured with `tools/roadie-layout-capture.*`:
 
 Elsewhere on Windows: `%ProgramData%\RenewedVision\ProPresenter\Bibles` holds Bibles (listed by Readiness, never copied), next to `Registration` (the license: never offered, opened or written). Roadie doesn't copy anything from ProgramData. `%LOCALAPPDATA%\RenewedVision\ProPresenter` only holds logs, analytics and crash data (never captured).
 
-**Secrets in the Mac preferences.** `com.renewedvision.propresenter.plist` holds `proRemotePassword` and `stagePassword` (the ProPresenter Remote and Stage passwords), `CRDTPeerIdentifier` (this Mac's identity for cloud collaboration; two Macs sharing one could clash) and Sparkle updater state (`SU…`). Roadie removes these before preferences go into an archive, and on import the receiving Mac keeps its own values. If that can't be done safely, the preferences are left out (export) or left unchanged (import).
+**Classic workspace `Configuration` (14 files, all extensionless).** Names and how Roadie treats them, from the church Mac's second report (format: first bytes look like protobuf, except `CommunicationDevices`, which is text/JSON):
+
+| File | What it holds | Roadie category | Tier |
+|---|---|---|---|
+| `Props`, `Macros`, `Messages`, `Timers` | Props, macros, messages, timers & clocks | Their own categories | Show content |
+| `Groups`, `ClearGroups`, `Labels`, `KeyMappings`, `CCLI` | Song section groups and colors, clear groups, slide labels, keyboard shortcuts, CCLI license details | Groups, labels & shortcuts | Show content |
+| `Calendar` | Scheduled cues (presentations, macros, messages started at set times) | Calendar (scheduled cues) | Show content; its own Guided choice, with a heads-up on import |
+| `Stage` | Stage display layouts | Stage layouts | Setup |
+| `Workspace` | Screens and outputs | Screens & outputs | Setup |
+| `TestPatterns` | Test pattern settings for lining up screens | Screens & outputs | Setup |
+| `CommunicationDevices` | MIDI, switcher and network devices | Connected devices | Setup |
+
+**Secrets and computer-specific settings in the Mac preferences.** `com.renewedvision.propresenter.plist` (about 140 keys) holds `proRemotePassword` and `stagePassword` (the ProPresenter Remote and Stage passwords), `CRDTPeerIdentifier` (this Mac's identity for cloud collaboration; two Macs sharing one could clash) and Sparkle updater state (`SU…`). It also holds settings that describe that one Mac: `networkName`, `BugsnagUserName` (crash reports), `userHasAcceptedSLA`, `MultiTracksSubscriptionState`, `windowPreviewScreenID`, `hasUnfinishedCapture` and version/first-launch markers. Roadie removes all of these before preferences go into an archive, and on import the receiving Mac keeps its own values. If that can't be done safely, the preferences are left out (export) or left unchanged (import). The separate `com.renewedvision.features.CORE.plist` (feature flags) is never offered.
+
+**Show-folder settings.** On the church Mac, `applicationShowDirectory`, `userWorkspaces` and `searchPaths` are all set; the first report couldn't classify `applicationShowDirectory` (the capture script now understands `~/` paths). Roadie uses the usual folders and found the show there.
+
+**Windows preferences** (`Preferences/`, all small, apparently plain text): `AdvancedPreferences`, `AppPreferences`, `Bible`, `CommunicationsPreferences`, `DisplayPreferences`, `EditorPreferences`, `GeneralPreferences`, `ImportPreferences`, `LayoutPreferences`, `MessagesPreferences`, `NetworkPreferences`, `ServicesPreferences`, `Telestrator` (`.proPref`) and `Settings.db` (SQLite). `NetworkPreferences`, `CommunicationsPreferences`, `ServicesPreferences` (likely sign-ins such as Planning Center) and `DisplayPreferences` (screen setup) stay on the source PC.
+
+**Windows workspace media** lives in `Workspaces/<id>/Media/` with `Assets`, `APlay`, `Downloads`, `Import`, `Imported` and `ProContent` subfolders. Even a fresh install has 102 thumbnails (15 MB).
 
 **Classic vs database workspaces.** A classic workspace from one computer, imported onto a computer whose show lives in a workspace database (or the other way round), may not appear in ProPresenter. Roadie warns about it on the review screen. Whether ProPresenter converts one into the other is still unknown; test first.
 
-**Links.** On the church Mac, 311 of 395 linked files pointed into another user's home folder and existed nowhere on the Mac: they were left over from an older computer. Roadie lists them as "already missing on the source", which is worth checking before a service.
+**Links.** On the church Mac, 227 of 303 linked files point into another user's home folder and exist nowhere on the Mac: they were left over from an older computer. Roadie lists them as "already missing on the source", which is worth checking before a service. (The capture script's link count is approximate: it cuts a path at a plain space, which can also undercount the "exist" column. Roadie's own link reader isn't affected.) Even a fresh Windows install has 7 links to Mac-style `/Users/...` paths, from Renewed Vision's sample content.
 
 ## Older and publicly documented locations
 

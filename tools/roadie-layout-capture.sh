@@ -352,7 +352,10 @@ show_dir_pointers() {
         for key in applicationShowDirectory userWorkspaces searchPaths; do
             raw="$(defaults read "$domain" "$key" 2>/dev/null)" || continue
             any=1
-            p="$(printf '%s' "$raw" | LC_ALL=C grep -Eo '(file://)?/[A-Za-z0-9/%._~ -]+' | head -n 1 | sed 's#^file://##')"
+            # Plain paths, file:// links and ~/ paths (expanded to this home).
+            p="$(printf '%s' "$raw" | LC_ALL=C grep -Eo '(file://|~)?/[A-Za-z0-9/%._~ -]+' | head -n 1 | sed 's#^file://##')"
+            case "$p" in \~/*) p="$HOME/${p#\~/}" ;; esac
+            p="${p%/}"
             case "$p" in
                 "")                                                where="set, but not as a plain folder path" ;;
                 "$HOME/Library/Application Support/RenewedVision"*) where="inside Application Support/RenewedVision (the usual place)" ;;
@@ -362,6 +365,9 @@ show_dir_pointers() {
                 /Users/*)                                          where="in another user's folder" ;;
                 *)                                                 where="elsewhere" ;;
             esac
+            if [ -n "$p" ]; then
+                if [ -d "$p" ]; then where="$where, folder exists"; else where="$where, folder not found"; fi
+            fi
             echo "- $domain: $key → $where"
         done
     done

@@ -557,6 +557,21 @@ pub fn dry_run() -> Advisory {
     )
 }
 
+/// A heads-up (not a warning) when scheduled cues come in: they run by
+/// themselves at their times on this computer too.
+pub fn calendar_note(incoming: &[&ItemKey]) -> Vec<Advisory> {
+    if !incoming.iter().any(|k| crate::scan::category_for(k) == ItemCategory::Calendar) {
+        return vec![];
+    }
+    vec![Advisory::new(
+        "import.calendar",
+        Severity::Info,
+        "Scheduled cues are coming along",
+        "The calendar's scheduled presentations, macros and messages will run here at their set times, just like on the main computer. Glance at the times in ProPresenter's calendar to make sure they suit this location.",
+        false,
+    )]
+}
+
 /// The two ways ProPresenter 22 stores a show locally: classic workspaces
 /// (support/UserWorkspaces/<name>/Libraries...) and workspace databases
 /// (support/Workspaces/<id>/DocumentStore...). Coming in one way onto a
