@@ -164,8 +164,10 @@ jobs:
             $dest = Join-Path $env:RUNNER_TEMP ('run' + $n)
             New-Item -ItemType Directory -Force $dest | Out-Null
             $env:ROADIE_CAPTURE_DEST = $dest
-            & $shell -NoProfile -ExecutionPolicy Bypass -File tools/roadie-layout-capture.ps1
+            $out = & $shell -NoProfile -ExecutionPolicy Bypass -File tools/roadie-layout-capture.ps1 2>&1 | Out-String
+            Write-Host $out
             if ($LASTEXITCODE) { throw "$shell exited with $LASTEXITCODE" }
+            if ($out -match 'FullyQualifiedErrorId|Exception') { throw "$shell reported an error while running" }
             $zip = @(Get-ChildItem (Join-Path $dest 'Roadie-Layout_*.zip'))[0]
             if (-not $zip) { throw "$shell made no zip" }
             Add-Type -AssemblyName System.IO.Compression.FileSystem

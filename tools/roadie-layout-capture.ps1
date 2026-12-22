@@ -231,12 +231,14 @@ function Write-TreeReport([string]$Root, [string]$Label, [bool]$Keep, $Files) {
 # -----------------------------------------------------------------------------
 # Write-Fingerprints: format of app-made files (names kept only if safe)
 # -----------------------------------------------------------------------------
+# (Every filter below skips $null: Windows PowerShell 5.1 pipes a single $null
+# through Where-Object when a folder set is empty, which strict mode rejects.)
 function Write-Fingerprints($Files, [string]$Prefix) {
     $lines = New-Object System.Collections.Generic.List[string]
     $lines.Add('| File | Bytes | Format |')
     $lines.Add('|---|---:|---|')
     $n = 0
-    foreach ($f in ($Files | Where-Object { $_.Kind -eq 'F' -and $_.Rel.StartsWith($Prefix) -and $_.Rel -notmatch '(^|\\)Thumbnails\\' } | Sort-Object Rel)) {
+    foreach ($f in ($Files | Where-Object { $null -ne $_ -and $_.Kind -eq 'F' -and $_.Rel.StartsWith($Prefix) -and $_.Rel -notmatch '(^|\\)Thumbnails\\' } | Sort-Object Rel)) {
         $name = [System.IO.Path]::GetFileName($f.Rel)
         if (Test-MediaExt ([System.IO.Path]::GetExtension($name))) { continue }
         $n += 1
@@ -254,7 +256,7 @@ function Write-Fingerprints($Files, [string]$Prefix) {
 # -----------------------------------------------------------------------------
 function Write-FormatCensus($Files) {
     $seen = @{}; $counts = @{}
-    foreach ($f in ($Files | Where-Object { $_.Kind -eq 'F' })) {
+    foreach ($f in ($Files | Where-Object { $null -ne $_ -and $_.Kind -eq 'F' })) {
         $e = Get-ExtLabel ([System.IO.Path]::GetFileName($f.Rel))
         if (Test-MediaExt $e) { continue }
         if (-not $seen.ContainsKey($e)) { $seen[$e] = 0 }
@@ -291,7 +293,7 @@ function Write-LinkRoots($FileSets) {
     # for part of it.
     $pattern = [regex]'file://[A-Za-z0-9/%._~:@!$&''()*+,;=-]{3,1024}'
     foreach ($set in $FileSets) {
-        foreach ($f in ($set | Where-Object { $_.Kind -eq 'F' })) {
+        foreach ($f in ($set | Where-Object { $null -ne $_ -and $_.Kind -eq 'F' })) {
             if ($f.Rel -like 'Media\*' -or $f.Rel -match '(^|\\)(Media|Thumbnails)\\') { continue }
             if (Test-MediaExt ([System.IO.Path]::GetExtension($f.Rel))) { continue }
             if ($f.Size -gt $MaxScanBytes) { continue }
@@ -612,9 +614,9 @@ Add-Section 'Configuration file formats (Documents\ProPresenter\Configuration)'
 Write-Fingerprints $sets['Documents\ProPresenter'] 'Configuration' | ForEach-Object { $r.Add($_) }
 foreach ($label in @('%APPDATA%\RenewedVision', '%LOCALAPPDATA%\RenewedVision')) {
     Add-Section ('App-data file formats: ' + $label)
-    Write-Fingerprints ($sets[$label] | Where-Object { $_.Rel -notmatch 'Registration' }) '' | ForEach-Object { $r.Add($_) }
+    Write-Fingerprints ($sets[$label] | Where-Object { $null -ne $_ -and $_.Rel -notmatch 'Registration' }) '' | ForEach-Object { $r.Add($_) }
 }
-$classicConfig = @($sets['%APPDATA%\RenewedVision'] | Where-Object { $_.Rel -match '^ProPresenter\\UserWorkspaces\\[^\\]+\\Configuration\\' })
+$classicConfig = @($sets['%APPDATA%\RenewedVision'] | Where-Object { $null -ne $_ -and $_.Rel -match '^ProPresenter\\UserWorkspaces\\[^\\]+\\Configuration\\' })
 if ($classicConfig.Count -gt 0) {
     Add-Section 'Classic workspace Configuration file formats'
     Write-Fingerprints $classicConfig '' | ForEach-Object { $r.Add($_) }
@@ -667,7 +669,7 @@ Write-LinkRoots @($sets['Documents\ProPresenter'], $sets['%APPDATA%\RenewedVisio
 Add-Section 'Bibles'
 $bibles = @()
 foreach ($label in $sets.Keys) {
-    $found = @($sets[$label] | Where-Object { $_.Kind -eq 'F' -and $_.Rel -like '*.rvbible' -and $_.Rel -notmatch 'Registration' })
+    $found = @($sets[$label] | Where-Object { $null -ne $_ -and $_.Kind -eq 'F' -and $_.Rel -like '*.rvbible' -and $_.Rel -notmatch 'Registration' })
     $bibles += $found
 }
 $bibleDir = Join-Path $ProgData 'ProPresenter\Bibles'
