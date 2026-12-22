@@ -319,6 +319,14 @@ async fn scan_live(state: State<'_, AppState>) -> Res<Vec<CatalogItem>> {
     blocking(move || Ok(scan::scan_live(&e.locations))).await
 }
 
+/// What Roadie deliberately leaves out on this computer (cloud workspaces,
+/// ProPresenter's own program files), as plain sentences.
+#[tauri::command]
+async fn not_offered(state: State<'_, AppState>) -> Res<Vec<String>> {
+    let e = state.engine();
+    blocking(move || Ok(scan::not_offered(&e.locations))).await
+}
+
 #[tauri::command]
 async fn children(state: State<'_, AppState>, key: String, archive_id: Option<String>) -> Res<Vec<CatalogItem>> {
     let e = state.engine();
@@ -1040,6 +1048,7 @@ fn main() {
             cancel_task,
             reveal,
             scan_live,
+            not_offered,
             children,
             scan_external,
             scan_fonts,

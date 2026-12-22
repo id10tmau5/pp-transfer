@@ -35,6 +35,8 @@ First release.
 - An **i** next to time estimates explains why safe transfers take longer and how estimates improve.
 - Warnings for any ProPresenter or OS version difference: major, minor, patch or build.
 - Files outside ProPresenter's folders are found and documented, optionally packed, and put back in the matching standard folder or a folder you choose.
+- Understands ProPresenter 22's layout, checked against real reports from a ProPresenter 22.0.1 Mac and a 22.1 Windows PC: classic workspaces (`UserWorkspaces`) are offered folder by folder, and the newer workspace library (`Workspaces`) as one item. ProPresenter Cloud workspaces, ProPresenter's own program files and caches, and Bibles are never copied, and the export screen says what was left out and why. Thumbnail previews are left out unless chosen. Imports warn when the archive stores the show differently from the receiving computer.
+- Passwords (ProPresenter Remote and Stage), the computer's cloud identity and updater state never travel with app preferences, and the receiving computer keeps its own. Preferences move Mac to Mac or Windows to Windows.
 - Show content moves between macOS and Windows in either direction. Windows locations come from Known Folders (never assuming `C:`). Names Windows can't store are flagged on export and skipped on import.
 - Profiles (export, import or pairs) and remembered systems (favorite, trusted, role, wired the same).
 - Dropbox, OneDrive, iCloud, Google Drive, USB and custom destinations, with FAT32 file-size checks.
@@ -61,5 +63,5 @@ First release.
 
 ### Platform and tools
 - macOS 11 or later (Apple Silicon and Intel) and Windows 10/11. CI tests on Apple Silicon and Intel Macs, Windows and Linux.
-- `tools/roadie-layout-capture.sh` (macOS) and `tools/roadie-layout-capture.ps1` (Windows): read-only, anonymized folder layout reports.
+- `tools/roadie-layout-capture.sh` (macOS) and `tools/roadie-layout-capture.ps1` (Windows): read-only, anonymized folder layout reports, including ProPresenter 22 workspaces and where the show-folder setting points. CI runs both against a sample ProPresenter 22 layout (Windows under PowerShell 5.1 and 7).
 - "Signal" brand: app icon, logo and theme.

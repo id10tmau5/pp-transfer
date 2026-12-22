@@ -1,8 +1,8 @@
 #!/bin/bash
 # =============================================================================
 # Name:        roadie-layout-capture.sh
-# Description: Read-only, privacy-safe snapshot of how ProPresenter 7 lays out
-#              its files on this Mac. The report helps "Roadie for
+# Description: Read-only, privacy-safe snapshot of how ProPresenter (7 and
+#              later, including 22's workspaces) lays out its files on this Mac. The report helps "Roadie for
 #              ProPresenter" learn real-world folder layouts. Nothing on the
 #              Mac is changed. The result is a single .zip on the Desktop.
 # Author:      Rocky Cooper (id10tmau5)
@@ -19,7 +19,8 @@
 #     per-folder file counts, sizes and file-extension counts
 #   - File *format* fingerprints (first bytes), never file contents
 #   - Where linked media lives (root folders only, e.g. /Volumes/<volume-1>)
-#   - Preference *key names* (values only for update-related on/off settings)
+#   - Preference *key names* (values only for update-related on/off settings,
+#     and for the show-folder settings only *where* they point, never a path)
 #   - Update, Time Machine, Dropbox "online-only", display/audio and NDI status
 #
 # What is NOT captured:
@@ -183,8 +184,8 @@ tree_report() {
             if (name ~ /^[A-Za-z0-9._ -]+$/ && length(name) <= 60) return name
         }
         lname = tolower(name)
-        if (lname ~ /^(libraries|library|playlists|themes|media|assets|configuration|props|workspace|stage|masks|looks|macros|timers|messages|audio|screens|presets|templates|bibles|imports|thumbnails|cache|caches|default|support files|labels|keymaps|sync|backups|logs|plugins|resources|fonts|archive|groups|layouts|presentations|cues)$/) return name
-        if (name ~ /^[0-9A-F-]{36}$/) return "<uuid>"
+        if (lname ~ /^(libraries|library|playlists|themes|media|assets|configuration|props|workspace|stage|masks|looks|macros|timers|messages|audio|screens|presets|templates|bibles|imports|thumbnails|cache|caches|default|support files|labels|keymaps|sync|backups|logs|plugins|resources|fonts|archive|groups|layouts|presentations|cues|propresenter|userworkspaces|workspaces|documentstore|mediastore|media-identity-migrations|patches|staged|backup|rvbibles|v2|resistreamingengine|helpers|downloads|imported|import|aplay|procontent|effect|transition|preferences)$/) return name
+        if (name ~ /^[0-9A-Fa-f-]{36}$/) return "<uuid>"
         if (name ~ /^[0-9]+$/) return "<number>"
         if (!(parent SUBSEP name in tok)) { n[parent]++; tok[parent SUBSEP name] = sprintf("dir-%03d", n[parent]) }
         return tok[parent SUBSEP name]
@@ -230,7 +231,7 @@ fingerprint_report() {
     [ -d "$root" ] || { echo "_(not present)_"; return; }
     echo "| File | Bytes | Format |"
     echo "|---|---:|---|"
-    list_files_with_sizes "$root" | sort -t "$TAB" -k2 | head -n 400 | \
+    list_files_with_sizes "$root" | grep -Ev "$APP_OWN" | sort -t "$TAB" -k2 | head -n 400 | \
     while IFS="$TAB" read -r size rel; do
         name="${rel##*/}"
         ext="${name##*.}"; [ "$ext" = "$name" ] && ext=""
@@ -254,12 +255,16 @@ fingerprint_report() {
 # format_census: per-extension format counts for content files (sampled)
 # -----------------------------------------------------------------------------
 format_census() {
-    local root="$1"
-    [ -d "$root" ] || { echo "_(not present)_"; return; }
-    list_files_with_sizes "$root" | while IFS="$TAB" read -r size rel; do
-        name="${rel##*/}"; ext="${name##*.}"; [ "$ext" = "$name" ] && ext="(none)"
-        is_media_ext "$ext" && continue
-        printf '%s\t%s\n' "$(printf '%s' "$ext" | tr '[:upper:]' '[:lower:]')" "$root/$rel"
+    local root any=0
+    for root in "$@"; do [ -d "$root" ] && any=1; done
+    [ "$any" -eq 1 ] || { echo "_(not present)_"; return; }
+    for root in "$@"; do
+        [ -d "$root" ] || continue
+        list_files_with_sizes "$root" | grep -Ev "$APP_OWN" | while IFS="$TAB" read -r size rel; do
+            name="${rel##*/}"; ext="${name##*.}"; [ "$ext" = "$name" ] && ext="(none)"
+            is_media_ext "$ext" && continue
+            printf '%s\t%s\n' "$(printf '%s' "$ext" | tr '[:upper:]' '[:lower:]')" "$root/$rel"
+        done
     done | awk -F'\t' '{ if (++seen[$1] <= 25) print }' | \
     while IFS="$TAB" read -r ext f; do
         printf '%s|%s\n' "$ext" "$(magic_of "$f" | sed 's/ (.*//')"
@@ -274,28 +279,33 @@ link_roots_report() {
     : > "$tmp"
     for root in "$DOCS" "$SUPPORT"; do
         [ -d "$root" ] || continue
-        list_files_with_sizes "$root" | while IFS="$TAB" read -r size rel; do
+        list_files_with_sizes "$root" | grep -Ev "$APP_OWN" | while IFS="$TAB" read -r size rel; do
             name="${rel##*/}"; ext="${name##*.}"
             is_media_ext "$ext" && continue
-            case "$rel" in Media/*) continue ;; esac
+            case "/$rel" in */Media/*|*/Thumbnails/*) continue ;; esac
             [ "$size" -gt 67108864 ] 2>/dev/null && continue
-            grep -a -o -h 'file://[^[:cntrl:]"<>]*' "$root/$rel" 2>/dev/null
+            # URL characters only, so binary noise next to a link is never
+            # mistaken for part of it.
+            LC_ALL=C grep -a -o -h "file:///[A-Za-z0-9/%._~:@!\$&'()*+,;=-]*" "$root/$rel" 2>/dev/null
         done >> "$tmp"
     done
-    local total; total="$(sort -u "$tmp" | wc -l | tr -d ' ')"
+    # Real links have at least a folder and a name; shorter ones are noise.
+    LC_ALL=C grep -E '^file:///[^/]+/.' "$tmp" | sort -u > "$tmp.ok"; mv "$tmp.ok" "$tmp"
+    local total; total="$(wc -l < "$tmp" | tr -d ' ')"
     echo "Distinct file:// links found in non-media ProPresenter files: $total"
     echo
     [ "$total" -eq 0 ] && return
     echo "| Root | Links | Exist on this Mac |"
     echo "|---|---:|---:|"
-    sort -u "$tmp" | sed 's#^file://##; s#%20# #g' | while IFS= read -r p; do
-        local r ex=0
+    sort -u "$tmp" | sed 's#^file://##' | while IFS= read -r enc; do
+        local r ex=0 p
+        p="$(printf '%b' "$(printf '%s' "$enc" | sed 's/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g')")"
         [ -e "$p" ] && ex=1
         case "$p" in
             /Users/"$me"/*) r="/Users/<this user>/$(printf '%s' "${p#/Users/"$me"/}" | cut -d/ -f1)" ;;
             /Users/*)       r="/Users/<other user>" ;;
             /Volumes/*)     r="/Volumes/<volume-$(short_hash "$(printf '%s' "$p" | cut -d/ -f3)" | cut -c1-4)>" ;;
-            *)              r="/$(printf '%s' "$p" | cut -d/ -f2)" ;;
+            *)              r="/$(printf '%s' "$p" | cut -d/ -f2 | LC_ALL=C tr -cd 'A-Za-z0-9._ -')" ;;
         esac
         printf '%s\t%s\n' "$r" "$ex"
     done | awk -F'\t' '{ n[$1]++; e[$1] += $2 } END { for (r in n) printf "| %s | %d | %d |\n", r, n[r], e[r] }' | sort
@@ -310,11 +320,52 @@ plist_keys() {
         /^  "[^"]*" =>/ {
             line = $0; key = line; sub(/^  "/, "", key); sub(/" =>.*/, "", key)
             val = line; sub(/.*=> /, "", val)
-            shown = (key ~ /^[A-Za-z0-9._-]{1,60}$/) ? key : "<key>"
-            if (tolower(key) ~ /(update|sparkle|^su[a-z])/ && val ~ /^(0|1|true|false|[0-9]+)$/) printf "- %s = %s\n", shown, val
+            shown = (key ~ /^[A-Za-z0-9._ :\/()-]{1,80}$/) ? key : "<unusual key name>"
+            if (tolower(key) ~ /(password|passcode|secret|token|peeridentifier)/) printf "- %s (secret; value not recorded)\n", shown
+            else if (tolower(key) ~ /(update|sparkle|^su[a-z])/ && val ~ /^(0|1|true|false|[0-9]+)$/) printf "- %s = %s\n", shown, val
             else if (tolower(key) ~ /(licen|regist|serial|activat|seat|product.?key)/) printf "- %s (license-related; value not recorded)\n", shown
             else printf "- %s\n", shown
         }'
+}
+
+# -----------------------------------------------------------------------------
+# app_archs: processor types an app is built for (arm64, x86_64 or both)
+# -----------------------------------------------------------------------------
+app_archs() {
+    local app="$1" exe bin out
+    exe="$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist" 2>/dev/null)"
+    [ -n "$exe" ] || exe="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist" 2>/dev/null)"
+    bin="$app/Contents/MacOS/$exe"
+    { [ -n "$exe" ] && [ -f "$bin" ]; } || { echo "?"; return; }
+    out="$(lipo -archs "$bin" 2>/dev/null)"
+    [ -n "$out" ] || out="$(file -b "$bin" 2>/dev/null | grep -Eo 'arm64e?|x86_64' | sort -u | tr '\n' ' ')"
+    echo "${out:-?}"
+}
+
+# -----------------------------------------------------------------------------
+# show_dir_pointers: where ProPresenter's show-folder settings point
+#   Only a category is recorded (the usual folder, Documents, a drive...).
+# -----------------------------------------------------------------------------
+show_dir_pointers() {
+    local domain key raw p where any=0
+    for domain in com.renewedvision.propresenter com.renewedvision.ProPresenter7 com.renewedvision.propresenter7; do
+        for key in applicationShowDirectory userWorkspaces searchPaths; do
+            raw="$(defaults read "$domain" "$key" 2>/dev/null)" || continue
+            any=1
+            p="$(printf '%s' "$raw" | LC_ALL=C grep -Eo '(file://)?/[A-Za-z0-9/%._~ -]+' | head -n 1 | sed 's#^file://##')"
+            case "$p" in
+                "")                                                where="set, but not as a plain folder path" ;;
+                "$HOME/Library/Application Support/RenewedVision"*) where="inside Application Support/RenewedVision (the usual place)" ;;
+                "$HOME/Documents"*)                                where="inside Documents" ;;
+                "$HOME"/*)                                         where="somewhere else in this user's home folder" ;;
+                /Volumes/*)                                        where="on another drive" ;;
+                /Users/*)                                          where="in another user's folder" ;;
+                *)                                                 where="elsewhere" ;;
+            esac
+            echo "- $domain: $key → $where"
+        done
+    done
+    [ "$any" -eq 1 ] || echo "- none of these settings are set"
 }
 
 # -----------------------------------------------------------------------------
@@ -329,7 +380,7 @@ find_propresenter_apps() {
             "$(defaults read "$info" CFBundleShortVersionString 2>/dev/null || echo '?')" \
             "$(defaults read "$info" CFBundleVersion 2>/dev/null || echo '?')" \
             "$(defaults read "$info" CFBundleIdentifier 2>/dev/null || echo '?')" \
-            "$(lipo -archs "$app/Contents/MacOS/$(defaults read "$info" CFBundleExecutable 2>/dev/null)" 2>/dev/null || echo '?')"
+            "$(app_archs "$app")"
     done
 }
 
@@ -420,11 +471,15 @@ bibles_section() {
     section "Bibles"
     local found=0 f
     while IFS= read -r f; do
+        { [ -n "$f" ] && [ -f "$f" ]; } || continue
         found=1; echo "- ${f##*/} ($(wc -c < "$f" | tr -d ' ') bytes, $(magic_of "$f"))"
     done <<EOF
 $(find "$SUPPORT" -maxdepth 6 -type f -iname '*.rvbible' 2>/dev/null | head -n 100)
 EOF
     [ "$found" -eq 0 ] && echo "- no .rvbible files found in the support folder"
+    for f in "$SUPPORT"/ProPresenter/RVBibles "$SUPPORT"/ProPresenter/RVBibles/*; do
+        [ -d "$f" ] && echo "- ${f#"$SUPPORT"/}: $(find "$f" -type f 2>/dev/null | wc -l | tr -d ' ') file(s)"
+    done
     echo "- .rvbible files elsewhere in the data folder: $(find "$DOCS" -maxdepth 6 -type f -iname '*.rvbible' 2>/dev/null | wc -l | tr -d ' ')"
 }
 
@@ -446,6 +501,10 @@ main() {
     WORK="$DEST/$OUTNAME"
     mkdir -p "$WORK" || { echo "Could not create $WORK" >&2; exit 1; }
     REPORT="$WORK/layout-report.md"
+    PP="$SUPPORT/ProPresenter"
+    # ProPresenter's own program files, caches and thumbnails: skipped when
+    # sampling formats and links (they're not show data).
+    APP_OWN="(^|${TAB}|/)(Helpers|ResiStreamingEngine|Thumbnails|Caches?|Logs)/"
 
     echo "Roadie layout capture $SCRIPT_VERSION — read-only, nothing will be changed." >&2
     {
@@ -468,11 +527,32 @@ main() {
             [ -d "$c" ] && echo "- ${c##*/}: $(du -sk "$c" 2>/dev/null | cut -f1) KB"
         done
         section "Configuration file formats"
-        say "Format fingerprints";        fingerprint_report "$DOCS/Configuration"
-        section "Support file formats"
+        say "Format fingerprints"
+        fingerprint_report "$DOCS/Configuration"
+        for c in "$PP"/UserWorkspaces/*/Configuration; do
+            [ -d "$c" ] || continue
+            echo
+            echo "Classic workspace Configuration:"
+            echo
+            fingerprint_report "$c"
+        done
+        section "Support file formats (program files, caches and thumbnails skipped)"
         fingerprint_report "$SUPPORT"
-        section "Content format census (data folder, sampled)"
-        format_census "$DOCS"
+        section "Content format census (sampled: data folder and workspaces)"
+        format_census "$DOCS" "$PP/UserWorkspaces" "$PP/Workspaces"
+        section "Workspaces"
+        say "Workspaces"
+        for w in "$PP"/Workspaces/*/; do
+            [ -d "$w" ] || continue
+            kind="local (no .cloud marker)"
+            for m in "$w"*.cloud "$w".*cloud; do [ -f "$m" ] && kind="ProPresenter Cloud"; done
+            echo "- Workspaces/<id>: $kind, $(du -sk "$w" 2>/dev/null | cut -f1) KB"
+        done
+        for w in "$PP"/UserWorkspaces/*/; do
+            [ -d "$w" ] && echo "- UserWorkspaces/<name>: classic, $(du -sk "$w" 2>/dev/null | cut -f1) KB"
+        done
+        section "Show-folder settings (where they point, never the path)"
+        show_dir_pointers
         section "Where linked files live"
         say "Linked-file roots (may take a minute)"; link_roots_report
         bibles_section
@@ -488,6 +568,8 @@ main() {
         echo "No file contents, presentation text, media, serial numbers or license values were recorded."
     } > "$REPORT" 2>"$WORK/capture-errors.txt"
     rm -f "$WORK/.links"
+    # Keep the report valid UTF-8 even if something odd slipped in.
+    if iconv -f UTF-8 -t UTF-8 -c "$REPORT" > "$REPORT.tmp" 2>/dev/null; then mv "$REPORT.tmp" "$REPORT"; else rm -f "$REPORT.tmp"; fi
     [ -s "$WORK/capture-errors.txt" ] || rm -f "$WORK/capture-errors.txt"
 
     if [ "$MAKE_ZIP" -eq 1 ] && command -v ditto >/dev/null 2>&1; then

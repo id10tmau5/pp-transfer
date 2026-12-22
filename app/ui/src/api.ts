@@ -177,6 +177,8 @@ export interface ExportPreflight {
   items: ManifestItem[];
   files: unknown[];
   skipped: string[];
+  /** Left out on purpose (cloud workspaces, thumbnails, private settings). */
+  leftOut: string[];
   destination: DestinationInfo;
   packageName: string;
   advisories: Advisory[];
@@ -316,6 +318,7 @@ export const api = {
   cancel: () => invoke<void>("cancel_task"),
   reveal: (path: string) => invoke<void>("reveal", { path }),
   scanLive: () => invoke<CatalogItem[]>("scan_live"),
+  notOffered: () => invoke<string[]>("not_offered"),
   children: (key: string, archiveId?: string) => invoke<CatalogItem[]>("children", { key, archiveId: archiveId ?? null }),
   scanExternal: (p: (u: ProgressUpdate) => void) => invoke<ExternalScanResult>("scan_external", { onProgress: channel(p) }),
   scanFonts: (p: (u: ProgressUpdate) => void) => invoke<FontPreview>("scan_fonts", { onProgress: channel(p) }),

@@ -95,6 +95,8 @@ pub struct ExportPreflight {
     pub items: Vec<ManifestItem>,
     pub files: Vec<PackageFile>,
     pub skipped: Vec<String>,
+    /// Left out on purpose (cloud workspaces, thumbnails, private settings).
+    pub left_out: Vec<String>,
     pub destination: DestinationInfo,
     pub package_name: String,
     pub advisories: Vec<Advisory>,
@@ -160,21 +162,21 @@ pub fn space_needs(dest: &Path, total: u64, also_zip: bool) -> Vec<SpaceNeed> {
 
 /// Current values of a macOS preference domain, via `defaults export`
 /// (includes values cached in memory); falls back to the file on disk.
-fn export_preferences(file_name: &str, fallback: &Path, work: &Path) -> PathBuf {
+/// A copy of a preferences domain with passwords, this computer's
+/// identity and updater state removed. None means it couldn't be made
+/// safely, and the preferences are left out rather than copied as they are.
+fn export_preferences(file_name: &str, work: &Path) -> Option<PathBuf> {
     if Platform::current() != Platform::Macos {
-        return fallback.to_path_buf();
+        return None;
     }
     let domain = file_name.trim_end_matches(".plist");
     let dir = work.join(format!("prefs-{}", util::new_id()));
     let out = dir.join(file_name);
     let ok = std::fs::create_dir_all(&dir).is_ok()
         && support::run_tool("/usr/bin/defaults", &["export", domain, &out.to_string_lossy()]).is_ok_and(|o| o.status == 0)
-        && file_kind(&out) == FileKind::File;
-    if ok {
-        out
-    } else {
-        fallback.to_path_buf()
-    }
+        && file_kind(&out) == FileKind::File
+        && crate::prefs::strip_file(&out).is_ok();
+    ok.then_some(out)
 }
 
 /// Everything that can be checked without writing anything.
@@ -189,11 +191,28 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
         return Err(RoadieError::UnsafePath(format!("{bad} must be chosen through the outside-files list")));
     }
 
+    // Thumbnails chosen on their own stay chosen even when their workspace
+    // is chosen too (a walk of the workspace leaves them out).
+    let mut selection = selection;
+    for k in &req.selection {
+        if scan::category_for(k) == ItemCategory::Thumbnails && !selection.contains(k) {
+            selection.push(k.clone());
+        }
+    }
     let mut items = Vec::new();
     let mut files: Vec<PackageFile> = Vec::new();
     let mut skipped = Vec::new();
+    let mut left_out: Vec<String> = Vec::new();
     for key in &selection {
+        if scan::is_never_offered(key.root, key.components()[0]) {
+            return Err(RoadieError::UnsafePath(format!("{key} is ProPresenter's own program or license data, which Roadie never copies")));
+        }
         let path = loc.path_for(key)?;
+        if scan::is_cloud_workspace(&path) {
+            return Err(RoadieError::Unsupported(format!(
+                "{key} is a ProPresenter Cloud workspace. Those sync through ProPresenter Cloud."
+            )));
+        }
         match file_kind(&path) {
             FileKind::Missing => return Err(RoadieError::ItemMissing(key.to_string())),
             FileKind::Link | FileKind::Other => {
@@ -206,7 +225,10 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
             if key.components().len() != 1 || !Locations::is_propresenter_prefs_file(key.name()) {
                 return Err(RoadieError::UnsafePath(format!("{key} isn't a ProPresenter preferences file")));
             }
-            let source = export_preferences(key.name(), &path, &engine.paths.work());
+            let Some(source) = export_preferences(key.name(), &engine.paths.work()) else {
+                left_out.push(format!("{key} (couldn't remove passwords and this computer's identity safely)"));
+                continue;
+            };
             let size = std::fs::metadata(&source).map(|m| m.len()).unwrap_or(0);
             let modified = crate::platform::unix_time(std::fs::metadata(&source).and_then(|m| m.modified()));
             files.push(PackageFile { source, payload_path: key.to_string(), size, modified, reuse: None });
@@ -215,17 +237,32 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
         }
         let w = scan::walk(&path);
         skipped.extend(w.skipped.iter().map(|s| format!("{key}: {s}")));
+        left_out.extend(w.left_out.iter().map(|s| format!("{key}/{s}")));
+        let category = scan::category_for(key);
+        let (mut b, mut n) = (0u64, 0u64);
         for f in &w.files {
             let payload = if f.relative.is_empty() { key.to_string() } else { format!("{key}/{}", f.relative) };
             paths::validate_relative(&payload)?;
+            let file_name = payload.rsplit('/').next().unwrap_or_default();
+            if key.root == Root::Support && crate::prefs::is_windows_private_file(file_name) {
+                left_out.push(format!("{payload} (may hold network passwords or this computer's identity)"));
+                continue;
+            }
+            b += f.size;
+            n += 1;
             files.push(PackageFile { source: f.path.clone(), payload_path: payload, size: f.size, modified: mtime(&f.path), reuse: None });
         }
-        items.push(ManifestItem {
-            key: key.clone(),
-            category: scan::category_for(key),
-            bytes: w.total_bytes(),
-            file_count: w.files.len() as u64,
-        });
+        if n == 0 && category == ItemCategory::Preferences {
+            continue;
+        }
+        // Thumbnails chosen along with their workspace travel inside the
+        // workspace's item (archive items never overlap).
+        if let Some(parent) = items.iter_mut().find(|i: &&mut ManifestItem| i.key != *key && i.key.contains(key)) {
+            parent.bytes += b;
+            parent.file_count += n;
+            continue;
+        }
+        items.push(ManifestItem { key: key.clone(), category, bytes: b, file_count: n });
     }
 
     // Outside files, grouped by location ("external/movies").
@@ -287,6 +324,18 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
         .map(|f| f.payload_path.clone())
         .collect();
     adv.extend(advisories::program_files(&programs));
+    if !left_out.is_empty() {
+        adv.push(Advisory::new(
+            "export.leftOut",
+            Severity::Info,
+            format!("{} left out on purpose", left_out.len()),
+            format!(
+                "Cloud workspaces sync through ProPresenter Cloud, thumbnail previews are only copied when chosen on their own, and passwords stay on this computer: {}",
+                crate::error::short_list(&left_out)
+            ),
+            false,
+        ));
+    }
     if !skipped.is_empty() {
         adv.push(Advisory::new(
             "export.skipped",
@@ -322,6 +371,7 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
         items,
         files,
         skipped,
+        left_out,
         destination: info,
         package_name,
         advisories: adv,

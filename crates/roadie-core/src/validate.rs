@@ -284,6 +284,16 @@ pub fn validate_package(
             return Err(RoadieError::ArchiveInvalid(format!("File {path} isn't part of any listed item.")));
         }
         let comps = key.components();
+        if crate::scan::is_never_offered(key.root, comps[0]) {
+            return Err(RoadieError::ForbiddenFileType(format!(
+                "{key} is in a place Roadie never writes to (ProPresenter's own program or license files)"
+            )));
+        }
+        if comps.iter().any(|c| c.to_ascii_lowercase().ends_with(".cloud")) {
+            return Err(RoadieError::ForbiddenFileType(format!(
+                "{key} belongs to a ProPresenter Cloud workspace, which Roadie never copies"
+            )));
+        }
         match key.root {
             Root::Prefs => {
                 if comps.len() != 1 || !Locations::is_propresenter_prefs_file(key.name()) {

@@ -274,6 +274,13 @@ pub fn plan(
         if key.root == Root::Prefs && Platform::current() != Platform::Macos {
             return Err(RoadieError::Unsupported("Preferences can only be imported on a Mac.".into()));
         }
+        // Preferences describe one kind of computer: Mac to Mac, Windows to Windows.
+        if item.category == ItemCategory::Preferences && archive.manifest.source.platform != Platform::current() {
+            return Err(RoadieError::Unsupported(format!(
+                "{key} holds {} preferences, which only work on a computer of the same kind.",
+                archive.manifest.source.platform.title()
+            )));
+        }
         let (base, placement) = if key.root == Root::External {
             let group = external::group_key_for(&key.path);
             let placement = mapper.placement_for(&group);
@@ -928,6 +935,8 @@ pub fn review_advisories(
         .map(|(p, _)| (p.clone(), p.split('/').find_map(paths::windows_name_problem).unwrap_or("isn't allowed here")))
         .collect();
     v.extend(advisories::windows_names_on_import(&names));
+    let incoming: Vec<&ItemKey> = plan.groups.iter().filter(|g| g.policy != ConflictPolicy::Skip).map(|g| &g.key).collect();
+    v.extend(advisories::workspace_styles(&incoming, &engine.locations));
     if let Some(e) = check_space(engine, plan, None).error() {
         v.push(advisories::Advisory::new("import.space", advisories::Severity::Blocker, "Not enough free space", e.to_string(), false));
     }

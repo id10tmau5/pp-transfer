@@ -17,7 +17,7 @@ use roadie_core::error::RoadieError;
 use roadie_core::export::{self, ExportRequest};
 use roadie_core::external::{ExternalPlacement, ReferenceScanner};
 use roadie_core::import::{self, FileState, ImportRequest, PlanOptions};
-use roadie_core::model::{AppPaths, ItemKey, Locations, Platform};
+use roadie_core::model::{AppPaths, ItemCategory, ItemKey, Locations, Platform};
 use roadie_core::restore::{self, RestoreReason, RestoreStatus};
 use roadie_core::settings::{ConflictPolicy, ToolSettings, TransferMode};
 use roadie_core::space::{self, SpaceNeed};
@@ -588,4 +588,169 @@ fn nothing_changes_until_the_disclaimer_is_accepted() {
     // A newer disclaimer version asks again.
     src.engine.settings.disclaimer_version = 0;
     assert!(!src.engine.settings.disclaimer_accepted());
+}
+
+/// ProPresenter 22 on a Mac: a classic workspace, two cloud workspaces and
+/// ProPresenter's own program files, as on the church Mac.
+fn mac22(fx: &Fx) {
+    let s = &fx.engine.locations.support;
+    let w = s.join("UserWorkspaces/ProPresenter");
+    write(&w.join("Libraries/Presentations/Song.pro"), b"song");
+    write(&w.join("Playlists/Sunday"), b"playlist");
+    write(&w.join("Themes/Worship/Assets/bg.jpg"), b"bg");
+    write(&w.join("Media/Assets/loop.mov"), b"movie");
+    write(&w.join("Presets/Effect/blur"), b"preset");
+    write(&w.join("Configuration/Stage"), b"stage");
+    for id in ["e8a6", "ea5a"] {
+        let c = s.join("Workspaces").join(id);
+        write(&c.join("workspace.cloud"), b"cloud");
+        write(&c.join("DocumentStore/db.sqlite3"), b"cloud-db");
+        write(&c.join("Thumbnails/t.png"), b"thumb");
+    }
+    write(&s.join("Workspaces/registry-v1.sqlite3"), b"registry");
+    write(&s.join("Helpers/Workspaces/helper"), b"\xCF\xFA\xED\xFEbinary");
+    write(&s.join("ResiStreamingEngine/Cache/x"), b"cache");
+    write(&s.join("RVBibles/v2/KJV.rvbible"), b"bible");
+}
+
+/// ProPresenter 22.1 on Windows: a local workspace database and preference
+/// files, as on the trial install.
+fn win22(fx: &Fx) {
+    let s = &fx.engine.locations.support;
+    let ws = s.join("Workspaces/17443716-3c04-4342-a07e-0ab20a7fcaaa");
+    write(&ws.join("DocumentStore/workspace-v1.sqlite3"), b"local-db");
+    write(&ws.join("MediaStore/000004.log"), b"media-index");
+    write(&ws.join("Media/Assets/a.jpg"), b"jpg");
+    write(&ws.join("Thumbnails/t1.png"), b"thumb");
+    write(&s.join("Workspaces/registry-v1.sqlite3"), b"registry");
+    write(&s.join("Preferences/AppPreferences.proPref"), b"app");
+    write(&s.join("Preferences/NetworkPreferences.proPref"), b"remote password");
+}
+
+fn catalog(fx: &Fx) -> BTreeMap<String, ItemCategory> {
+    roadie_core::scan::scan_live(&fx.engine.locations).into_iter().map(|i| (i.key.to_string(), i.category)).collect()
+}
+
+#[test]
+fn propresenter_22_on_a_mac_is_understood() {
+    let fx = fixture("mac22");
+    mac22(&fx);
+    let c = catalog(&fx);
+    let w = "support/UserWorkspaces/ProPresenter";
+    assert_eq!(c[&format!("{w}/Libraries")], ItemCategory::Libraries);
+    assert_eq!(c[&format!("{w}/Playlists")], ItemCategory::Playlists);
+    assert_eq!(c[&format!("{w}/Themes")], ItemCategory::Themes);
+    assert_eq!(c[&format!("{w}/Media")], ItemCategory::Media);
+    assert_eq!(c[&format!("{w}/Presets")], ItemCategory::Presets);
+    assert_eq!(c[&format!("{w}/Configuration/Stage")], ItemCategory::Stage);
+    for k in c.keys() {
+        assert!(!k.contains("Helpers") && !k.contains("ResiStreaming"), "program files are never offered: {k}");
+        assert!(!k.contains("Bibles"), "Bibles are licensed per computer and never offered: {k}");
+        assert!(!k.starts_with("support/Workspaces"), "only cloud workspaces here, so nothing from Workspaces: {k}");
+    }
+    let notes = roadie_core::scan::not_offered(&fx.engine.locations);
+    assert!(notes.iter().any(|n| n.starts_with("2 ProPresenter Cloud workspace(s)")), "{notes:?}");
+    assert!(notes.iter().any(|n| n.starts_with("Bibles are left out")), "{notes:?}");
+
+    // Program files and cloud workspaces are refused even when asked for.
+    let out = fx.root.join("out");
+    fs::create_dir_all(&out).unwrap();
+    for bad in ["support/Helpers", "support/Workspaces/e8a6", "support/RVBibles"] {
+        let req = ExportRequest::new(vec![key(bad)], out.clone());
+        assert!(export::run(&fx.engine, &req, &Progress::silent(), &Cancel::new()).is_err(), "{bad}");
+    }
+    // A walk of all of Workspaces leaves the cloud ones out.
+    let w = roadie_core::scan::walk(&fx.engine.locations.support.join("Workspaces"));
+    assert_eq!(w.files.iter().map(|f| f.relative.as_str()).collect::<Vec<_>>(), ["registry-v1.sqlite3"]);
+    assert_eq!(w.left_out.len(), 2);
+}
+
+#[test]
+fn propresenter_22_on_windows_round_trips_without_secrets() {
+    let src = fixture("win22");
+    win22(&src);
+    let c = catalog(&src);
+    assert_eq!(c["support/Workspaces"], ItemCategory::Workspace);
+    let thumbs = "support/Workspaces/17443716-3c04-4342-a07e-0ab20a7fcaaa/Thumbnails";
+    assert_eq!(c[thumbs], ItemCategory::Thumbnails);
+    assert_eq!(c["support/Preferences"], ItemCategory::Preferences);
+
+    // Without thumbnails.
+    let out = src.root.join("out1");
+    let r = export_to(&src, &["support/Workspaces", "support/Preferences"], &out, false);
+    let pkg = r.package.unwrap();
+    let payload: Vec<String> = roadie_core::scan::walk(&pkg.join("payload")).files.into_iter().map(|f| f.relative).collect();
+    assert!(payload.iter().all(|p| !p.contains("Thumbnails")), "{payload:?}");
+    assert!(payload.iter().all(|p| !p.contains("NetworkPreferences")), "private settings stay behind: {payload:?}");
+    assert!(payload.contains(&"support/Preferences/AppPreferences.proPref".to_string()));
+    assert!(r.preflight.left_out.iter().any(|l| l.contains("NetworkPreferences")));
+
+    // With thumbnails chosen too: one item, no overlap, still valid.
+    let out2 = src.root.join("out2");
+    let r2 = export_to(&src, &["support/Workspaces", thumbs], &out2, false);
+    let a = open(&src, r2.package.as_ref().unwrap()).unwrap();
+    assert_eq!(a.manifest.items.len(), 1);
+    assert_eq!(a.manifest.total_files, 5);
+
+    // Into a computer with its own cloud workspace: Clear & replace leaves
+    // that alone, and undo puts everything back.
+    let dst = fixture("win22-dst");
+    let cloud = dst.engine.locations.support.join("Workspaces/mine");
+    write(&cloud.join("x.cloud"), b"cloud");
+    write(&cloud.join("DocumentStore/db"), b"my cloud db");
+    let before = tree(&dst.root.join("home"));
+    let a = open(&dst, r2.package.as_ref().unwrap()).unwrap();
+    let res = import_all(&dst, &a, &["support/Workspaces"], ConflictPolicy::ClearAndReplace);
+    assert_eq!(fs::read(cloud.join("DocumentStore/db")).unwrap(), b"my cloud db");
+    assert!(dst.engine.locations.support.join(thumbs.trim_start_matches("support/")).join("t1.png").exists());
+    drop(a);
+    restore::revert(&dst.engine, &res.restore_point.unwrap().id, &Progress::silent(), &Cancel::new()).unwrap();
+    assert_eq!(tree(&dst.root.join("home")), before);
+}
+
+#[test]
+fn archives_cant_reach_program_bible_or_cloud_folders() {
+    let fx = fixture("forbidden");
+    show(&fx);
+    let out = fx.root.join("out");
+    let pkg = export_to(&fx, &["docs/Themes"], &out, false).package.unwrap();
+    // Rename the payload into forbidden places; validation must refuse
+    // these before checksums matter.
+    for bad in ["support/Helpers", "support/RVBibles/v2", "support/Workspaces/x/y.cloud"] {
+        let copy = fx.root.join(format!("copy-{}", bad.replace('/', "_")));
+        let _ = fs::remove_dir_all(&copy);
+        std::process::Command::new("cp").arg("-R").arg(&pkg).arg(&copy).status().unwrap();
+        let m = copy.join("Manifest.json");
+        let c = copy.join("Checksums.sha256");
+        let from = "docs/Themes";
+        fs::write(&m, fs::read_to_string(&m).unwrap().replace(from, bad)).unwrap();
+        fs::write(&c, fs::read_to_string(&c).unwrap().replace(from, bad)).unwrap();
+        let dir = copy.join("payload").join(bad);
+        fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        fs::rename(copy.join("payload/docs/Themes"), &dir).unwrap();
+        // Re-seal, as anyone hand-crafting an archive could.
+        let seal = copy.join("Seal.json");
+        let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&seal).unwrap()).unwrap();
+        v["manifestSha256"] = roadie_core::support::sha256_bytes(&fs::read(&m).unwrap()).into();
+        v["checksumsSha256"] = roadie_core::support::sha256_bytes(&fs::read(&c).unwrap()).into();
+        fs::write(&seal, serde_json::to_vec(&v).unwrap()).unwrap();
+        match open(&fx, &copy) {
+            Err(RoadieError::ForbiddenFileType(_)) => {}
+            other => panic!("{bad} must be refused as forbidden, got {:?}", other.map(|_| ())),
+        }
+    }
+}
+
+#[test]
+fn a_classic_workspace_onto_a_database_computer_is_flagged() {
+    let fx = fixture("styles");
+    win22(&fx);
+    let classic = key("support/UserWorkspaces/ProPresenter/Libraries");
+    let db = key("support/Workspaces");
+    let ids = |v: Vec<roadie_core::advisories::Advisory>| v.into_iter().map(|a| a.id).collect::<Vec<_>>();
+    let here = &fx.engine.locations;
+    assert_eq!(ids(roadie_core::advisories::workspace_styles(&[&classic], here)), ["import.workspaceStyle"]);
+    assert_eq!(ids(roadie_core::advisories::workspace_styles(&[&db], here)), ["import.workspaceList"]);
+    let other = key("docs/Themes");
+    assert!(roadie_core::advisories::workspace_styles(&[&other], here).is_empty());
 }

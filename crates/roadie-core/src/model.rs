@@ -91,12 +91,15 @@ pub enum ItemCategory {
     Screens,
     Audio,
     Preferences,
+    Workspace,
+    Presets,
+    Thumbnails,
     External,
     Other,
 }
 
 impl ItemCategory {
-    pub const ALL: [ItemCategory; 15] = [
+    pub const ALL: [ItemCategory; 18] = [
         ItemCategory::Themes,
         ItemCategory::Libraries,
         ItemCategory::Playlists,
@@ -110,6 +113,9 @@ impl ItemCategory {
         ItemCategory::Screens,
         ItemCategory::Audio,
         ItemCategory::Preferences,
+        ItemCategory::Workspace,
+        ItemCategory::Presets,
+        ItemCategory::Thumbnails,
         ItemCategory::External,
         ItemCategory::Other,
     ];
@@ -130,6 +136,9 @@ impl ItemCategory {
             Screens => "screens",
             Audio => "audio",
             Preferences => "preferences",
+            Workspace => "workspace",
+            Presets => "presets",
+            Thumbnails => "thumbnails",
             External => "external",
             Other => "other",
         }
@@ -155,6 +164,9 @@ impl ItemCategory {
             Screens => "Screens & outputs",
             Audio => "Audio devices & routing",
             Preferences => "ProPresenter preferences",
+            Workspace => "Workspace library (ProPresenter 22 and later)",
+            Presets => "Effect & transition presets",
+            Thumbnails => "Thumbnail previews (ProPresenter rebuilds these)",
             External => "Files outside ProPresenter's folders",
             Other => "Other ProPresenter files",
         }
@@ -171,7 +183,21 @@ impl ItemCategory {
 
     /// Folders whose children are user content (never split up).
     pub fn is_container(self) -> bool {
-        matches!(self, ItemCategory::Themes | ItemCategory::Libraries | ItemCategory::Playlists | ItemCategory::Media)
+        matches!(
+            self,
+            ItemCategory::Themes
+                | ItemCategory::Libraries
+                | ItemCategory::Playlists
+                | ItemCategory::Media
+                | ItemCategory::Workspace
+                | ItemCategory::Presets
+                | ItemCategory::Thumbnails
+        )
+    }
+
+    /// Left out unless asked for (Guided and Everything skip it).
+    pub fn is_optional(self) -> bool {
+        matches!(self, ItemCategory::Thumbnails)
     }
 
     pub fn summary(self) -> &'static str {
@@ -189,7 +215,10 @@ impl ItemCategory {
             Stage => "Confidence-monitor layouts for the stage.",
             Screens => "Projector, TV, NDI and other output configuration.",
             Audio => "Audio output devices and routing.",
-            Preferences => "ProPresenter's app settings for this computer.",
+            Preferences => "ProPresenter's app settings for this computer. Passwords and this computer's identity are never included.",
+            Workspace => "ProPresenter 22's library database: presentations, playlists, media and themes, plus the list of workspaces. Cloud workspaces are never included.",
+            Presets => "Saved effect and transition presets.",
+            Thumbnails => "Preview images ProPresenter makes from your slides and media. Safe to leave out: ProPresenter makes them again.",
             External => {
                 "Media and other files your show uses that live outside ProPresenter's folders (Dropbox, Desktop, Downloads, other drives)."
             }
@@ -213,7 +242,10 @@ impl ItemCategory {
             Stage => "Stage layouts are assigned to stage screens. Different screens can show the wrong layout or nothing.",
             Screens => "Replaces how this computer's outputs are configured. Different hardware can leave outputs black or on the wrong display until reconfigured.",
             Audio => "Points audio at specific devices. Missing devices can mean audio plays on the wrong output or not at all.",
-            Preferences => "Overwrites this computer's ProPresenter settings, which can include folder locations, network, sync and machine-specific options.",
+            Preferences => "Overwrites this computer's ProPresenter settings, which can include folder locations, network, sync and machine-specific options. This computer keeps its own passwords and identity.",
+            Workspace => "Replaces this computer's local workspaces and its list of workspaces with the incoming ones. ProPresenter must be closed. Cloud workspaces here are left alone; sign in to ProPresenter Cloud to get those.",
+            Presets => "Adds or replaces effect and transition presets.",
+            Thumbnails => "Adds preview images. ProPresenter makes any missing ones by itself, so these only save it some work.",
             External => "Files are placed back in the matching folder for this computer's user (Downloads, Desktop, Videos, a drive with the same name) so ProPresenter can find them, or into a folder you choose that you then add as a ProPresenter Search Path.",
             Other => "Unrecognized files. Usually harmless, but check what they are before replacing anything.",
         }

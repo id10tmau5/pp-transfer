@@ -18,11 +18,12 @@ import { SelectionTree } from "./tree.js";
 
 /** Content groups offered in guided mode. */
 const GROUPS = [
+  { id: "library", cats: ["workspace"], title: "Workspace library (ProPresenter 22)", detail: "Presentations, playlists, media and themes kept in ProPresenter's library database. Cloud workspaces are never included." },
   { id: "presentations", cats: ["libraries"], title: "Presentations (songs, sermons, announcements)", detail: "Everything in your Libraries." },
   { id: "playlists", cats: ["playlists"], title: "Playlists (service orders)", detail: "You can pick specific playlists next." },
   { id: "themes", cats: ["themes"], title: "Themes / slide templates", detail: "The look of your slides: fonts, colors, layouts." },
   { id: "media", cats: ["media"], title: "Media (videos, backgrounds, images, audio)", detail: "Can be large. Needed if presentations or props use these files." },
-  { id: "controls", cats: ["props", "macros", "messages", "timers"], title: "Show controls (props, macros, messages, timers)", detail: "Lower thirds, one-click actions, nursery messages, countdowns." },
+  { id: "controls", cats: ["props", "macros", "messages", "timers", "presets"], title: "Show controls (props, macros, messages, timers, presets)", detail: "Lower thirds, one-click actions, nursery messages, countdowns, effect and transition presets." },
   { id: "other", cats: ["other"], title: "Other ProPresenter files", detail: "Files Roadie doesn't recognize. Usually safe." },
 ];
 
@@ -48,6 +49,8 @@ interface Flow {
   scan: ExternalScanResult | null;
   scanError: string | null;
   externalAnswer: string | null;
+  includeThumbnails: boolean;
+  notOffered: string[] | null;
   externalPicked: Set<string>;
   fonts: FontPreview | null;
   includeFonts: boolean;
@@ -78,7 +81,9 @@ function newFlow(): Flow {
   return {
     step: 0, mode: null, catalog: [], purpose: null, groups: new Set(), groupsNotSure: false, playlistScope: null, playlists: new Set(),
     playlistOptions: null, setup: null, prefs: null, selected: new Set(), everythingAcks: new Set(), scan: null, scanError: null,
-    externalAnswer: null, externalPicked: new Set(), fonts: null, includeFonts: false, destinations: [], destination: null, destInfo: null,
+    externalAnswer: null,
+    includeThumbnails: false,
+    notOffered: null, externalPicked: new Set(), fonts: null, includeFonts: false, destinations: [], destination: null, destInfo: null,
     name: "", notes: "", format: null, zip: false, dryRun: false, preflight: null, acks: new Set(), profileName: "", profileBackup: null,
     result: null, error: null, rough: null, replacePackage: null, replaced: null,
   };
@@ -143,8 +148,9 @@ function stepMode(view: HTMLElement): void {
   }));
   if (!f.catalog.length) view.append(h("div", { class: "error" }, "No ProPresenter content was found in the expected folders. Check the folders in Settings."));
   if (f.catalog.length) {
-    const total = f.catalog.reduce((s, i) => s + i.bytes, 0);
-    const files = f.catalog.reduce((s, i) => s + i.fileCount, 0);
+    const counted = f.catalog.filter((i) => i.category !== "thumbnails");
+    const total = counted.reduce((s, i) => s + i.bytes, 0);
+    const files = counted.reduce((s, i) => s + i.fileCount, 0);
     if (!f.rough) {
       api.roughExportEstimate(total, files).then((e) => { f.rough = e; if (f.step === 0) draw(); }).catch(() => undefined);
     } else {
@@ -177,12 +183,41 @@ function guidedKeys(): string[] {
   // "Not sure" exports setup too: harmless here, and it stays OFF on import.
   if (f.setup === "identical" || f.setup === "notSure") keys.push(...f.catalog.filter((i) => tierOf(i.category) === "setup").map((i) => i.key));
   if (f.prefs === "include") keys.push(...f.catalog.filter((i) => tierOf(i.category) === "preferences").map((i) => i.key));
+  keys.push(...thumbnailKeys());
   return [...new Set(keys)];
+}
+
+/** Thumbnail previews: only when asked for (ProPresenter rebuilds them). */
+function thumbnailKeys(): string[] {
+  return f.includeThumbnails ? f.catalog.filter((i) => i.category === "thumbnails").map((i) => i.key) : [];
+}
+
+/** A switch for thumbnail previews, shown when there are any. */
+function thumbnailsChoice(view: HTMLElement): void {
+  const thumbs = f.catalog.filter((i) => i.category === "thumbnails");
+  if (!thumbs.length) return;
+  const size = thumbs.reduce((s, i) => s + i.bytes, 0);
+  view.append(h("div", { class: "question" },
+    h("h3", {}, "Thumbnail previews"),
+    h("p", { class: "help" }, `${bytes(size)} of preview images ProPresenter made from your slides and media. They're left out unless you want them: ProPresenter makes them again on the other computer, it just takes a little while the first time.`),
+    toggle("Bring thumbnail previews too", f.includeThumbnails, (on) => { f.includeThumbnails = on; draw(); })));
+}
+
+/** What Roadie deliberately leaves out on this computer, and why. */
+function notOfferedNote(view: HTMLElement): void {
+  if (f.notOffered === null) {
+    f.notOffered = [];
+    api.notOffered().then((n) => { f.notOffered = n; if (n.length) draw(); }).catch(() => undefined);
+    return;
+  }
+  if (!f.notOffered.length) return;
+  view.append(h("details", { class: "card muted" }, h("summary", {}, "Not offered on purpose"),
+    h("ul", {}, f.notOffered.map((n) => h("li", { class: "small" }, n)))));
 }
 
 function selection(): string[] {
   if (f.mode === "basic") return guidedKeys();
-  if (f.mode === "everything") return f.catalog.map((i) => i.key);
+  if (f.mode === "everything") return [...f.catalog.filter((i) => i.category !== "thumbnails").map((i) => i.key), ...thumbnailKeys()];
   return [...f.selected];
 }
 
@@ -205,6 +240,8 @@ function stepChoose(view: HTMLElement): void {
   if (f.mode === "basic") chooseGuided(view);
   else if (f.mode === "advanced") chooseAdvanced(view);
   else chooseEverything(view);
+  if (f.mode !== "advanced") thumbnailsChoice(view);
+  notOfferedNote(view);
   const n = selection().length;
   view.append(footer([
     { label: "Back", onClick: () => go(0) },
@@ -287,8 +324,9 @@ function chooseAdvanced(view: HTMLElement): void {
 }
 
 function chooseEverything(view: HTMLElement): void {
-  const total = f.catalog.reduce((s, i) => s + i.bytes, 0);
-  view.append(h("p", { class: "lead" }, `Everything ProPresenter keeps on this computer: ${f.catalog.length} items, ${bytes(total)}.`));
+  const counted = f.catalog.filter((i) => i.category !== "thumbnails");
+  const total = counted.reduce((s, i) => s + i.bytes, 0);
+  view.append(h("p", { class: "lead" }, `Everything ProPresenter keeps on this computer: ${counted.length} items, ${bytes(total)}.`));
   const tiers = riskyTiers();
   if (!tiers.length) view.append(h("div", { class: "success" }, "Only show content was found. Nothing risky is included."));
   for (const t of tiers) {
@@ -296,7 +334,7 @@ function chooseEverything(view: HTMLElement): void {
     const box = h("div", { class: "adv danger" }, h("div", {}, h("span", { class: "sev" }, "Warning"), h("strong", {}, t === "setup" ? "Screen & output setup is included" : "App preferences are included")),
       h("p", { class: "detail" }, t === "setup"
         ? "Screens, outputs, Looks, stage layouts and audio routing are tied to this computer's hardware. They're stored in the archive but stay switched OFF on import unless someone deliberately turns them on."
-        : "Preferences describe this computer (folders, network, sync). They only move between Macs, and only when someone deliberately chooses them on import."),
+        : "Preferences describe this computer (folders, network, sync). Passwords and this computer's identity are never included. They only move to a computer of the same kind (Mac to Mac, Windows to Windows), and only when someone deliberately chooses them on import."),
       h("p", { class: "detail mono small" }, items.join(", ")));
     box.append(toggle("I understand", f.everythingAcks.has(t), (on) => {
       if (on) f.everythingAcks.add(t);

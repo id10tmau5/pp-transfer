@@ -20,7 +20,7 @@ use crate::error::{bytes, short_list};
 use crate::external::ExternalRootTag;
 use crate::fonts::FontUse;
 use crate::hardware::{self, HardwareSummary};
-use crate::model::{ItemCategory, Platform, Tier};
+use crate::model::{ItemCategory, ItemKey, Platform, Tier};
 use crate::paths;
 use crate::readiness;
 use crate::settings::KnownSystem;
@@ -555,6 +555,54 @@ pub fn dry_run() -> Advisory {
         "Everything is checked and planned, but nothing is written, moved or changed.",
         false,
     )
+}
+
+/// The two ways ProPresenter 22 stores a show locally: classic workspaces
+/// (support/UserWorkspaces/<name>/Libraries...) and workspace databases
+/// (support/Workspaces/<id>/DocumentStore...). Coming in one way onto a
+/// computer that uses the other means ProPresenter may not show it.
+pub fn workspace_styles(incoming: &[&ItemKey], here: &crate::model::Locations) -> Vec<Advisory> {
+    use crate::scan::{is_cloud_workspace, CLASSIC_WORKSPACES, WORKSPACE_DATABASES};
+    let first = |k: &ItemKey, name: &str| k.root == crate::model::Root::Support && k.components()[0].eq_ignore_ascii_case(name);
+    let brings_classic = incoming.iter().any(|k| first(k, CLASSIC_WORKSPACES));
+    let brings_db = incoming.iter().any(|k| first(k, WORKSPACE_DATABASES));
+    let has = |name: &str| {
+        let dir = here.support.join(name);
+        crate::scan::entries(&dir).iter().any(|n| {
+            let p = dir.join(n);
+            crate::paths::file_kind(&p) == crate::paths::FileKind::Dir && !is_cloud_workspace(&p)
+        })
+    };
+    let (here_classic, here_db) = (has(CLASSIC_WORKSPACES), has(WORKSPACE_DATABASES));
+    let mut v = Vec::new();
+    if brings_classic && here_db && !here_classic {
+        v.push(Advisory::new(
+            "import.workspaceStyle",
+            Severity::Danger,
+            "This computer stores its show differently",
+            "The archive holds a classic ProPresenter workspace (UserWorkspaces), but this computer keeps its show in ProPresenter's newer workspace database. ProPresenter may not show what you import. Try it with a test first, and use Undo if it doesn't appear.",
+            false,
+        ));
+    }
+    if brings_db && here_classic && !here_db {
+        v.push(Advisory::new(
+            "import.workspaceStyle",
+            Severity::Danger,
+            "This computer stores its show differently",
+            "The archive holds ProPresenter's newer workspace database, but this computer keeps its show in a classic workspace (UserWorkspaces). ProPresenter may not show what you import, or may switch to it. Try it with a test first, and use Undo if anything looks wrong.",
+            false,
+        ));
+    }
+    if brings_db {
+        v.push(Advisory::new(
+            "import.workspaceList",
+            Severity::Caution,
+            "The workspace list is replaced",
+            "Importing the workspace library replaces this computer's list of local workspaces with the incoming one. Cloud workspaces here are left alone; local ones that aren't in the archive stay on disk but may stop showing in ProPresenter. Undo puts the list back.",
+            false,
+        ));
+    }
+    v
 }
 
 #[cfg(test)]

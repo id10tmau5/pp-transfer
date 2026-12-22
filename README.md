@@ -47,6 +47,18 @@ ProPresenter's built-in **Sync** is the supported way to share content. If it wo
 
 Neither tool moves Bibles, licenses or sign-ins such as Planning Center. See [Known limits](#known-limits).
 
+### Where ProPresenter 22 keeps the show
+
+ProPresenter 22 keeps the show in its app-data folder (`~/Library/Application Support/RenewedVision/ProPresenter` on a Mac, `AppData\Roaming\RenewedVision\ProPresenter` on Windows), not in `Documents/ProPresenter` like older versions. Roadie checks both and shows what it finds in plain categories:
+
+- A **classic workspace** (`UserWorkspaces/<name>`) is offered folder by folder: presentations, playlists, themes, media, presets and setup.
+- ProPresenter's newer **workspace library** (`Workspaces`: a database plus the list of workspaces) is offered as one item, because its parts only work together.
+- **ProPresenter Cloud workspaces are never copied.** They sync through ProPresenter Cloud, so sign in on the other computer instead; copying them by hand could clash with that sync.
+- **Thumbnail previews** are left out unless you ask for them: ProPresenter makes them again by itself.
+- ProPresenter's **own program files**, caches and Bibles are never offered. The export screen lists what was left out on purpose, and why.
+
+These layouts come from real reports from a church's ProPresenter 22.0.1 Mac and a ProPresenter 22.1 Windows PC; see [docs/PROPRESENTER_LAYOUT.md](docs/PROPRESENTER_LAYOUT.md).
+
 ---
 
 ## Install
@@ -57,7 +69,7 @@ Download the file for your system from [Releases](../../releases). Every release
 
 1. Open the `.dmg` and drag **Roadie for ProPresenter** to Applications.
 2. The first time you open it, macOS blocks it, because the app is open source and isn't notarized by Apple. Go to **System Settings ▸ Privacy & Security**, scroll down, and click **Open Anyway** next to "Roadie". You only need to do this once per Mac.
-3. Allow access to **Documents**, which is where ProPresenter keeps its files. If you use USB drives, allow **removable volumes** too.
+3. If macOS asks, allow access to **Documents** (where older ProPresenter versions keep their files). If you use USB drives, allow **removable volumes** too.
 
 **Windows 10 or 11 (64-bit)**
 
@@ -83,6 +95,8 @@ The first screen shows a rough time guide for exporting everything, plus a few m
    - **Guided:** a few multiple-choice questions. Every question has a **"Not sure"** answer that picks the safe option.
    - **Advanced:** everything that exists, shown as a tree. Tick exactly what you want, down to single files.
    - **Everything:** all of it in one step. You confirm a warning for each machine-specific item.
+
+   In Guided and Everything, a switch adds **thumbnail previews** (left out by default). A **Not offered on purpose** note lists anything Roadie deliberately leaves out on this computer, such as ProPresenter Cloud workspaces.
 2. **Outside files.** Roadie looks for media and other files the show uses from *outside* ProPresenter's folders (Dropbox, Desktop, Downloads, other drives), and you choose whether to bring them. Files that are already missing on this computer are listed too.
 3. **Destination.** Dropbox and other cloud folders are found automatically. You can also pick a USB or external drive, or any folder. The drive's format is checked: FAT32 drives can't hold files over 4 GB. You can also add a single-file `.zip` copy, and switch on a **dry run** that checks and plans everything but writes nothing.
 4. **Review.** You see every item and its size, and **how long it should take** for your exact choices and destination (a range, plus the time of day it should finish). A **free-space table** shows each drive that will be written to, what it's for, how much is needed (with a safety margin) and how much is free. Warnings are listed, and serious ones need a tick to confirm. You can also save your choices as a **profile**.
@@ -92,7 +106,7 @@ The first screen shows a rough time guide for exporting everything, plus a few m
 
 1. **Open** a `.roadie` folder or its `.zip`. It is **fully verified** before you decide anything. A damaged, incomplete or altered archive is refused.
 2. **About.** See where the archive came from, a version table (source vs this computer), missing fonts and Bibles, differences in screens and audio, and any notes about moving between macOS and Windows.
-3. **Choose** what this computer should get (Guided, Advanced or Everything). Screen/output setup and app preferences are **never** imported unless you explicitly ask for them.
+3. **Choose** what this computer should get (Guided, Advanced or Everything). Screen/output setup and app preferences are **never** imported unless you explicitly ask for them. If the archive stores the show differently from this computer (a classic workspace vs ProPresenter 22's workspace library), the review screen warns that ProPresenter may not show it: try it first, and use Undo if needed.
 4. **Outside files** (if you chose any). Choose where each group goes:
    - **The same place, adjusted for this computer's user.** For example, `~/Downloads/x` goes to this user's Downloads, Windows' Videos maps to macOS' Movies, and a drive goes to the drive with the same name. ProPresenter stores links as "standard folder + relative path", so it usually finds the files with no extra setup.
    - **A folder I choose.** The folder structure is kept.
@@ -166,7 +180,7 @@ Roadie opens with a short splash: the logo's pulse line runs like a heart monito
 
 Presentations, libraries, playlists, themes, media and show controls move in either direction. A few things don't move between systems:
 
-- **App preferences** never move between systems: preferences only move Mac to Mac. Roadie blocks them for cross-system imports.
+- **App preferences** never move between systems: they only move Mac to Mac or Windows to Windows. Roadie blocks them for cross-system imports. Passwords (ProPresenter Remote and Stage) and the computer's own identity are never included, and the receiving computer keeps its own.
 - **Screen, output and device setup** is tied to each system's hardware and drivers. It can be included, but it's marked as a warning and you should expect to rebuild it.
 - **Fonts** must be installed for the receiving system. Roadie lists the ones that are missing.
 - **File names** Windows can't store (`< > : " | ? *`, a trailing dot or space, reserved names like `CON`) are flagged on export. When importing on Windows, they're skipped and listed.
@@ -243,7 +257,8 @@ These are **off by default**, marked **EXPERIMENTAL** in the app, and turned on 
 
 - **Paths.** Archive paths can't contain `..`, absolute paths, drive letters or control characters. They can't pass through symbolic links or junctions, and they can't leave the allowed folders. Zip entries are checked *before* extraction ("zip slip"), as are their sizes.
 - **No surprise files.** Archives with extra, missing or changed files, links or special files are rejected. Files that look like programs (`#!` scripts, Mach-O or Windows executables, the executable bit) are flagged and left out by default, and imported files are never made executable.
-- **Preferences.** Only ProPresenter's own domains are accepted, the file must be a real property list, and it's applied through macOS `defaults`. Preferences are only ever applied on a Mac.
+- **Preferences.** On a Mac, only ProPresenter's own domains are accepted, the file must be a real property list, and it's applied through macOS `defaults`. Passwords, the cloud-collaboration identity (`CRDTPeerIdentifier`) and updater state are removed before export, and on import the receiving Mac keeps its own values; if that can't be done safely, nothing is changed. On Windows, the network and communications preference files stay behind. Preferences only move between computers of the same kind.
+- **Never touched.** ProPresenter's program files (`Helpers`), caches, crash logs, Bibles, its license (`Registration`) and ProPresenter Cloud workspaces are never offered, and archives that try to write there are rejected.
 - **Commands.** System tools run by absolute path with argument lists, never through a shell.
 - **The app.** The window can only call Roadie's own commands and open native file pickers. A strict Content-Security-Policy allows only Roadie's bundled scripts and styles, and no remote content is ever loaded. The only web page Roadie ever opens is the license on GitHub, in your own browser, and only when you click **View on GitHub**.
 
@@ -282,6 +297,7 @@ roadie-pp scan --external                              # files the show uses fro
 roadie-pp layout --out layout.md                       # folder layout report (no file contents)
 roadie-pp export --to ~/Dropbox/PP --category themes --category libraries --category playlists
 roadie-pp export --to /Volumes/USB --everything --zip --dry-run
+roadie-pp export --to /Volumes/USB --everything --include-thumbnails   # thumbnails are opt-in
 roadie-pp inspect ~/Dropbox/PP/Roadie_Main_2026-12-21_1730.roadie
 roadie-pp import <archive> --category themes --policy replace --backup-to ~/Desktop
 roadie-pp import <archive> --category external --external-placement same --policy replace

@@ -109,15 +109,38 @@ jobs:
           - { name: Windows, os: windows-latest }
     steps:
       - uses: actions/checkout@v5
-      - name: Run (macOS, Bash 3.2)
+      - name: Run (macOS, Bash 3.2, ProPresenter 22 layout)
         if: runner.os == 'macOS'
         env:
           ROADIE_CAPTURE_DEST: ${{ runner.temp }}
         run: |
           /bin/bash -n tools/roadie-layout-capture.sh
-          /bin/bash tools/roadie-layout-capture.sh
-          ls "$RUNNER_TEMP"/Roadie-Layout_*.zip
-      - name: Analyze and run (Windows PowerShell 5.1)
+          # A small ProPresenter 22 layout: a classic workspace, a cloud
+          # workspace, program files, empty Bibles and a binary file with
+          # links and noise in it.
+          PP="$HOME/Library/Application Support/RenewedVision/ProPresenter"
+          mkdir -p "$PP/UserWorkspaces/ProPresenter/Libraries/Presentations" "$PP/UserWorkspaces/ProPresenter/Configuration" \
+                   "$PP/Workspaces/e8a6/DocumentStore" "$PP/Workspaces/e8a6/Thumbnails" "$PP/Helpers/Workspaces" "$PP/RVBibles/v2"
+          printf 'x\0\377\376file:///Users/someone/Movies/My%%20Loop.mov\0 file:///H\377\0' > "$PP/UserWorkspaces/ProPresenter/Libraries/Presentations/Song.pro"
+          printf 'stage' > "$PP/UserWorkspaces/ProPresenter/Configuration/Stage"
+          printf 'c' > "$PP/Workspaces/e8a6/workspace.cloud"
+          printf 'SQLite format 3\0' > "$PP/Workspaces/e8a6/DocumentStore/db.sqlite3"
+          printf '\317\372\355\376' > "$PP/Helpers/Workspaces/helper"
+          /bin/bash tools/roadie-layout-capture.sh 2> run.err
+          cat run.err
+          ZIP=$(ls "$RUNNER_TEMP"/Roadie-Layout_*.zip)
+          mkdir out && cd out && unzip -q "$ZIP"
+          R=$(ls */layout-report.md)
+          if [ -e */capture-errors.txt ]; then echo "capture-errors.txt:"; cat */capture-errors.txt; fi
+          iconv -f UTF-8 -t UTF-8 "$R" > /dev/null || { echo "report isn't valid UTF-8"; exit 1; }
+          grep -q 'Workspaces/<id>: ProPresenter Cloud' "$R" || { echo "cloud workspace not reported"; exit 1; }
+          grep -q 'UserWorkspaces/<name>: classic' "$R" || { echo "classic workspace not reported"; exit 1; }
+          grep -q '/Users/<other user> | 1 |' "$R" || { echo "link roots wrong"; exit 1; }
+          if grep -q '^| /H ' "$R"; then echo "binary noise counted as a link"; exit 1; fi
+          if grep -q 'MACH-O' "$R"; then echo "program files sampled"; exit 1; fi
+          if grep -q 'No such file' */capture-errors.txt 2>/dev/null; then echo "missing-file errors"; exit 1; fi
+          echo "Report checks passed."
+      - name: Analyze and run (Windows PowerShell 5.1 and PowerShell 7, ProPresenter 22 layout)
         if: runner.os == 'Windows'
         shell: powershell
         env:
@@ -126,8 +149,39 @@ jobs:
           Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
           $issues = Invoke-ScriptAnalyzer -Path tools/roadie-layout-capture.ps1 -Severity Error
           if ($issues) { $issues | Format-Table -AutoSize; exit 1 }
-          powershell -NoProfile -ExecutionPolicy Bypass -File tools/roadie-layout-capture.ps1
-          if (-not (Get-ChildItem "$env:RUNNER_TEMP\Roadie-Layout_*.zip")) { exit 1 }
+          # A small ProPresenter 22.1 layout, as on a fresh install.
+          $ws = Join-Path $env:APPDATA 'RenewedVision\ProPresenter\Workspaces\17443716-3c04-4342-a07e-0ab20a7fcaaa'
+          foreach ($d in @('DocumentStore', 'MediaStore', 'Thumbnails')) { New-Item -ItemType Directory -Force (Join-Path $ws $d) | Out-Null }
+          Set-Content -LiteralPath (Join-Path $ws 'DocumentStore\workspace-v1.sqlite3') -Value 'SQLite format 3'
+          $pref = Join-Path $env:APPDATA 'RenewedVision\ProPresenter\Preferences'
+          New-Item -ItemType Directory -Force $pref | Out-Null
+          [IO.File]::WriteAllBytes((Join-Path $pref 'AppPreferences.proPref'), [byte[]](0,255,254) + [Text.Encoding]::ASCII.GetBytes('file:///Users/someone/a.mov') + [byte[]](0) + [Text.Encoding]::ASCII.GetBytes('file:///H') + [byte[]](255,0))
+          New-Item -ItemType File -Force (Join-Path $env:APPDATA 'RenewedVision\ProPresenter\PathSettings.proPaths') | Out-Null
+          New-Item -ItemType Directory -Force (Join-Path $env:ProgramData 'RenewedVision\ProPresenter\Bibles') | Out-Null
+          $n = 0
+          foreach ($shell in @('powershell', 'pwsh')) {
+            $n += 1
+            $dest = Join-Path $env:RUNNER_TEMP ('run' + $n)
+            New-Item -ItemType Directory -Force $dest | Out-Null
+            $env:ROADIE_CAPTURE_DEST = $dest
+            & $shell -NoProfile -ExecutionPolicy Bypass -File tools/roadie-layout-capture.ps1
+            if ($LASTEXITCODE) { throw "$shell exited with $LASTEXITCODE" }
+            $zip = @(Get-ChildItem (Join-Path $dest 'Roadie-Layout_*.zip'))[0]
+            if (-not $zip) { throw "$shell made no zip" }
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $z = [IO.Compression.ZipFile]::OpenRead($zip.FullName)
+            $names = @($z.Entries | ForEach-Object { $_.FullName })
+            $entry = $z.Entries | Where-Object { $_.FullName -like '*/layout-report.md' }
+            $sr = New-Object IO.StreamReader($entry.Open(), (New-Object Text.UTF8Encoding($false, $true)))
+            $text = $sr.ReadToEnd(); $sr.Close(); $z.Dispose()
+            if ($names | Where-Object { $_ -match '\\' }) { throw "$shell wrote backslashes into the zip: $names" }
+            if ($text[0] -eq [char]0xFEFF) { throw "$shell wrote a byte-order mark" }
+            if ($text -notmatch 'Workspaces\\<id>: local') { throw "$shell didn't report the local workspace" }
+            if ($text -notmatch 'PathSettings.proPaths: empty') { throw "$shell didn't report the show-folder setting" }
+            if ($text -notmatch 'ProPresenter\\Bibles: 0 file') { throw "$shell didn't look in ProgramData for Bibles" }
+            if ($text -match '\| <other> \|') { throw "$shell counted binary noise as a link" }
+            Write-Host "$shell report checks passed."
+          }
 
   build:
     name: Build (${{ matrix.name }})

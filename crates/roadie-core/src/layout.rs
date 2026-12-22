@@ -68,6 +68,13 @@ pub fn generate(loc: &Locations, snap: &SystemSnapshot, max_depth: usize, extern
             out.push(String::new());
         }
     }
+    let notes = scan::not_offered(loc);
+    if !notes.is_empty() {
+        out.push("## Left out on purpose".into());
+        out.push(String::new());
+        out.extend(notes.iter().map(|n| format!("- {n}")));
+        out.push(String::new());
+    }
     out.push("## Preference files".into());
     out.push(String::new());
     let prefs: Vec<String> = loc

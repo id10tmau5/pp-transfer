@@ -34,7 +34,7 @@ export function renderHome(view: HTMLElement): void {
   view.append(h("h2", {}, "ProPresenter folders on this computer"), h("div", { class: "kv card" },
     h("div", {}, "Data folder"), h("div", { class: "mono" }, i.locations.docs),
     h("div", {}, "Support folder"), h("div", { class: "mono" }, i.locations.support),
-    h("div", {}, "Preferences"), h("div", { class: "mono" }, i.locations.prefs ?? "Not used on this system")));
+    h("div", {}, "Preferences"), h("div", { class: "mono" }, i.locations.prefs ?? (i.locations.platform === "windows" ? `${i.locations.support}\\Preferences` : "Not used on this system"))));
 }
 
 // MARK: - Restore points ---------------------------------------------------------------------------

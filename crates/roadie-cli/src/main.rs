@@ -128,7 +128,7 @@ USAGE
   roadie-pp layout [--out report.md] [--depth 3]
   roadie-pp export --to <folder> (--select <key>... | --category <cat>... | --everything)
                    [--include-setup] [--include-preferences] [--include-external]
-                   [--include-fonts] [--zip] [--name <n>] [--notes <t>] [--dry-run]
+                   [--include-thumbnails] [--include-fonts] [--zip] [--name <n>] [--notes <t>] [--dry-run]
   roadie-pp verify  <archive.roadie|.zip> [--json]
   roadie-pp inspect <archive> [--json]
   roadie-pp import  <archive> (--select <key>... | --category <cat>... | --everything)
@@ -154,6 +154,11 @@ NOTES
   Nothing is selected unless you say so. Screen/output setup and app preferences
   are only included with --include-setup / --include-preferences (or --everything).
   Keys look like docs/Themes, support/Macros, prefs/<file>.plist (see `scan`).
+  ProPresenter 22 keeps the show in support/UserWorkspaces/<name>/... (offered
+  folder by folder) or in support/Workspaces (one item: the workspace list and
+  local workspace databases). Thumbnail previews are only included with
+  --include-thumbnails or when selected. ProPresenter Cloud workspaces, its own
+  program files, Bibles and passwords are never copied.
   Files ProPresenter uses from outside its folders: `scan --external` lists them,
   `export --include-external` packs them (--everything also does), and on import
   select them with --category external plus --external-placement.
@@ -397,11 +402,16 @@ fn make_engine(a: &Args) -> Engine {
     e
 }
 
-/// An explicit selection; never defaults to anything.
+/// An explicit selection; never defaults to anything. Thumbnail previews
+/// are only included when named (--include-thumbnails, --select or
+/// --category thumbnails), and stay chosen even inside a chosen workspace.
 fn selection(a: &Args, available: &[(ItemKey, ItemCategory)]) -> R<Vec<ItemKey>> {
     let mut keys = Vec::new();
     if a.has("--everything") {
-        keys.extend(available.iter().map(|(k, _)| k.clone()));
+        keys.extend(available.iter().filter(|(_, c)| !c.is_optional()).map(|(k, _)| k.clone()));
+    }
+    if a.has("--include-thumbnails") {
+        keys.extend(available.iter().filter(|(_, c)| *c == ItemCategory::Thumbnails).map(|(k, _)| k.clone()));
     }
     for s in a.all("--select") {
         keys.push(ItemKey::parse(&s)?);
@@ -416,7 +426,15 @@ fn selection(a: &Args, available: &[(ItemKey, ItemCategory)]) -> R<Vec<ItemKey>>
     if a.has("--include-preferences") {
         keys.extend(available.iter().filter(|(_, c)| c.tier() == Tier::Preferences).map(|(k, _)| k.clone()));
     }
-    Ok(ItemKey::normalize(&keys))
+    let (thumbs, rest): (Vec<ItemKey>, Vec<ItemKey>) =
+        keys.into_iter().partition(|k| roadie_core::scan::category_for(k) == ItemCategory::Thumbnails);
+    let mut out = ItemKey::normalize(&rest);
+    for t in ItemKey::normalize(&thumbs) {
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    Ok(out)
 }
 
 fn nothing_selected() -> CliError {
@@ -434,10 +452,20 @@ fn cmd_scan(e: &Engine, a: &Args) -> R<()> {
     println!("Support folder: {}", e.locations.support.display());
     println!();
     for i in &items {
-        let flag = if i.category.tier() == Tier::Content { ' ' } else { '!' };
+        let flag = if i.category.tier() != Tier::Content {
+            '!'
+        } else if i.category.is_optional() {
+            '~'
+        } else {
+            ' '
+        };
         println!("{flag} {:<52} {:>10}  {}", i.key.to_string(), bytes(i.bytes), i.category.title());
     }
     println!("\n! = screen/output setup or app preferences (only with --include-setup / --include-preferences)");
+    println!("~ = left out unless asked for (--include-thumbnails); ProPresenter rebuilds these");
+    for note in scan::not_offered(&e.locations) {
+        println!("Note: {note}");
+    }
     Ok(())
 }
 

@@ -502,8 +502,30 @@ impl ChangeWriter<'_> {
         e.domain = Some(domain.into());
         e.prefs_existed = Some(existed);
         self.rp.record(e)?;
-        support::require_tool("/usr/bin/defaults", &["import", domain, &plist.to_string_lossy()])?;
-        self.log.info(&format!("Imported preferences {domain} (previous values {})", if existed { "saved" } else { "didn't exist" }));
+        // This computer keeps its own passwords, identity and updater state
+        // (defaults import replaces the whole domain). Merged next to the
+        // saved copy so a failure leaves nothing behind but the restore point.
+        let merged = saved.with_file_name(format!("incoming-{}.plist", crate::util::new_id()));
+        let scratch = saved.parent().map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir);
+        std::fs::create_dir_all(&scratch)?;
+        let kept = crate::prefs::merge_for_import(plist, existed.then_some(saved.as_path()), &merged, &scratch);
+        let kept = match kept {
+            Ok(k) => k,
+            Err(e) => {
+                let _ = std::fs::remove_file(&merged);
+                return Err(RoadieError::Unsupported(format!(
+                    "Couldn't keep this computer's ProPresenter passwords while importing {domain}, so its preferences were not changed ({e})."
+                )));
+            }
+        };
+        let result = support::require_tool("/usr/bin/defaults", &["import", domain, &merged.to_string_lossy()]);
+        let _ = std::fs::remove_file(&merged);
+        result?;
+        self.log.info(&format!(
+            "Imported preferences {domain} (previous values {}; kept this computer's own {})",
+            if existed { "saved" } else { "didn't exist" },
+            if kept.is_empty() { "nothing (none set)".to_string() } else { kept.join(", ") }
+        ));
         Ok(())
     }
 

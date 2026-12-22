@@ -31,6 +31,7 @@ pub mod layout;
 pub mod model;
 pub mod paths;
 pub mod platform;
+pub mod prefs;
 pub mod readiness;
 pub mod recovery;
 pub mod relink;

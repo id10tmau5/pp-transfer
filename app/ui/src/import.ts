@@ -19,11 +19,13 @@ import { app } from "./state.js";
 import { SelectionTree } from "./tree.js";
 
 const GROUPS = [
+  { id: "library", cats: ["workspace"], title: "Workspace library (ProPresenter 22)", detail: "The library database and its list of workspaces. Replaces this computer's local workspaces; cloud workspaces here are left alone." },
   { id: "presentations", cats: ["libraries"], title: "Presentations (songs, sermons, announcements)", detail: "Everything in the archive's Libraries." },
   { id: "playlists", cats: ["playlists"], title: "Playlists (service orders)", detail: "" },
   { id: "themes", cats: ["themes"], title: "Themes / slide templates", detail: "" },
   { id: "media", cats: ["media"], title: "Media (videos, backgrounds, images, audio)", detail: "" },
-  { id: "controls", cats: ["props", "macros", "messages", "timers"], title: "Show controls (props, macros, messages, timers)", detail: "" },
+  { id: "controls", cats: ["props", "macros", "messages", "timers", "presets"], title: "Show controls (props, macros, messages, timers, presets)", detail: "" },
+  { id: "thumbnails", cats: ["thumbnails"], title: "Thumbnail previews", detail: "Optional: ProPresenter makes them again by itself." },
   { id: "outside", cats: ["external"], title: "Files from outside ProPresenter's folders", detail: "You'll choose where they go next." },
   { id: "other", cats: ["other"], title: "Other ProPresenter files", detail: "" },
 ];
@@ -190,14 +192,16 @@ function riskyTiers(): string[] {
   return [...new Set(items().map((i) => tierOf(i.category)).filter((t) => t !== "content"))];
 }
 
+/** Preferences only move between computers of the same kind. */
 function prefsAllowed(): boolean {
-  return app.i.platform === "macos" && f.archive?.manifest.source.platform === "macos";
+  const from = f.archive?.manifest.source.platform;
+  return (app.i.platform === "macos" || app.i.platform === "windows") && from === app.i.platform;
 }
 
 function selection(): string[] {
   if (f.mode === "everything") return items().filter((i) => tierOf(i.category) !== "preferences" || prefsAllowed()).map((i) => i.key);
   if (f.mode === "advanced") return [...f.selected];
-  const groups = f.groupsNotSure ? GROUPS.filter((g) => g.id !== "outside").map((g) => g.id) : [...f.groups];
+  const groups = f.groupsNotSure ? GROUPS.filter((g) => g.id !== "outside" && g.id !== "thumbnails").map((g) => g.id) : [...f.groups];
   const cats = new Set(GROUPS.filter((g) => groups.includes(g.id)).flatMap((g) => g.cats));
   const keys = items().filter((i) => tierOf(i.category) === "content" && cats.has(i.category)).map((i) => i.key);
   if (f.groupsNotSure && presentCats().has("external")) keys.push(...items().filter((i) => i.category === "external").map((i) => i.key));
@@ -257,7 +261,7 @@ function stepChoose(view: HTMLElement): void {
           { id: "notSure", title: "Not sure", detail: "Keep this computer's preferences.", safe: true },
         ], f.prefs, (id) => { f.prefs = id; draw(); }));
       } else {
-        view.append(h("p", { class: "muted" }, "The archive has app preferences, but those only move between Macs. They'll be left out."));
+        view.append(h("p", { class: "muted" }, "The archive has app preferences, but those only move between computers of the same kind (Mac to Mac, Windows to Windows). They'll be left out."));
       }
     }
   } else if (f.mode === "advanced") {
@@ -272,7 +276,7 @@ function stepChoose(view: HTMLElement): void {
     for (const t of riskyTiers()) {
       const text = t === "setup"
         ? `This replaces this computer's screens, outputs, Looks, stage layouts and audio routing with “${src}”'s. Only right when the hardware matches. A restore point lets you undo it.`
-        : prefsAllowed() ? "This replaces this Mac's ProPresenter preferences. A restore point lets you undo it." : "App preferences only move between Macs, so they'll be left out.";
+        : prefsAllowed() ? "This replaces this computer's ProPresenter preferences. It keeps its own passwords and identity, and a restore point lets you undo it." : "App preferences only move between computers of the same kind, so they'll be left out.";
       const box = h("div", { class: "adv danger" }, h("div", {}, h("span", { class: "sev" }, "Warning"), h("strong", {}, t === "setup" ? "Screen & output setup is included" : "App preferences are included")), h("p", { class: "detail" }, text));
       box.append(toggle("I understand", f.everythingAcks.has(t), (on) => { if (on) f.everythingAcks.add(t); else f.everythingAcks.delete(t); draw(); }));
       view.append(box);

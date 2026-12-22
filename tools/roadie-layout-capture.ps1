@@ -28,6 +28,8 @@
 #     update-related on/off settings; license values are never read)
 #   - Windows Update, File History, OneDrive/Dropbox online-only files,
 #     long-path support, displays, audio devices and NDI presence
+#   - ProPresenter 22 workspaces: classic or database, local or cloud
+#   - Where the show-folder setting points (a category, never the path)
 #
 # What is NOT captured:
 #   - No presentation text, lyrics, notes, media or file contents
@@ -59,7 +61,10 @@ $Structural = @('libraries','library','playlists','themes','media','assets','con
                 'presets','templates','bibles','imports','thumbnails','cache','caches','default','support files',
                 'labels','keymaps','sync','backups','logs','crash reports','plugins','resources','fonts','archive',
                 'groups','layouts','presentations','cues','registration','preferences','propresenter',
-                'renewedvision')
+                'renewedvision','userworkspaces','documentstore','mediastore','media-identity-migrations',
+                'patches','staged','backup','rvbibles','helpers','downloads','imported','import','aplay',
+                'procontent','effect','transition','analytics','analytics-helper-workspaces','crashsessions',
+                'werdumps')
 
 # -----------------------------------------------------------------------------
 # Write-Step: progress line on the console (never into the report)
@@ -231,7 +236,7 @@ function Write-Fingerprints($Files, [string]$Prefix) {
     $lines.Add('| File | Bytes | Format |')
     $lines.Add('|---|---:|---|')
     $n = 0
-    foreach ($f in ($Files | Where-Object { $_.Kind -eq 'F' -and $_.Rel.StartsWith($Prefix) } | Sort-Object Rel)) {
+    foreach ($f in ($Files | Where-Object { $_.Kind -eq 'F' -and $_.Rel.StartsWith($Prefix) -and $_.Rel -notmatch '(^|\\)Thumbnails\\' } | Sort-Object Rel)) {
         $name = [System.IO.Path]::GetFileName($f.Rel)
         if (Test-MediaExt ([System.IO.Path]::GetExtension($name))) { continue }
         $n += 1
@@ -282,14 +287,19 @@ function Write-LinkRoots($FileSets) {
     $systemDrive = $env:SystemDrive.TrimEnd('\').ToUpper()
     $links = New-Object 'System.Collections.Generic.HashSet[string]'
     $latin1 = [System.Text.Encoding]::GetEncoding(28591)
-    $pattern = [regex]'file://[^\x00-\x1f"<>]{3,1024}'
+    # URL characters only, so binary noise next to a link is never taken
+    # for part of it.
+    $pattern = [regex]'file://[A-Za-z0-9/%._~:@!$&''()*+,;=-]{3,1024}'
     foreach ($set in $FileSets) {
         foreach ($f in ($set | Where-Object { $_.Kind -eq 'F' })) {
-            if ($f.Rel -like 'Media\*') { continue }
+            if ($f.Rel -like 'Media\*' -or $f.Rel -match '(^|\\)(Media|Thumbnails)\\') { continue }
             if (Test-MediaExt ([System.IO.Path]::GetExtension($f.Rel))) { continue }
             if ($f.Size -gt $MaxScanBytes) { continue }
             try { $text = $latin1.GetString([System.IO.File]::ReadAllBytes($f.Full)) } catch { continue }
-            foreach ($m in $pattern.Matches($text)) { [void]$links.Add($m.Value) }
+            foreach ($m in $pattern.Matches($text)) {
+                # Real links have at least a folder and a name.
+                if ($m.Value -match '^file:///?[^/]+/.') { [void]$links.Add($m.Value) }
+            }
         }
     }
     $lines = New-Object System.Collections.Generic.List[string]
@@ -468,6 +478,27 @@ $Report    = Join-Path $Work 'layout-report.md'
 
 Write-Host ("Roadie layout capture $ScriptVersion (Windows) - read-only, nothing will be changed.")
 $r = New-Object System.Collections.Generic.List[string]
+# -----------------------------------------------------------------------------
+# New-PortableZip: zips a folder with forward-slash entry names, which every
+#   unzip tool reads correctly (Compress-Archive in Windows PowerShell 5.1
+#   writes backslashes, which macOS and Linux tools turn into odd names).
+# -----------------------------------------------------------------------------
+function New-PortableZip([string]$Folder, [string]$ZipPath) {
+    Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop
+    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+    if (Test-Path -LiteralPath $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force }
+    $base = (Split-Path $Folder -Parent).TrimEnd('\', '/')
+    $zip = [System.IO.Compression.ZipFile]::Open($ZipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($f in @(Get-ChildItem -LiteralPath $Folder -Recurse -File -Force)) {
+            $entry = ($f.FullName.Substring($base.Length).TrimStart('\', '/')) -replace '\\', '/'
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $f.FullName, $entry, [System.IO.Compression.CompressionLevel]::Optimal)
+        }
+    } finally {
+        $zip.Dispose()
+    }
+}
+
 function Add-Section([string]$Title) { $r.Add(''); $r.Add('## ' + $Title); $r.Add('') }
 
 $r.Add('# Roadie for ProPresenter - layout capture (Windows)')
@@ -538,7 +569,11 @@ foreach ($cloud in @($env:OneDrive, $env:OneDriveCommercial, (Join-Path $env:USE
 Write-Step 'Displays, audio, NDI'
 Add-Section 'Displays'
 foreach ($gpu in (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)) {
-    $r.Add(('- GPU: {0}, {1} x {2} @ {3} Hz' -f $gpu.Name, $gpu.CurrentHorizontalResolution, $gpu.CurrentVerticalResolution, $gpu.CurrentRefreshRate))
+    if ($gpu.CurrentHorizontalResolution) {
+        $r.Add(('- GPU: {0}, {1} x {2} @ {3} Hz' -f $gpu.Name, $gpu.CurrentHorizontalResolution, $gpu.CurrentVerticalResolution, $gpu.CurrentRefreshRate))
+    } else {
+        $r.Add(('- GPU: {0} (not driving a screen right now)' -f $gpu.Name))
+    }
 }
 try {
     Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
@@ -579,8 +614,51 @@ foreach ($label in @('%APPDATA%\RenewedVision', '%LOCALAPPDATA%\RenewedVision'))
     Add-Section ('App-data file formats: ' + $label)
     Write-Fingerprints ($sets[$label] | Where-Object { $_.Rel -notmatch 'Registration' }) '' | ForEach-Object { $r.Add($_) }
 }
-Add-Section 'Content format census (data folder, sampled)'
-Write-FormatCensus $sets['Documents\ProPresenter'] | ForEach-Object { $r.Add($_) }
+$classicConfig = @($sets['%APPDATA%\RenewedVision'] | Where-Object { $_.Rel -match '^ProPresenter\\UserWorkspaces\\[^\\]+\\Configuration\\' })
+if ($classicConfig.Count -gt 0) {
+    Add-Section 'Classic workspace Configuration file formats'
+    Write-Fingerprints $classicConfig '' | ForEach-Object { $r.Add($_) }
+}
+Add-Section 'Content format census (sampled: data folder and workspaces)'
+$censusFiles = @($sets['Documents\ProPresenter']) + @($sets['%APPDATA%\RenewedVision'] | Where-Object {
+        $_.Rel -match '^ProPresenter\\(UserWorkspaces|Workspaces)\\' -and $_.Rel -notmatch '\\Thumbnails\\' })
+Write-FormatCensus $censusFiles | ForEach-Object { $r.Add($_) }
+
+Add-Section 'Workspaces'
+$wsRoot = Join-Path $Roaming 'ProPresenter\Workspaces'
+$any = $false
+foreach ($w in @(Get-ChildItem -LiteralPath $wsRoot -Directory -ErrorAction SilentlyContinue)) {
+    $any = $true
+    $cloud = @(Get-ChildItem -LiteralPath $w.FullName -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*.cloud' }).Count -gt 0
+    $kb = [math]::Round((@(Get-ChildItem -LiteralPath $w.FullName -Recurse -File -Force -ErrorAction SilentlyContinue) | Measure-Object Length -Sum).Sum / 1KB)
+    $r.Add(('- Workspaces\<id>: {0}, {1} KB' -f $(if ($cloud) { 'ProPresenter Cloud' } else { 'local (no .cloud marker)' }), $kb))
+}
+foreach ($w in @(Get-ChildItem -LiteralPath (Join-Path $Roaming 'ProPresenter\UserWorkspaces') -Directory -ErrorAction SilentlyContinue)) {
+    $any = $true
+    $kb = [math]::Round((@(Get-ChildItem -LiteralPath $w.FullName -Recurse -File -Force -ErrorAction SilentlyContinue) | Measure-Object Length -Sum).Sum / 1KB)
+    $r.Add(('- UserWorkspaces\<name>: classic, {0} KB' -f $kb))
+}
+if (-not $any) { $r.Add('- none found') }
+
+Add-Section 'Show-folder setting (where it points, never the path)'
+$pathFile = Join-Path $Roaming 'ProPresenter\PathSettings.proPaths'
+if (-not (Test-Path -LiteralPath $pathFile)) { $r.Add('- PathSettings.proPaths: not present') }
+elseif ((Get-Item -LiteralPath $pathFile).Length -eq 0) { $r.Add('- PathSettings.proPaths: empty (ProPresenter uses its usual folders)') }
+else {
+    $text = ''
+    try { $text = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($pathFile)) } catch { }
+    $paths = @([regex]::Matches($text, '[A-Za-z]:\\[^\x00-\x1f"<>|*?]{1,260}|\\\\[^\x00-\x1f"<>|*?]{1,260}') | ForEach-Object { $_.Value })
+    if ($paths.Count -eq 0) { $r.Add('- PathSettings.proPaths: set, but no plain folder path found') }
+    foreach ($p in $paths) {
+        $where = 'elsewhere'
+        if ($p.StartsWith($Roaming, [System.StringComparison]::OrdinalIgnoreCase)) { $where = 'inside AppData\Roaming\RenewedVision (the usual place)' }
+        elseif ($p.StartsWith((Split-Path $Docs -Parent), [System.StringComparison]::OrdinalIgnoreCase)) { $where = 'inside Documents' }
+        elseif ($p.StartsWith($env:USERPROFILE, [System.StringComparison]::OrdinalIgnoreCase)) { $where = "somewhere else in this user's folder" }
+        elseif ($p.StartsWith('\\')) { $where = 'on a network share' }
+        elseif ($p -match '^([A-Za-z]):') { $where = ('on drive ' + $Matches[1].ToUpper() + ':') }
+        $r.Add('- PathSettings.proPaths points ' + $where)
+    }
+}
 
 Write-Step 'Linked-file roots (may take a minute)'
 Add-Section 'Where linked files live'
@@ -589,8 +667,12 @@ Write-LinkRoots @($sets['Documents\ProPresenter'], $sets['%APPDATA%\RenewedVisio
 Add-Section 'Bibles'
 $bibles = @()
 foreach ($label in $sets.Keys) {
-    if ($label -like '%ProgramData%*') { continue }
-    $bibles += @($sets[$label] | Where-Object { $_.Kind -eq 'F' -and $_.Rel -like '*.rvbible' })
+    $found = @($sets[$label] | Where-Object { $_.Kind -eq 'F' -and $_.Rel -like '*.rvbible' -and $_.Rel -notmatch 'Registration' })
+    $bibles += $found
+}
+$bibleDir = Join-Path $ProgData 'ProPresenter\Bibles'
+if (Test-Path -LiteralPath $bibleDir) {
+    $r.Add(('- %ProgramData%\RenewedVision\ProPresenter\Bibles: {0} file(s)' -f @(Get-ChildItem -LiteralPath $bibleDir -Recurse -File -Force -ErrorAction SilentlyContinue).Count))
 }
 if ($bibles.Count -eq 0) { $r.Add('- no .rvbible files found') }
 foreach ($b in $bibles) { $r.Add(('- {0} ({1} bytes, {2})' -f [System.IO.Path]::GetFileName($b.Rel), $b.Size, (Get-Magic $b.Full))) }
@@ -602,12 +684,13 @@ Write-RegistryNames | ForEach-Object { $r.Add($_) }
 Add-Section 'Privacy'
 $r.Add('No file contents, presentation text, media, serial numbers or license values were recorded.')
 
-$r | Set-Content -LiteralPath $Report -Encoding UTF8
+# UTF-8 without a byte-order mark, the same on Windows PowerShell 5.1 and 7.
+[System.IO.File]::WriteAllLines($Report, [string[]]$r, (New-Object System.Text.UTF8Encoding($false)))
 
 if (-not $NoZip) {
     $zip = $Work + '.zip'
     try {
-        Compress-Archive -Path $Work -DestinationPath $zip -Force -ErrorAction Stop
+        New-PortableZip $Work $zip
         Remove-Item -LiteralPath $Work -Recurse -Force
         Write-Host ('Done: ' + $zip)
         Write-Host 'Open layout-report.md inside it to review before sending.'
