@@ -130,8 +130,11 @@ jobs:
           # string and JSON kept as data.
           D=com.renewedvision.propresenter
           defaults write $D applicationShowDirectory -string '~/Library/Application Support/RenewedVision/ProPresenter/UserWorkspaces/ProPresenter'
-          J='[{"isActive":true,"name":"ProPresenter","url":"file:///Volumes/Show%20Drive/PP/","version":"2.0.0"}]'
+          # Same shape as the church Mac's (paths changed).
+          J='[{"isActive":true,"name":"ProPresenter","url":"file:///Volumes/Show%20Drive/PP/","minimumRequiredProPresenterVersion":"22.0.0"}]'
           defaults write $D userWorkspaces -data "$(printf '%s' "$J" | xxd -p | tr -d '\n')"
+          S='[{"typeID":3,"isEnabled":true},{"typeID":-1,"isEnabled":true}]'
+          defaults write $D searchPaths -data "$(printf '%s' "$S" | xxd -p | tr -d '\n')"
           /bin/bash tools/roadie-layout-capture.sh 2> run.err
           cat run.err
           ZIP=$(ls "$RUNNER_TEMP"/Roadie-Layout_*.zip)
@@ -145,8 +148,9 @@ jobs:
           if grep -q '^| /H ' "$R"; then echo "binary noise counted as a link"; exit 1; fi
           if grep -q 'MACH-O' "$R"; then echo "program files sampled"; exit 1; fi
           grep -q 'applicationShowDirectory → inside Application Support/RenewedVision (the usual place), exists' "$R" || { echo "~/ show folder not understood"; sed -n '/Show-folder/,/Where linked/p' "$R"; exit 1; }
-          grep -q 'userWorkspaces → JSON data, 1 entry, fields: isActive name url version' "$R" || { echo "data setting not decoded"; sed -n '/Show-folder/,/Where linked/p' "$R"; exit 1; }
+          grep -q 'userWorkspaces → JSON data, 1 entry, fields: isActive minimumRequiredProPresenterVersion name url' "$R" || { echo "data setting not decoded"; sed -n '/Show-folder/,/Where linked/p' "$R"; exit 1; }
           grep -q '  - a path on another drive, not found' "$R" || { echo "path inside JSON not classified"; exit 1; }
+          grep -q 'searchPaths → JSON data, 2 entries, fields: isEnabled typeID' "$R" || { echo "searchPaths not decoded"; exit 1; }
           if grep -q 'No such file' */capture-errors.txt 2>/dev/null; then echo "missing-file errors"; exit 1; fi
           echo "Report checks passed."
       - name: Analyze and run (Windows PowerShell 5.1 and PowerShell 7, ProPresenter 22 layout)
