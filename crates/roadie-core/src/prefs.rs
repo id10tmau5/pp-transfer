@@ -418,7 +418,9 @@ mod tests {
         let kept = merge_for_import(&src, Some(&current), &out, &dir).unwrap();
         assert_eq!(kept, ["proRemotePassword"]);
         let text = std::fs::read_to_string(&out).unwrap();
-        assert!(text.contains("here") && text.contains("userWorkspaces") && !text.contains("CRDT"));
+        // Ordinary settings travel; secrets and the show-folder settings stay put.
+        assert!(text.contains("here") && text.contains("recentThemes"));
+        assert!(!text.contains("CRDT") && !text.contains("userWorkspaces"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
