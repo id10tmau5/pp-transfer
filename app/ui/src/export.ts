@@ -15,6 +15,7 @@ import { advisoryList, bytes, estimateBox, plural, checkQuestion, clear, dangerI
 import { repairCard } from "./repairui.js";
 import { app } from "./state.js";
 import { SelectionTree } from "./tree.js";
+import { chooseFoot, footNote, rememberSizes, sizeSummary, totals } from "./sizehint.js";
 
 /** Content groups offered in guided mode. */
 const GROUPS = [
@@ -98,6 +99,7 @@ export async function renderExport(view: HTMLElement): Promise<void> {
   view.append(h("p", { class: "muted" }, "Looking at this computer's ProPresenter folders…"));
   try {
     f.catalog = await api.scanLive();
+    rememberSizes(f.catalog);
   } catch (e) {
     view.append(errorBox("Couldn't read ProPresenter's folders", e));
     return;
@@ -243,11 +245,28 @@ function stepChoose(view: HTMLElement): void {
   else chooseEverything(view);
   if (f.mode !== "advanced") thumbnailsChoice(view);
   notOfferedNote(view);
-  const n = selection().length;
-  view.append(footer([
+  view.append(chooseFooter());
+}
+
+/** Running total, space heads-up and save-space tips above the buttons. */
+function chooseFooter(): HTMLElement {
+  const rooms = f.destInfo?.availableBytes != null ? [{ label: "the chosen destination", free: f.destInfo.availableBytes }] : [];
+  return chooseFoot(sizeSummary(selection(), app.i.categories, rooms), footer([
     { label: "Back", onClick: () => go(0) },
     { label: "Next", primary: true, disabled: !canLeaveChooser(), onClick: () => go(2) },
-  ], `${n} item${n === 1 ? "" : "s"} selected`));
+  ], footNote(selection())));
+}
+
+function groupBytes(cats: string[]): number {
+  return f.catalog.filter((i) => cats.includes(i.category)).reduce((s, i) => s + i.bytes, 0);
+}
+
+/** Which folder f.destInfo describes (the engine may tidy the path it returns). */
+let destInfoFor: string | null = null;
+
+/** Everything the archive will hold: the chosen items plus outside files. */
+function exportBytes(): number {
+  return totals(selection()).bytes + externalRefs().filter((r) => r.included).reduce((s, r) => s + r.size, 0);
 }
 
 function chooseGuided(view: HTMLElement): void {
@@ -262,7 +281,7 @@ function chooseGuided(view: HTMLElement): void {
   const sel = new Set(f.groupsNotSure ? ["notSure"] : f.groups);
   view.append(checkQuestion("Which parts of the show should be included?",
     "Tick everything the other computer needs. Exporting more is harmless: the receiving computer chooses what to actually import.",
-    [...groups.map((g) => ({ id: g.id, title: g.title, detail: g.detail })), { id: "notSure", title: "Not sure", detail: "Include all show content, the calendar too (but not screen setup or app preferences). The receiving computer picks what to import.", safe: true }],
+    [...groups.map((g) => ({ id: g.id, title: `${g.title} · ${bytes(groupBytes(g.cats))}`, detail: g.detail })), { id: "notSure", title: "Not sure", detail: "Include all show content, the calendar too (but not screen setup or app preferences). The receiving computer picks what to import.", safe: true }],
     sel, (id, on) => {
       if (id === "notSure") {
         f.groupsNotSure = on;
@@ -285,6 +304,7 @@ function chooseGuided(view: HTMLElement): void {
       if (id === "some" && !f.playlistOptions) {
         const roots = f.catalog.filter((i) => i.category === "playlists");
         f.playlistOptions = (await Promise.all(roots.map((r) => (r.isDirectory ? api.children(r.key) : Promise.resolve([r]))))).flat();
+        rememberSizes(f.playlistOptions);
       }
       draw();
     });
@@ -318,8 +338,7 @@ function chooseGuided(view: HTMLElement): void {
 function chooseAdvanced(view: HTMLElement): void {
   view.append(h("p", { class: "lead" }, "Tick what to export. Expand folders to pick individual items. Nothing is ticked to start with. Orange labels are screen/output setup or app preferences."));
   const tree = new SelectionTree(f.catalog, f.selected, app.i.categories, (k) => api.children(k), () => {
-    const foot = app.view().querySelector(".footer");
-    foot?.replaceWith(footer([{ label: "Back", onClick: () => go(0) }, { label: "Next", primary: true, disabled: !canLeaveChooser(), onClick: () => go(2) }], `${f.selected.size} item(s) selected`));
+    app.view().querySelector(".choose-foot")?.replaceWith(chooseFooter());
   });
   view.append(h("div", { class: "card" }, tree.el));
 }
@@ -425,21 +444,39 @@ function stepDestination(view: HTMLElement): void {
     view.append(h("p", { class: "muted" }, "Finding places to save…"));
     return;
   }
+  // Same margin as the engine's free-space check (5% + 200 MB).
+  const need = exportBytes();
+  const tooSmall = (free: number | null) => free !== null && need > 0 && need + need / 20 + 200_000_000 > free;
+  view.append(h("p", { class: "muted" }, `Your selection is about ${bytes(need)}.`));
   const choices = f.destinations.filter((d) => d.info.path).map((d) => ({
     id: d.info.path,
     title: d.title,
-    detail: `${d.info.path} · ${bytes(d.info.availableBytes)} free${d.info.cloudProvider ? ` · ${d.info.cloudProvider}` : ""}${d.info.maxFileBytes ? " · FAT32 (4 GB file limit)" : ""}`,
+    detail: `${d.info.path} · ${bytes(d.info.availableBytes)} free${d.info.cloudProvider ? ` · ${d.info.cloudProvider}` : ""}${d.info.maxFileBytes ? " · FAT32 (4 GB file limit)" : ""}${tooSmall(d.info.availableBytes) ? " · not enough room for this selection" : ""}`,
   }));
-  if (f.destination && !choices.some((c) => c.id === f.destination)) choices.push({ id: f.destination, title: "Chosen folder", detail: f.destination });
+  if (f.destination && !choices.some((c) => c.id === f.destination)) {
+    // A folder from the picker or from Settings: look up its free space too.
+    if (destInfoFor !== f.destination) {
+      const asked = (destInfoFor = f.destination);
+      api.destinationInfo(asked).then((info) => { if (f.destination === asked) { f.destInfo = info; draw(); } }).catch(() => {});
+    }
+    const info = destInfoFor === f.destination ? f.destInfo : null;
+    choices.push({ id: f.destination, title: "Chosen folder", detail: info
+      ? `${f.destination} · ${bytes(info.availableBytes)} free${info.maxFileBytes ? " · FAT32 (4 GB file limit)" : ""}${tooSmall(info.availableBytes) ? " · not enough room for this selection" : ""}`
+      : f.destination });
+  }
   const q = radioQuestion("Where should the archive go?", "Dropbox, a USB drive, or any folder. Free space is checked before anything is written.", choices, f.destination, async (id) => {
-    f.destination = id;
+    f.destination = destInfoFor = id;
     f.destInfo = await api.destinationInfo(id);
     draw();
   });
+  if (f.destInfo && destInfoFor === f.destination && tooSmall(f.destInfo.availableBytes)) {
+    q.append(h("div", { class: "size-warn", role: "status" },
+      `Your selection (about ${bytes(need)}) won't fit here with the safety margin (${bytes(f.destInfo.availableBytes)} free). Pick a bigger destination, or go Back and leave something out; the choose screen lists parts that are safe to skip.`));
+  }
   q.append(h("button", { class: "btn", onclick: async () => {
     const p = await pick.folder("Choose where to save the archive");
     if (p) {
-      f.destination = p;
+      f.destination = destInfoFor = p;
       f.destInfo = await api.destinationInfo(p);
       draw();
     }

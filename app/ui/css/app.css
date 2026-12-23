@@ -288,3 +288,18 @@ body.booting #view { opacity: 0; }
 .before-changes { color: var(--muted); border-left: 3px solid var(--caution); padding: 4px 10px; margin: 12px 0; }
 .license-text { white-space: pre-wrap; font-family: var(--mono, ui-monospace, monospace); font-size: .78rem; line-height: 1.5; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; max-height: 50vh; overflow: auto; }
 #license-view { z-index: 95; }
+
+/* Advanced tree: group-by switch and category rows */
+.tree-switch { display: flex; align-items: center; gap: 6px; margin: 0 0 10px; }
+.tree-switch .chip { all: unset; cursor: pointer; font-size: .8rem; padding: 3px 10px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); }
+.tree-switch .chip[aria-checked="true"] { color: var(--ink); border-color: var(--teal); background: var(--panel-2); }
+.tree-switch .chip:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
+.tree .cat-group + .cat-group { border-top: 1px solid var(--line); }
+.tree .risky-text { color: var(--caution); }
+
+/* Choose screens: running total, space heads-up, ways to save space */
+.size-summary:empty { display: none; }
+.size-summary { margin: 16px 0 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-2); }
+.size-warn { margin-top: 8px; color: var(--caution); font-size: .88rem; }
+.size-summary .size-tip { margin-top: 10px; opacity: 1; font-size: .78rem; }
+.size-summary .size-tip ul { margin: 4px 0 0; padding-left: 18px; }

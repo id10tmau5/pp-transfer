@@ -19,6 +19,8 @@ First release.
 ### Moving a show
 - Desktop app for macOS and Windows (Rust + Tauri) and the `roadie-pp` command-line tool, sharing one Rust engine.
 - Guided, Advanced and Everything modes, plus a dry-run switch. Nothing is selected by default, and every guided question has a safe "Not sure" answer.
+- Advanced mode is an expandable tree, grouped by category (the default) or by folder, with a tickable total for each category and folder.
+- Sizes everywhere you choose: per part in Guided, a running total of the selection, a heads-up when it won't fit the destination or ProPresenter's drive, and fine print naming selected parts the show can run without.
 - Show content, screen and output setup, and app preferences are separate tiers. Machine-specific items are never imported unless chosen.
 - Verified `.roadie` archives, with an optional single-file `.zip` copy. Each archive has a SHA-256 checksum for every file, a tamper-evident seal, a provenance record and logs.
 - Free-space check at the start of every export and import, covering every drive involved, and repeated right before writing.

@@ -17,6 +17,21 @@ import { beforeChanges, beforeChangesSentence } from "./disclaimer.js";
 import { repairCard } from "./repairui.js";
 import { app } from "./state.js";
 import { SelectionTree } from "./tree.js";
+import { chooseFoot, footNote, rememberSizes, Room, sizeSummary } from "./sizehint.js";
+
+/** Free space where ProPresenter keeps its files on this computer, looked up
+ * once for each opened archive. */
+let ppRooms: Room[] | null = null;
+async function loadRooms(): Promise<void> {
+  const loc = app.i.locations;
+  const [docs, support] = await Promise.all([loc.docs, loc.support].map((p) => api.destinationInfo(p).catch(() => null)));
+  const d = docs?.availableBytes ?? null;
+  const s = support?.availableBytes ?? null;
+  // The same free figure almost always means the same drive: count both together.
+  ppRooms = d !== null && d === s
+    ? [{ label: "this computer's ProPresenter drive", free: d, roots: ["docs", "support"] }]
+    : [{ label: "the drive with ProPresenter's data folder", free: d, roots: ["docs"] }, { label: "the drive with ProPresenter's app-support folder", free: s, roots: ["support"] }];
+}
 
 const GROUPS = [
   { id: "library", cats: ["workspace"], title: "Workspace library (ProPresenter 22)", detail: "The library database and its list of workspaces. Replaces this computer's local workspaces; cloud workspaces here are left alone." },
@@ -123,6 +138,7 @@ function stepOpen(view: HTMLElement): void {
     app.busy = true;
     try {
       f.archive = await api.openArchive(path, (u) => panel.update(u));
+      ppRooms = null; // fresh free-space figures for each archive
       applyProfile();
       f.step = 1;
     } catch (e) {
@@ -234,10 +250,12 @@ function nextFromChoose(): void {
 
 function stepChoose(view: HTMLElement): void {
   const src = sourceName();
+  rememberSizes(items().map((i) => ({ key: i.key, category: i.category, bytes: i.bytes, fileCount: i.fileCount, isDirectory: true })));
+  if (!ppRooms) void loadRooms().then(() => app.view().querySelector(".choose-foot")?.replaceWith(chooseFooter()));
   if (f.mode === "basic") {
     const groups = GROUPS.filter((g) => g.cats.some((c) => presentCats().has(c)));
     view.append(checkQuestion(`What should this computer get from “${src}”?`, "Only what's in the archive is listed.",
-      [...groups.map((g) => ({ id: g.id, title: g.title, detail: g.detail || undefined })), { id: "notSure", title: "Not sure", detail: "Bring all show content (the calendar's scheduled cues only if you pick them), but no screen setup or app preferences.", safe: true }],
+      [...groups.map((g) => ({ id: g.id, title: `${g.title} · ${bytes(items().filter((i) => g.cats.includes(i.category)).reduce((t, i) => t + i.bytes, 0))}`, detail: g.detail || undefined })), { id: "notSure", title: "Not sure", detail: "Bring all show content (the calendar's scheduled cues only if you pick them), but no screen setup or app preferences.", safe: true }],
       new Set(f.groupsNotSure ? ["notSure"] : f.groups), (id, on) => {
         if (id === "notSure") {
           f.groupsNotSure = on;
@@ -272,7 +290,7 @@ function stepChoose(view: HTMLElement): void {
     view.append(h("p", { class: "lead" }, "Tick what to import. Expand folders to pick individual items. Nothing is ticked to start with."));
     const roots = items().map((i) => ({ key: i.key, category: i.category, bytes: i.bytes, fileCount: i.fileCount, isDirectory: i.fileCount > 1 || i.category !== "preferences" }));
     const tree = new SelectionTree(roots, f.selected, app.i.categories, (k) => api.children(k, f.archive!.id), () => {
-      app.view().querySelector(".footer")?.replaceWith(chooseFooter());
+      app.view().querySelector(".choose-foot")?.replaceWith(chooseFooter());
     });
     view.append(h("div", { class: "card" }, tree.el));
   } else {
@@ -302,8 +320,7 @@ function thumbnailsChoice(view: HTMLElement): void {
 }
 
 function chooseFooter(): HTMLElement {
-  const n = selection().length;
-  return footer([{ label: "Back", onClick: () => go(1) }, { label: "Next", primary: true, disabled: !canLeaveChooser(), onClick: nextFromChoose }], `${n} item${n === 1 ? "" : "s"} selected`);
+  return chooseFoot(sizeSummary(selection(), app.i.categories, ppRooms ?? []), footer([{ label: "Back", onClick: () => go(1) }, { label: "Next", primary: true, disabled: !canLeaveChooser(), onClick: nextFromChoose }], footNote(selection())));
 }
 
 // MARK: - Outside files ----------------------------------------------------------------------------
