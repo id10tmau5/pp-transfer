@@ -83,9 +83,9 @@ pub fn validate_relative(path: &str) -> Result<Vec<String>> {
 /// Why a name can't exist on Windows (used to warn before cross-OS
 /// transfers and to refuse such names on a Windows import).
 pub fn windows_name_problem(name: &str) -> Option<&'static str> {
-    const RESERVED: [&str; 22] = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4",
-        "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    const RESERVED: [&str; 32] = [
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "COM¹", "COM²", "COM³", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
     ];
     if name.chars().any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')) {
         return Some("contains a character Windows doesn't allow (< > : \" | ? *)");
@@ -109,11 +109,22 @@ pub fn safe_destination(base: &Path, relative: &str) -> Result<PathBuf> {
     }
     let mut current = base.to_path_buf();
     for part in parts {
-        current.push(part);
+        // Each part must be one plain name to this operating system. On
+        // Windows "D:x" reads as a drive prefix, and pushing it would
+        // replace the whole path.
+        let mut comps = Path::new(&part).components();
+        let plain = matches!((comps.next(), comps.next()), (Some(Component::Normal(n)), None) if n == std::ffi::OsStr::new(&part));
+        if !plain {
+            return Err(RoadieError::UnsafePath(format!("{} ({part:?} isn't a plain name here)", base.display())));
+        }
+        current.push(&part);
         match file_kind(&current) {
             FileKind::Link | FileKind::Other => return Err(RoadieError::UnsafePath(current.display().to_string())),
             _ => {}
         }
+    }
+    if !current.starts_with(base) {
+        return Err(RoadieError::UnsafePath(current.display().to_string()));
     }
     Ok(current)
 }
@@ -156,6 +167,27 @@ pub fn join_rel(base: &Path, rel: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn destinations_stay_inside_their_folder() {
+        let base = std::env::temp_dir().join("roadie-dest-test");
+        assert!(safe_destination(&base, "../x").is_err());
+        #[cfg(not(windows))]
+        assert!(safe_destination(&base, "Themes/Song:Live.pro").is_ok(), "':' is an ordinary character outside Windows");
+        #[cfg(windows)]
+        {
+            assert!(safe_destination(&base, "docs/D:Users/evil.txt").is_err(), "a drive prefix can't escape");
+            assert!(safe_destination(&base, "C:").is_err());
+        }
+    }
+
+    #[test]
+    fn every_reserved_windows_name_is_flagged() {
+        for n in ["CON", "com0.txt", "LPT9", "CONIN$", "conout$.log", "COM\u{b9}"] {
+            assert!(windows_name_problem(n).is_some(), "{n}");
+        }
+        assert!(windows_name_problem("Console.pro").is_none());
+    }
 
     #[test]
     fn components() {

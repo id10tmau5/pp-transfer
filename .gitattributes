@@ -1,0 +1,25 @@
+# =============================================================================
+# File        : .gitattributes
+# Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
+# Description : Line endings that survive any clone. The macOS capture script
+#               must keep LF (a Windows clone would otherwise give it CRLF
+#               and bash refuses it); PowerShell scripts keep CRLF; test
+#               vectors and images are binary.
+# Author      : Rocky Cooper (id10tmau5)
+# Version     : 1.0.0
+# Created     : 2026-12-22
+# License     : MIT
+# =============================================================================
+
+* text=auto
+*.sh text eol=lf
+*.ps1 text eol=crlf
+*.rs text eol=lf
+*.ts text eol=lf
+*.yml text eol=lf
+crates/roadie-core/tests/vectors/** -text
+*.png binary
+*.gif binary
+*.icns binary
+*.ico binary
+*.zip binary

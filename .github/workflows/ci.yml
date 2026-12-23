@@ -123,6 +123,9 @@ jobs:
                    "$PP/Workspaces/e8a6/DocumentStore" "$PP/Workspaces/e8a6/Thumbnails" "$PP/Helpers/Workspaces" "$PP/RVBibles/v2"
           printf 'x\0\377\376file:///Users/someone/Movies/My%%20Loop.mov\0 file:///H\377\0' > "$PP/UserWorkspaces/ProPresenter/Libraries/Presentations/Song.pro"
           printf 'stage' > "$PP/UserWorkspaces/ProPresenter/Configuration/Stage"
+          # A user-named library and presentation: never in the report by default.
+          mkdir -p "$PP/UserWorkspaces/ProPresenter/Libraries/Smith Family Funeral"
+          printf 'x' > "$PP/UserWorkspaces/ProPresenter/Libraries/Smith Family Funeral/Eulogy.pro"
           printf 'c' > "$PP/Workspaces/e8a6/workspace.cloud"
           printf 'SQLite format 3\0' > "$PP/Workspaces/e8a6/DocumentStore/db.sqlite3"
           printf '\317\372\355\376' > "$PP/Helpers/Workspaces/helper"
@@ -152,6 +155,7 @@ jobs:
           grep -q '  - a path on another drive, not found' "$R" || { echo "path inside JSON not classified"; exit 1; }
           grep -q 'searchPaths → JSON data, 2 entries, fields: isEnabled typeID' "$R" || { echo "searchPaths not decoded"; exit 1; }
           if grep -q 'No such file' */capture-errors.txt 2>/dev/null; then echo "missing-file errors"; exit 1; fi
+          if grep -Eq 'Smith|Eulogy' "$R"; then echo "user-named folders or files leaked"; grep -nE 'Smith|Eulogy' "$R"; exit 1; fi
           echo "Report checks passed."
       - name: Analyze and run (Windows PowerShell 5.1 and PowerShell 7, ProPresenter 22 layout)
         if: runner.os == 'Windows'
@@ -171,6 +175,10 @@ jobs:
           [IO.File]::WriteAllBytes((Join-Path $pref 'AppPreferences.proPref'), [byte[]](0,255,254) + [Text.Encoding]::ASCII.GetBytes('file:///Users/someone/a.mov') + [byte[]](0) + [Text.Encoding]::ASCII.GetBytes('file:///H') + [byte[]](255,0))
           New-Item -ItemType File -Force (Join-Path $env:APPDATA 'RenewedVision\ProPresenter\PathSettings.proPaths') | Out-Null
           New-Item -ItemType Directory -Force (Join-Path $env:ProgramData 'RenewedVision\ProPresenter\Bibles') | Out-Null
+          # A user-named library and presentation: never in the report by default.
+          $lib = Join-Path $env:APPDATA 'RenewedVision\ProPresenter\UserWorkspaces\ProPresenter\Libraries\Smith Family Funeral'
+          New-Item -ItemType Directory -Force $lib | Out-Null
+          Set-Content -LiteralPath (Join-Path $lib 'Eulogy.pro') -Value 'x'
           $n = 0
           foreach ($shell in @('powershell', 'pwsh')) {
             $n += 1
@@ -195,6 +203,7 @@ jobs:
             if ($text -notmatch 'PathSettings.proPaths: empty') { throw "$shell didn't report the show-folder setting" }
             if ($text -notmatch 'ProPresenter\\Bibles: 0 file') { throw "$shell didn't look in ProgramData for Bibles" }
             if ($text -match '\| <other> \|') { throw "$shell counted binary noise as a link" }
+            if ($text -match 'Smith|Eulogy') { throw "$shell leaked user-named folders or files" }
             Write-Host "$shell report checks passed."
           }
 

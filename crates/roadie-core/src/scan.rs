@@ -3,8 +3,8 @@
 // Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Finds what exists: classifies ProPresenter folders into
 //               categories, walks folders without ever following links,
-//               and splits mixed folders (like Configuration) so setup items
-//               can be chosen separately from show content. Knows the
+//               and opens up folders like Configuration so each known part
+//               (setup, calendar, groups...) can be chosen on its own. Knows the
 //               ProPresenter 22 layout: classic workspaces (UserWorkspaces),
 //               workspace databases (Workspaces), cloud workspaces (never
 //               offered), thumbnail caches (only when chosen) and
@@ -15,7 +15,7 @@
 // License     : MIT
 // =============================================================================
 
-use crate::model::{CatalogItem, ItemCategory, ItemKey, Locations, Root, Tier};
+use crate::model::{CatalogItem, ItemCategory, ItemKey, Locations, Root};
 use crate::paths::{self, file_kind, FileKind};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -106,11 +106,15 @@ pub fn is_cloud_workspace(dir: &Path) -> bool {
     })
 }
 
-/// A workspace's thumbnail cache: `Thumbnails` next to a workspace's own
-/// folders. Left out of a walk of its parent; chosen on its own only.
+/// A workspace's thumbnail cache: `Thumbnails` directly inside
+/// `Workspaces/<id>` or `UserWorkspaces/<name>`. Left out of a walk of its
+/// parent; chosen on its own only. (One rule for scan, walk and import.)
 pub fn is_workspace_thumbnails(parent: &Path, name: &str) -> bool {
     name.eq_ignore_ascii_case("Thumbnails")
-        && ["DocumentStore", "MediaStore", "Libraries", "Playlists", "Media"].iter().any(|n| parent.join(n).exists())
+        && parent
+            .parent()
+            .and_then(|g| g.file_name())
+            .is_some_and(|g| g.eq_ignore_ascii_case(WORKSPACE_DATABASES) || g.eq_ignore_ascii_case(CLASSIC_WORKSPACES))
 }
 
 /// Names never offered (system clutter, caches, Roadie's own temp files).
@@ -206,6 +210,14 @@ fn visit(path: &Path, rel: &str, w: &mut Walk) {
                 Ok(rd) => rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect(),
                 Err(_) => return,
             };
+            // A cloud workspace below the walk's own folder is left out,
+            // found from this same listing (no second read per folder).
+            if !rel.is_empty()
+                && names.iter().any(|n| n.to_ascii_lowercase().ends_with(".cloud") && file_kind(&path.join(n)) == FileKind::File)
+            {
+                w.left_out.push(format!("{rel} (ProPresenter Cloud workspace)"));
+                return;
+            }
             names.sort();
             for name in names {
                 if is_ignored(&name) || paths::validate_component(&name).is_err() {
@@ -213,10 +225,6 @@ fn visit(path: &Path, rel: &str, w: &mut Walk) {
                 }
                 let child_rel = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
                 let child = path.join(&name);
-                if is_cloud_workspace(&child) {
-                    w.left_out.push(format!("{child_rel} (ProPresenter Cloud workspace)"));
-                    continue;
-                }
                 if is_workspace_thumbnails(path, &name) && file_kind(&child) == FileKind::Dir {
                     w.left_out.push(format!("{child_rel} (thumbnail previews; chosen separately)"));
                     continue;
@@ -271,8 +279,8 @@ pub fn scan_live(loc: &Locations) -> Vec<CatalogItem> {
     items
 }
 
-/// Top-level items of one root. Folders that mix setup items with other
-/// things are split so each part can be chosen on its own. ProPresenter 22
+/// Top-level items of one root. Folders holding known parts (like
+/// Configuration) are opened up so each part can be chosen on its own. ProPresenter 22
 /// workspaces are opened up: a classic workspace's folders are offered one
 /// by one, and the workspace databases as one item (they only make sense
 /// together), with each workspace's thumbnails as their own item.
@@ -336,16 +344,16 @@ pub fn scan_root(root: Root, dir: &Path) -> Vec<CatalogItem> {
     out
 }
 
-/// Adds one folder or file, split into its children when it mixes setup
-/// items with other things.
+/// Adds one folder or file, split into its children when any of them has
+/// a known category.
 fn push_classified(out: &mut Vec<CatalogItem>, key: ItemKey, path: &Path) {
     let category = category_for_name(key.name());
     let is_dir = file_kind(path) == FileKind::Dir;
     let is_container = category.is_some_and(|c| c.is_container());
-    let mixed = is_dir
-        && !is_container
-        && category.is_none()
-        && entries(path).iter().any(|c| category_for_name(c).map(|c| c.tier()).unwrap_or(Tier::Content) != Tier::Content);
+    // Opened up when anything inside has a known category (Calendar,
+    // Groups, Stage...), so each can be chosen, and none hides under
+    // "Other ProPresenter files".
+    let mixed = is_dir && !is_container && category.is_none() && entries(path).iter().any(|c| category_for_name(c).is_some());
     if mixed {
         for child in entries(path) {
             if let Ok(ck) = key.child(&child) {

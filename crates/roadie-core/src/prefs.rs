@@ -6,11 +6,14 @@
 //               Remote and Stage passwords, this computer's cloud
 //               collaboration identity and updater state, plus settings
 //               that describe that one computer (its network name, crash
-//               report ID, license acceptance, version markers). They are
-//               removed before preferences go into an archive, and on
-//               import the receiving computer keeps its own values. Works on XML
-//               property lists (plutil converts binary ones first); a small
-//               parser keeps every other entry byte for byte.
+//               report ID, license acceptance, version markers, and where it
+//               keeps its show). They are removed before preferences go into
+//               an archive (nested dictionaries included), and on import the
+//               receiving computer keeps its own values. Works on XML property
+//               lists (plutil converts binary ones first); a small parser keeps
+//               every other entry byte for byte. On Windows, whole preference
+//               files that hold sign-ins, devices, screens or the show
+//               location (WINDOWS_PRIVATE_PREFS) never leave the computer.
 // Author      : Rocky Cooper (id10tmau5)
 // Version     : 1.0.0
 // Created     : 2026-12-22
@@ -23,12 +26,22 @@ use std::path::Path;
 
 /// Windows preference files that may hold sign-ins, network passwords or
 /// this computer's own screen setup. They're left out of an export.
-pub const WINDOWS_PRIVATE_PREFS: [&str; 4] =
-    ["NetworkPreferences.proPref", "CommunicationsPreferences.proPref", "ServicesPreferences.proPref", "DisplayPreferences.proPref"];
+pub const WINDOWS_PRIVATE_PREFS: [&str; 5] = [
+    "NetworkPreferences.proPref",
+    "CommunicationsPreferences.proPref",
+    "ServicesPreferences.proPref",
+    "DisplayPreferences.proPref",
+    // Where this PC's show folder lives (each computer keeps its own).
+    "PathSettings.proPaths",
+];
 
 /// Preferences that describe one computer (seen in ProPresenter 22's
 /// preferences). Each computer keeps its own.
-pub const THIS_COMPUTER_KEYS: [&str; 12] = [
+pub const THIS_COMPUTER_KEYS: [&str; 14] = [
+    // Where this Mac's show lives (userWorkspaces holds a file:// URL with
+    // this Mac's user name): each computer keeps its own.
+    "applicationShowDirectory",
+    "userWorkspaces",
     "networkName",
     "BugsnagUserName",
     "userHasAcceptedSLA",
@@ -61,6 +74,8 @@ pub fn is_secret_key(key: &str) -> bool {
         || l.contains("secret")
         || l.contains("token")
         || l.contains("apikey")
+        || l.contains("credential")
+        || l.contains("privatekey")
         || l.contains("peeridentifier")
         || l.starts_with("crdt")
 }
@@ -137,10 +152,26 @@ impl PlistDict {
         self.entries.iter().map(|e| e.key.as_str()).collect()
     }
 
-    /// Removes secret entries; returns their keys.
+    /// Removes secret entries, including inside nested dictionaries
+    /// (reported as "outer.inner"); returns their keys. Lists aren't
+    /// searched: ProPresenter keeps no secrets in them.
     pub fn remove_secrets(&mut self) -> Vec<String> {
-        let removed: Vec<String> = self.entries.iter().filter(|e| is_secret_key(&e.key)).map(|e| e.key.clone()).collect();
+        let mut removed: Vec<String> = self.entries.iter().filter(|e| is_secret_key(&e.key)).map(|e| e.key.clone()).collect();
         self.entries.retain(|e| !is_secret_key(&e.key));
+        for e in &mut self.entries {
+            let Some(at) = e.raw.find("</key>").map(|i| i + "</key>".len()) else { continue };
+            let Some(v) = e.raw[at..].find('<').map(|i| at + i) else { continue };
+            if !e.raw[v..].starts_with("<dict>") {
+                continue;
+            }
+            if let Some(mut inner) = PlistDict::parse(&e.raw[v..]) {
+                let gone = inner.remove_secrets();
+                if !gone.is_empty() {
+                    e.raw = format!("{}{}", &e.raw[..v], inner.render());
+                    removed.extend(gone.into_iter().map(|g| format!("{}.{g}", e.key)));
+                }
+            }
+        }
         removed
     }
 
@@ -267,14 +298,21 @@ mod tests {
 	<true/>
 	<key>SUNNY &amp; dry</key>
 	<integer>1</integer>
-	<key>userWorkspaces</key>
+	<key>recentThemes</key>
 	<array>
 		<dict>
 			<key>stagePassword</key>
-			<string>nested stays</string>
+			<string>in a list stays</string>
 		</dict>
 		<string>x</string>
 	</array>
+	<key>remote</key>
+	<dict>
+		<key>proRemotePassword</key>
+		<string>nested secret</string>
+		<key>port</key>
+		<integer>1025</integer>
+	</dict>
 	<key>empty</key>
 	<dict/>
 	<!-- a comment -->
@@ -299,7 +337,9 @@ mod tests {
         ] {
             assert!(is_secret_key(k), "{k}");
         }
-        for k in ["SUNNY & dry", "Su", "userWorkspaces", "applicationShowDirectory", "searchPaths", "networkPort", "stageEnabled"] {
+        assert!(is_secret_key("userWorkspaces") && is_secret_key("applicationShowDirectory"), "each computer keeps its own show folder");
+        assert!(is_windows_private_file("PathSettings.proPaths"));
+        for k in ["SUNNY & dry", "Su", "searchPaths", "networkPort", "stageEnabled"] {
             assert!(!is_secret_key(k), "{k}");
         }
         assert!(is_windows_private_file("networkpreferences.proPref"));
@@ -319,18 +359,23 @@ mod tests {
                 "proRemotePassword",
                 "SUEnableAutomaticChecks",
                 "SUNNY & dry",
-                "userWorkspaces",
+                "recentThemes",
+                "remote",
                 "empty",
                 "stagePassword"
             ]
         );
         let removed = d.remove_secrets();
-        assert_eq!(removed, ["CRDTPeerIdentifier", "proRemotePassword", "SUEnableAutomaticChecks", "stagePassword"]);
+        assert_eq!(
+            removed,
+            ["CRDTPeerIdentifier", "proRemotePassword", "SUEnableAutomaticChecks", "stagePassword", "remote.proRemotePassword"]
+        );
         let out = d.render();
-        assert!(!out.contains("1234") && !out.contains("abc") && !out.contains(">9<"));
-        assert!(out.contains("nested stays"), "only top-level entries are touched");
+        assert!(!out.contains("1234") && !out.contains("abc") && !out.contains(">9<") && !out.contains("nested secret"));
+        assert!(out.contains("<integer>1025</integer>"), "the rest of a nested dictionary stays");
+        assert!(out.contains("in a list stays"), "lists aren't searched");
         let again = PlistDict::parse(&out).unwrap();
-        assert_eq!(again.keys(), ["SUNNY & dry", "userWorkspaces", "empty"]);
+        assert_eq!(again.keys(), ["SUNNY & dry", "recentThemes", "remote", "empty"]);
     }
 
     #[test]
@@ -344,7 +389,7 @@ mod tests {
         let kept = incoming.keep_secrets_from(&current);
         assert_eq!(kept, ["stagePassword"]);
         let out = PlistDict::parse(&incoming.render()).unwrap();
-        assert_eq!(out.keys(), ["SUNNY & dry", "userWorkspaces", "empty", "stagePassword"]);
+        assert_eq!(out.keys(), ["SUNNY & dry", "recentThemes", "remote", "empty", "stagePassword"]);
         assert!(out.render().contains("mine") && !out.render().contains("theirs"));
     }
 
@@ -366,7 +411,7 @@ mod tests {
         // Make it binary, the way defaults usually writes it.
         support::require_tool("/usr/bin/plutil", &["-convert", "binary1", &src.to_string_lossy()]).unwrap();
         let removed = strip_file(&src).unwrap();
-        assert_eq!(removed.len(), 4);
+        assert_eq!(removed.len(), 5);
         let current = dir.join("current.plist");
         std::fs::write(&current, "<plist version=\"1.0\"><dict><key>proRemotePassword</key><string>here</string></dict></plist>").unwrap();
         let out = dir.join("out.plist");

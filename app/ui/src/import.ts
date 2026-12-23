@@ -26,7 +26,6 @@ const GROUPS = [
   { id: "media", cats: ["media"], title: "Media (videos, backgrounds, images, audio)", detail: "" },
   { id: "controls", cats: ["props", "macros", "messages", "timers", "presets", "organization"], title: "Show controls (props, macros, messages, timers, presets, groups)", detail: "" },
   { id: "calendar", cats: ["calendar"], title: "Calendar (scheduled cues)", detail: "Runs presentations, macros or messages here at their set times. Include it if this computer should follow the same schedule." },
-  { id: "thumbnails", cats: ["thumbnails"], title: "Thumbnail previews", detail: "Optional: ProPresenter makes them again by itself." },
   { id: "outside", cats: ["external"], title: "Files from outside ProPresenter's folders", detail: "You'll choose where they go next." },
   { id: "other", cats: ["other"], title: "Other ProPresenter files", detail: "" },
 ];
@@ -54,6 +53,7 @@ interface Flow {
   placements: Record<string, string>;
   chosenFolder: string | null;
   relink: boolean;
+  includeThumbnails: boolean;
   basicPolicy: string | null;
   policies: Record<string, Policy>;
   backup: string | null;
@@ -72,7 +72,7 @@ interface Flow {
 function newFlow(): Flow {
   return {
     step: 0, archive: null, openError: null, mode: null, groups: new Set(), groupsNotSure: false, setup: null, prefs: null, selected: new Set(),
-    everythingAcks: new Set(), placements: {}, chosenFolder: null, relink: false, basicPolicy: null, policies: {}, backup: null, backupFolder: null,
+    everythingAcks: new Set(), placements: {}, chosenFolder: null, relink: false, includeThumbnails: false, basicPolicy: null, policies: {}, backup: null, backupFolder: null,
     plan: null, planError: null, planning: false, acks: new Set(), dryRun: false, screenshot: null, result: null, runError: null, undone: null,
   };
 }
@@ -200,14 +200,17 @@ function prefsAllowed(): boolean {
 }
 
 function selection(): string[] {
-  if (f.mode === "everything") return items().filter((i) => tierOf(i.category) !== "preferences" || prefsAllowed()).map((i) => i.key);
+  if (f.mode === "everything") {
+    return items().filter((i) => (tierOf(i.category) !== "preferences" || prefsAllowed()) && (i.category !== "thumbnails" || f.includeThumbnails)).map((i) => i.key);
+  }
   if (f.mode === "advanced") return [...f.selected];
-  const groups = f.groupsNotSure ? GROUPS.filter((g) => g.id !== "outside" && g.id !== "thumbnails" && g.id !== "calendar").map((g) => g.id) : [...f.groups];
+  const groups = f.groupsNotSure ? GROUPS.filter((g) => g.id !== "outside" && g.id !== "calendar").map((g) => g.id) : [...f.groups];
   const cats = new Set(GROUPS.filter((g) => groups.includes(g.id)).flatMap((g) => g.cats));
   const keys = items().filter((i) => tierOf(i.category) === "content" && cats.has(i.category)).map((i) => i.key);
   if (f.groupsNotSure && presentCats().has("external")) keys.push(...items().filter((i) => i.category === "external").map((i) => i.key));
   if (f.setup === "yes") keys.push(...items().filter((i) => tierOf(i.category) === "setup").map((i) => i.key));
   if (f.prefs === "yes") keys.push(...items().filter((i) => tierOf(i.category) === "preferences").map((i) => i.key));
+  if (f.includeThumbnails) keys.push(...items().filter((i) => i.category === "thumbnails").map((i) => i.key));
   return keys;
 }
 
@@ -256,7 +259,7 @@ function stepChoose(view: HTMLElement): void {
     }
     if (riskyTiers().includes("preferences")) {
       if (prefsAllowed()) {
-        view.append(radioQuestion(`Copy “${src}”'s ProPresenter app preferences?`, "Overwrites this Mac's ProPresenter settings (folder locations, network, sync and more).", [
+        view.append(radioQuestion(`Copy “${src}”'s ProPresenter app preferences?`, "Overwrites this computer's ProPresenter settings (network, sync and more). It keeps its own passwords, show-folder location and identity.", [
           { id: "yes", title: "Yes, make them identical" },
           { id: "no", title: "No" },
           { id: "notSure", title: "Not sure", detail: "Keep this computer's preferences.", safe: true },
@@ -283,7 +286,19 @@ function stepChoose(view: HTMLElement): void {
       view.append(box);
     }
   }
+  if (f.mode !== "advanced") thumbnailsChoice(view);
   view.append(chooseFooter());
+}
+
+/** Thumbnail previews can travel inside the workspace library or on their
+ * own; either way they only come in when asked for. */
+function thumbnailsChoice(view: HTMLElement): void {
+  const cats = presentCats();
+  if (!cats.has("thumbnails") && !cats.has("workspace")) return;
+  view.append(h("div", { class: "question" },
+    h("h3", {}, "Thumbnail previews"),
+    h("p", { class: "help" }, "If the archive has preview images, they're left out unless you want them: ProPresenter makes them again by itself, it just takes a little while the first time."),
+    toggle("Bring thumbnail previews too", f.includeThumbnails, (on) => { f.includeThumbnails = on; f.plan = null; draw(); })));
 }
 
 function chooseFooter(): HTMLElement {
@@ -341,6 +356,7 @@ function planArgs(): PlanArgs {
     defaultPolicy: defaultPolicy(),
     policies: f.mode === "basic" ? {} : f.policies,
     includeProgramFiles: false,
+    includeThumbnails: f.includeThumbnails,
     placements,
     chosenFolder: f.chosenFolder,
     extraBackupFolder: wantsBackup() ? f.backupFolder : null,

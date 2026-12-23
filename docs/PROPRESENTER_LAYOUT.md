@@ -36,7 +36,7 @@ Two reports, captured with `tools/roadie-layout-capture.*`:
 | `Helpers/` | ProPresenter's own program files (helper apps, libraries, shaders, NDI) | Mac | **Never offered** |
 | `ResiStreamingEngine/Cache` | Streaming cache | Mac | **Never offered** |
 | `RVBibles/v2` | Bibles (Mac) | Mac (empty) | **Never offered**: Bibles are licensed per computer (Readiness lists them) |
-| `Preferences/*.proPref`, `Settings.db`, `PathSettings.proPaths` | App preferences (Windows) | Windows | **ProPresenter preferences** tier (opt-in, Windows to Windows only). `NetworkPreferences.proPref` and `CommunicationsPreferences.proPref` stay behind |
+| `Preferences/*.proPref`, `Settings.db`, `PathSettings.proPaths` | App preferences (Windows) | Windows | **ProPresenter preferences** tier (opt-in, Windows to Windows only). `NetworkPreferences`, `CommunicationsPreferences`, `ServicesPreferences`, `DisplayPreferences` and `PathSettings.proPaths` stay behind |
 | `settings.toml`, `media-manager.toml`, `CCLIData.json` | Small settings files | Both | Other ProPresenter files |
 
 ¹ macOS: `~/Library/Application Support/RenewedVision/ProPresenter`. Windows: `RenewedVision\ProPresenter` under Roaming AppData.
@@ -62,9 +62,9 @@ Elsewhere on Windows: `%ProgramData%\RenewedVision\ProPresenter\Bibles` holds Bi
 - `userWorkspaces`: one entry per classic workspace, `{"isActive", "name", "url", "minimumRequiredProPresenterVersion"}`. On the church Mac it's one active workspace, `ProPresenter`, whose `url` is a `file://` URL to `UserWorkspaces/ProPresenter/` in the usual place, needing ProPresenter 22.0.0 or later (older versions can't open it; Roadie warns about any ProPresenter version difference).
 - `searchPaths`: no paths, only 12 `{"typeID", "isEnabled"}` switches (apparently which kinds of sources ProPresenter's search covers).
 
-The capture script decodes them and records the field names, the number of entries and where each path points (a category, never the path). Roadie uses the usual folders; a report showing a workspace somewhere else would be the cue to follow these settings.
+The capture script decodes them and records the field names, the number of entries and where each path points (a category, never the path). These settings say where *this* computer keeps its show, so each computer keeps its own: they're removed from exported preferences, and on import the receiving Mac keeps its values (Windows: `PathSettings.proPaths` never leaves the PC). Roadie itself uses the usual folders, or the ones given with `--docs-dir`/`--support-dir`.
 
-**Windows preferences** (`Preferences/`, all small, apparently plain text): `AdvancedPreferences`, `AppPreferences`, `Bible`, `CommunicationsPreferences`, `DisplayPreferences`, `EditorPreferences`, `GeneralPreferences`, `ImportPreferences`, `LayoutPreferences`, `MessagesPreferences`, `NetworkPreferences`, `ServicesPreferences`, `Telestrator` (`.proPref`) and `Settings.db` (SQLite). `NetworkPreferences`, `CommunicationsPreferences`, `ServicesPreferences` (likely sign-ins such as Planning Center) and `DisplayPreferences` (screen setup) stay on the source PC.
+**Windows preferences** (`Preferences/`, all small, apparently plain text): `AdvancedPreferences`, `AppPreferences`, `Bible`, `CommunicationsPreferences`, `DisplayPreferences`, `EditorPreferences`, `GeneralPreferences`, `ImportPreferences`, `LayoutPreferences`, `MessagesPreferences`, `NetworkPreferences`, `ServicesPreferences`, `Telestrator` (`.proPref`) and `Settings.db` (SQLite). `NetworkPreferences`, `CommunicationsPreferences`, `ServicesPreferences` (likely sign-ins such as Planning Center) and `DisplayPreferences` (screen setup) stay on the source PC, and so does `PathSettings.proPaths` (where this PC keeps its show). **Clear & replace** leaves the receiving PC's copies alone.
 
 **Windows workspace media** lives in `Workspaces/<id>/Media/` with `Assets`, `APlay`, `Downloads`, `Import`, `Imported` and `ProContent` subfolders. Even a fresh install has 102 thumbnails (15 MB).
 
@@ -91,7 +91,7 @@ The capture script decodes them and records the field names, the number of entri
 **Containers Roadie never splits:** `Libraries`, `Playlists`, `Themes`, `Media`, `Presets`, the Workspace library and thumbnail folders.
 **Category rules** live in `RULES` in `crates/roadie-core/src/scan.rs`; inside a classic workspace the same rules apply below `UserWorkspaces/<name>/`.
 
-**Screen/output tier:** a `Workspace` folder (older versions' screen setup, not ProPresenter 22's `Workspaces`), and any `Screen*`, `Output*`, `Display*`, `Look*`, `Stage*`, `Audio*`, `*Device*` item. A folder holding a mix (for example `Configuration/`) is split, so `Configuration/Props` stays show content and `Configuration/Workspace` is treated as setup.
+**Screen/output tier:** a `Workspace` folder (older versions' screen setup, not ProPresenter 22's `Workspaces`), and any `Screen*`, `Output*`, `Display*`, `Look*`, `Stage*`, `Audio*`, `*Device*` item. A folder holding known parts (for example `Configuration/`) is opened up, so `Configuration/Props` stays show content, `Configuration/Calendar` is its own choice and `Configuration/Workspace` is treated as setup.
 
 ## How media is referenced
 
@@ -148,9 +148,9 @@ Unit tests check the Rust implementation byte-for-byte against a reference imple
 | Priority | Item | Status |
 |---|---|---|
 | 1 | Collect layout reports from current ProPresenter builds (Macs and Windows PCs) | **Two in (22.0.1 Mac, 22.1 Windows); more welcome**, especially a Mac with a local workspace database and a Windows PC with a real show |
-| 2 | Confirm the `Configuration/*` file names and formats per build, and tune `RULES` in `scan.rs` | Waiting on reports (the church Mac's 14 files have no extensions) |
+| 2 | Confirm the `Configuration/*` file names and formats per build, and tune `RULES` in `scan.rs` | **Done for 22.0.1 (Mac)**: all 14 files are mapped; other builds welcome |
 | 2a | Learn whether ProPresenter converts a classic workspace into a workspace database (or back) when one is imported | Open: Roadie warns for now |
-| 2b | Follow ProPresenter's show-folder settings (`applicationShowDirectory`, `userWorkspaces`, `PathSettings.proPaths`) when they point somewhere unusual | The capture scripts now record *where* they point; Roadie uses the usual folders until reports show otherwise |
+| 2b | Follow ProPresenter's show-folder settings (`applicationShowDirectory`, `userWorkspaces`, `PathSettings.proPaths`) when they point somewhere unusual | Each computer keeps its own (never transferred); the capture scripts record *where* they point, and `--docs-dir`/`--support-dir` cover unusual folders |
 | 3 | Use the protobuf walker for *finding* links too (not only rewriting), reading the root enum directly | Planned |
 | 4 | Read LevelDB workspace data (including Snappy blocks) for mask/workspace media | **Done (experimental)** |
 | 5 | Optional relinking for "folder I choose" or different-user imports (opt-in, round-trip verified, restore point) | **Done (experimental)** |
@@ -169,7 +169,7 @@ Windows locations Roadie 1.0 uses, confirmed on a fresh ProPresenter 22.1 instal
 |---|---|---|
 | Show data (ProPresenter 22: workspaces) | `RenewedVision\ProPresenter` under Roaming AppData | Known Folder `RoamingAppData` |
 | Data from older versions (libraries, playlists, themes, media, configuration) | `Documents\ProPresenter`, wherever Windows' Documents known folder points (it may be redirected to another drive or into OneDrive) | Known Folder `Documents` |
-| Preferences | `RenewedVision\ProPresenter\Preferences` (`.proPref` files, `Settings.db`) and `PathSettings.proPaths` | Preferences tier: Windows to Windows only; network and communications files stay behind |
+| Preferences | `RenewedVision\ProPresenter\Preferences` (`.proPref` files, `Settings.db`) and `PathSettings.proPaths` | Preferences tier: Windows to Windows only; network, communications, services, display and `PathSettings.proPaths` stay behind |
 | Bibles | `%ProgramData%\RenewedVision\ProPresenter\Bibles` | Listed by Readiness, never copied (licensed per computer) |
 | Logs, crash reports, analytics | `%LOCALAPPDATA%\RenewedVision\ProPresenter` | Never captured |
 | Registration | `%ProgramData%\RenewedVision\ProPresenter\Registration` | Never offered, copied, opened or written |

@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : disclaimer.ts
-// Project     : Roadie for ProPresenter
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : The "use at your own risk" disclaimer: the first-launch
 //               window that must be accepted before anything else, the
 //               read-only copy (Settings ▸ About, and the "Details" links),

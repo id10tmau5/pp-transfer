@@ -226,11 +226,14 @@ pub struct ReferenceScanner<'a> {
     pub home: PathBuf,
     /// Experimental: also look inside gzip, zip and LevelDB files.
     pub expand_compressed: bool,
+    /// Each link is looked up once per scan (the same link appears in many
+    /// files, and on Windows an offline network drive can stall a lookup).
+    resolved: std::cell::RefCell<HashMap<String, Option<String>>>,
 }
 
 impl<'a> ReferenceScanner<'a> {
     pub fn new(locations: &'a Locations) -> Self {
-        ReferenceScanner { locations, home: locations.home.clone(), expand_compressed: false }
+        ReferenceScanner { locations, home: locations.home.clone(), expand_compressed: false, resolved: Default::default() }
     }
 
     /// Scans; every reference is documented (missing ones too).
@@ -238,7 +241,7 @@ impl<'a> ReferenceScanner<'a> {
         let mut files: Vec<(PathBuf, String)> = Vec::new();
         for (root, base) in [(Root::Docs, &self.locations.docs), (Root::Support, &self.locations.support)] {
             for f in scan::walk(base).files {
-                if f.relative.starts_with("Media/") || f.size > decoders::MAX_INPUT as u64 {
+                if in_media_folder(&f.relative) || f.size > decoders::MAX_INPUT as u64 {
                     continue;
                 }
                 let ext = f.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -255,7 +258,13 @@ impl<'a> ReferenceScanner<'a> {
             progress.advance(1, label);
             for buf in decoders::buffers(path, self.expand_compressed) {
                 for cand in candidates(&buf) {
-                    if let Some(resolved) = self.resolve(&cand) {
+                    let cached = self.resolved.borrow().get(&cand).cloned();
+                    let resolved = cached.unwrap_or_else(|| {
+                        let r = self.resolve(&cand);
+                        self.resolved.borrow_mut().insert(cand.clone(), r.clone());
+                        r
+                    });
+                    if let Some(resolved) = resolved {
                         let list = referenced_by.entry(resolved).or_default();
                         if list.len() < 20 && !list.contains(label) {
                             list.push(label.clone());
@@ -365,6 +374,18 @@ impl<'a> ReferenceScanner<'a> {
                 return Some((tag, None, rel));
             }
         }
+        // A network share is recorded like another drive, named
+        // "<share> on <server>" (archive paths can't hold backslashes).
+        if let Some(unc) = platform::unc_share(&path.to_string_lossy()) {
+            let mut sp = unc.trim_start_matches('\\').split('\\');
+            let (server, share) = (sp.next()?, sp.next()?);
+            let name = format!("{share} on {server}");
+            let rest = path.to_string_lossy()[unc.len()..].trim_start_matches(['\\', '/']).replace('\\', "/");
+            if paths::validate_component(&name).is_err() || rest.is_empty() {
+                return None;
+            }
+            return Some((ExternalRootTag::Volume, Some(name), rest));
+        }
         if let Some((name, root)) = platform::volume_of(path) {
             let rel = paths::relative_path(path, &root)?;
             if paths::validate_component(&name).is_err() {
@@ -383,18 +404,27 @@ impl<'a> ReferenceScanner<'a> {
     }
 }
 
+/// A file in a media folder (top-level `Media`, or a workspace's own
+/// `Media`): media holds no links to other files, so scans skip it.
+pub fn in_media_folder(relative: &str) -> bool {
+    let p: Vec<&str> = relative.split('/').collect();
+    let ws = |c: &str| c.eq_ignore_ascii_case(scan::WORKSPACE_DATABASES) || c.eq_ignore_ascii_case(scan::CLASSIC_WORKSPACES);
+    (p.len() > 1 && p[0].eq_ignore_ascii_case("Media")) || (p.len() > 3 && ws(p[0]) && p[2].eq_ignore_ascii_case("Media"))
+}
+
 /// Percent-decodes a URL path.
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        // Bytes, not string slices: a '%' next to damaged text must never
+        // split a character (that would panic).
+        if b[i] == b'%' && i + 2 < b.len() && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit() {
+            let hex = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
+            out.push(hex(b[i + 1]) * 16 + hex(b[i + 2]));
+            i += 3;
+            continue;
         }
         out.push(b[i]);
         i += 1;
@@ -407,6 +437,19 @@ pub fn file_url_to_path(url: &str) -> Option<String> {
     let rest = url.strip_prefix("file://")?;
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
     let decoded = percent_decode(rest);
+    // A network share: file://server/share/x or file:////server/share/x.
+    if Platform::current() == Platform::Windows {
+        let host = if let Some(r) = decoded.strip_prefix("//") {
+            Some(r)
+        } else if !decoded.starts_with('/') {
+            Some(decoded.as_str())
+        } else {
+            None
+        };
+        if let Some(h) = host.filter(|h| h.contains('/') && !h.starts_with('/')) {
+            return Some(format!(r"\\{}", h.replace('/', "\\")));
+        }
+    }
     if !decoded.starts_with('/') {
         return None;
     }
@@ -456,7 +499,13 @@ pub fn candidates(data: &[u8]) -> Vec<String> {
             && rest[1] == b':'
             && rest[2] == b'\\'
             && (i == 0 || stop(data[i - 1]) || data[i - 1] == b' ');
-        if url || raw_unix || raw_win {
+        // \\server\share\... (network share)
+        let raw_unc = rest.len() > 4
+            && rest[0] == b'\\'
+            && rest[1] == b'\\'
+            && rest[2].is_ascii_alphanumeric()
+            && (i == 0 || stop(data[i - 1]) || data[i - 1] == b' ');
+        if url || raw_unix || raw_win || raw_unc {
             let mut j = i;
             while j < n && !stop(data[j]) && j - i < 2048 {
                 j += 1;
@@ -550,9 +599,19 @@ impl ExternalMapper<'_> {
             }
             _ => {
                 let base = tag_folder(tag, &self.options.home)?;
-                // Never into hidden folders or ~/Library.
+                // Never into a hidden folder (at any depth), and never into a
+                // home folder's ~/Library or AppData, where startup items,
+                // settings and programs live.
                 let rest = &comps[1..];
-                if rest.first().is_some_and(|c| c.starts_with('.') || c.eq_ignore_ascii_case("Library")) && tag == ExternalRootTag::Home {
+                let folders = &rest[..rest.len().saturating_sub(1)];
+                if folders.iter().any(|c| c.starts_with('.')) {
+                    return None;
+                }
+                if tag == ExternalRootTag::Home
+                    && rest
+                        .first()
+                        .is_some_and(|c| c.starts_with('.') || c.eq_ignore_ascii_case("Library") || c.eq_ignore_ascii_case("AppData"))
+                {
                     return None;
                 }
                 Some((base, 1))
@@ -657,6 +716,48 @@ pub fn report(refs: &[ExternalReference]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_folders_are_recognized_at_every_workspace_level() {
+        assert!(in_media_folder("Media/Assets/a.mov"));
+        assert!(in_media_folder("UserWorkspaces/ProPresenter/Media/Assets/a.mts"));
+        assert!(in_media_folder("Workspaces/1744/Media/Assets/a.pptx"));
+        assert!(!in_media_folder("UserWorkspaces/ProPresenter/Libraries/Media/Song.pro"), "a library folder named Media is still read");
+        assert!(!in_media_folder("Libraries/Song.pro"));
+    }
+
+    #[test]
+    fn network_share_paths_are_found() {
+        let data = b"\x00\\\\NAS\\Shows\\Loops\\a.mov\x00 C:\\Users\\x\\b.mov\x00";
+        let c = candidates(data);
+        assert!(c.iter().any(|p| p == r"\\NAS\Shows\Loops\a.mov"), "{c:?}");
+        if Platform::current() == Platform::Windows {
+            assert_eq!(file_url_to_path("file://NAS/Shows/a%20b.mov").as_deref(), Some(r"\\NAS\Shows\a b.mov"));
+            assert_eq!(file_url_to_path("file:////NAS/Shows/a.mov").as_deref(), Some(r"\\NAS\Shows\a.mov"));
+        } else {
+            assert_eq!(file_url_to_path("file://NAS/Shows/a.mov"), None);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn network_share_links_are_recorded_like_another_drive() {
+        let loc = crate::platform::default_locations();
+        let r = ReferenceScanner::new(&loc).classify(r"\\NAS\Shows\Loops\a.mov", vec![]).expect("classified");
+        assert_eq!(r.root_tag, ExternalRootTag::Volume);
+        assert_eq!(r.volume_name.as_deref(), Some("Shows on NAS"));
+        assert_eq!(r.relative_path, "Loops/a.mov");
+    }
+
+    #[test]
+    fn damaged_link_text_never_panics() {
+        let noisy = String::from_utf8_lossy(b"file:///Users/x/%a\xff.mov").into_owned();
+        let _ = percent_decode(&noisy);
+        assert_eq!(percent_decode("My%20Loop.mov"), "My Loop.mov");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%e2%82%ac"), "\u{20ac}");
+        let _ = file_url_to_path(&noisy);
+    }
 
     #[test]
     fn urls_and_candidates() {

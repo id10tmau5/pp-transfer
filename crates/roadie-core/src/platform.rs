@@ -234,7 +234,10 @@ pub fn control_process(pid: u32, action: ProcessAction) -> bool {
 /// Runs a PowerShell snippet (Windows) and returns its stdout.
 pub fn powershell(script: &str) -> Option<String> {
     let ps = windows_system32().join("WindowsPowerShell").join("v1.0").join("powershell.exe");
-    run_tool(&ps.to_string_lossy(), &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+    // Windows PowerShell 5.1 writes redirected output in the console's
+    // code page; ask for UTF-8 so names like "Kopfhörer" survive.
+    let script = format!("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; {script}");
+    run_tool(&ps.to_string_lossy(), &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
         .ok()
         .filter(|o| o.status == 0)
         .map(|o| o.stdout)
@@ -395,6 +398,10 @@ pub fn volume_of(path: &Path) -> Option<(String, PathBuf)> {
 /// Plain name of the drive a path is on, for grouping: "Startup disk",
 /// "System drive (C:)", or a volume/drive label ("Show Media", "D:").
 pub fn drive_title(path: &Path) -> String {
+    // A network share (\\server\share\...): name it, never "System drive".
+    if let Some(share) = unc_share(&path.to_string_lossy()) {
+        return format!("Network share ({share})");
+    }
     if let Some((name, root)) = volume_of(path) {
         return match Platform::current() {
             Platform::Windows => {
@@ -415,6 +422,17 @@ pub fn drive_title(path: &Path) -> String {
         }
         _ => "Startup disk".into(),
     }
+}
+
+/// "\\server\share" for a Windows network path (not "\\?\" long paths).
+pub fn unc_share(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\")?;
+    if rest.starts_with(r"?\") || rest.starts_with(r".\") {
+        return None;
+    }
+    let mut parts = rest.split(['\\', '/']).filter(|p| !p.is_empty());
+    let (server, share) = (parts.next()?, parts.next()?);
+    Some(format!(r"\\{server}\{share}"))
 }
 
 /// Seconds since 1970 for a file time, if the system provides it.
@@ -508,6 +526,13 @@ pub fn file_owner(path: &Path) -> Option<String> {
 pub fn find_volume(name: &str) -> Option<PathBuf> {
     match Platform::current() {
         Platform::Windows => {
+            // A network share recorded as "<share> on <server>".
+            if let Some((share, server)) = name.rsplit_once(" on ") {
+                let p = PathBuf::from(format!(r"\\{server}\{share}"));
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
             for letter in b'D'..=b'Z' {
                 let root = PathBuf::from(format!("{}:\\", letter as char));
                 if !root.is_dir() {
@@ -588,6 +613,14 @@ pub fn system_prefixes() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_shares_are_named() {
+        assert_eq!(unc_share(r"\\NAS\Shows\Loops\a.mov").as_deref(), Some(r"\\NAS\Shows"));
+        assert_eq!(unc_share(r"\\?\C:\very\long"), None);
+        assert_eq!(unc_share(r"C:\Users"), None);
+        assert_eq!(unc_share(r"\\NAS"), None);
+    }
 
     #[test]
     fn reg_values() {

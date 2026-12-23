@@ -25,7 +25,8 @@ pub enum Root {
     Docs,
     /// ProPresenter's application-support / app-data folder.
     Support,
-    /// ProPresenter's preference files (macOS only for now).
+    /// ProPresenter's macOS preference files (Windows keeps its preferences
+    /// in the support folder, under `support/Preferences`).
     Prefs,
     /// Files outside ProPresenter's folders that the show uses.
     External,

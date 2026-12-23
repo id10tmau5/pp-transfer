@@ -75,7 +75,17 @@ impl Drop for ValidatedArchive {
 }
 
 /// Executable bit, "#!", Mach-O or Windows "MZ" header.
+/// Extensions that run when opened (scripts, shortcuts, installers, apps).
+pub const PROGRAM_EXTENSIONS: [&str; 24] = [
+    "exe", "com", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msi", "msp", "scr", "lnk", "url", "hta", "cpl",
+    "app", "command", "sh", "pkg", "dmg",
+];
+
 pub fn looks_like_program(path: &Path) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if PROGRAM_EXTENSIONS.contains(&ext.as_str()) {
+        return true;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -104,6 +114,38 @@ pub fn looks_like_plist(data: &[u8]) -> bool {
 }
 
 /// Checks one zip entry name; returns the cleaned name.
+/// A place an archive may name: never ProPresenter's own program, license
+/// or Bible folders, never a ProPresenter Cloud workspace, only ProPresenter's
+/// own preference files, and well-formed outside-file groups.
+/// `is_file`: a file entry (needs a name below its outside-file group).
+fn check_place(key: &ItemKey, is_file: bool) -> Result<()> {
+    let comps = key.components();
+    if crate::scan::is_never_offered(key.root, comps[0]) {
+        return Err(RoadieError::ForbiddenFileType(format!(
+            "{key} is in a place Roadie never writes to (ProPresenter's own program or license files)"
+        )));
+    }
+    if comps.iter().any(|c| c.to_ascii_lowercase().ends_with(".cloud")) {
+        return Err(RoadieError::ForbiddenFileType(format!("{key} belongs to a ProPresenter Cloud workspace, which Roadie never copies")));
+    }
+    match key.root {
+        Root::Prefs => {
+            if comps.len() != 1 || !Locations::is_propresenter_prefs_file(key.name()) {
+                return Err(RoadieError::ForbiddenFileType(format!("{} isn't a ProPresenter preferences file", key.name())));
+            }
+        }
+        Root::External => {
+            let ok = ExternalRootTag::parse(comps[0])
+                .is_some_and(|tag| comps.len() >= (if tag == ExternalRootTag::Volume { 2 } else { 1 }) + usize::from(is_file));
+            if !ok {
+                return Err(RoadieError::ArchiveInvalid(format!("Malformed outside-file entry {key}")));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn check_zip_name(name: &str) -> Result<String> {
     let bad = || RoadieError::UnsafePath(format!("zip entry {name:?}"));
     if name.is_empty() || name.starts_with('/') || name.contains('\\') || name.chars().any(|c| (c as u32) < 0x20) {
@@ -115,7 +157,8 @@ fn check_zip_name(name: &str) -> Result<String> {
     }
     let trimmed = name.trim_end_matches('/');
     for part in trimmed.split('/') {
-        if part.is_empty() || part == "." || part == ".." {
+        // A ':' anywhere would be a drive prefix or a stream name on Windows.
+        if part.is_empty() || part == "." || part == ".." || (cfg!(windows) && part.contains(':')) {
             return Err(bad());
         }
     }
@@ -283,31 +326,18 @@ pub fn validate_package(
         if manifest.item_containing(&key).is_none() {
             return Err(RoadieError::ArchiveInvalid(format!("File {path} isn't part of any listed item.")));
         }
-        let comps = key.components();
-        if crate::scan::is_never_offered(key.root, comps[0]) {
-            return Err(RoadieError::ForbiddenFileType(format!(
-                "{key} is in a place Roadie never writes to (ProPresenter's own program or license files)"
-            )));
-        }
-        if comps.iter().any(|c| c.to_ascii_lowercase().ends_with(".cloud")) {
-            return Err(RoadieError::ForbiddenFileType(format!(
-                "{key} belongs to a ProPresenter Cloud workspace, which Roadie never copies"
-            )));
-        }
-        match key.root {
-            Root::Prefs => {
-                if comps.len() != 1 || !Locations::is_propresenter_prefs_file(key.name()) {
-                    return Err(RoadieError::ForbiddenFileType(format!("{} isn't a ProPresenter preferences file", key.name())));
-                }
-            }
-            Root::External => {
-                let ok =
-                    ExternalRootTag::parse(comps[0]).is_some_and(|tag| comps.len() >= if tag == ExternalRootTag::Volume { 3 } else { 2 });
-                if !ok {
-                    return Err(RoadieError::ArchiveInvalid(format!("Malformed outside-file entry {key}")));
-                }
-            }
-            _ => {}
+        check_place(&key, true)?;
+    }
+    // Item names get the same checks as files: an item with no files must
+    // not be able to point an import (or Clear & replace) at a forbidden
+    // place. And each item's file count must match the checksum list.
+    for item in &manifest.items {
+        check_place(&item.key, false)?;
+        let count =
+            checksums.keys().filter(|p| ItemKey::parse(&p[archive::PAYLOAD.len() + 1..]).is_ok_and(|k| item.key.contains(&k))).count()
+                as u64;
+        if count != item.file_count {
+            return Err(RoadieError::ArchiveTampered);
         }
     }
     if checksums.len() as u64 != manifest.total_files {

@@ -246,7 +246,7 @@ export interface PlanGroup {
   placement: Placement | null;
 }
 export interface PlanView {
-  plan: { groups: PlanGroup[]; excludedProgramFiles: string[]; skippedNames: [string, string][] };
+  plan: { groups: PlanGroup[]; excludedProgramFiles: string[]; skippedNames: [string, string][]; thumbnailsLeftOut: number; keptPrivate: string[] };
   summaries: Record<string, string>;
   writeCount: number;
   writeBytes: number;
@@ -382,6 +382,7 @@ export interface PlanArgs {
   defaultPolicy: Policy;
   policies: Record<string, Policy>;
   includeProgramFiles: boolean;
+  includeThumbnails: boolean;
   placements: Record<string, Placement>;
   chosenFolder: string | null;
   extraBackupFolder: string | null;

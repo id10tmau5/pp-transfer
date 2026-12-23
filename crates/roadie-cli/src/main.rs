@@ -48,6 +48,31 @@ const VALUE_FLAGS: [&str; 15] = [
     "--only",
 ];
 
+/// Every on/off option. Anything else starting with "--" is refused, so a
+/// typo (--include-prefs) never silently changes what a run does.
+const SWITCHES: [&str; 20] = [
+    "--accept",
+    "--accept-disclaimer",
+    "--check",
+    "--check-license",
+    "--dry-run",
+    "--everything",
+    "--external",
+    "--help",
+    "--include-external",
+    "--include-fonts",
+    "--include-preferences",
+    "--include-program-files",
+    "--include-setup",
+    "--include-thumbnails",
+    "--json",
+    "--read-compressed",
+    "--update-links",
+    "--with-current",
+    "--yes",
+    "--zip",
+];
+
 /// Parsed command line.
 #[derive(Default)]
 struct Args {
@@ -70,11 +95,15 @@ impl Args {
                 a.values.entry(arg.into()).or_default().push(v.clone());
                 i += 2;
             } else if arg.starts_with("--") || arg == "-y" || arg == "-h" {
-                a.flags.insert(match arg {
-                    "-y" => "--yes".into(),
-                    "-h" => "--help".into(),
-                    _ => arg.into(),
-                });
+                let flag = match arg {
+                    "-y" => "--yes",
+                    "-h" => "--help",
+                    _ => arg,
+                };
+                if !SWITCHES.contains(&flag) {
+                    return Err(format!("Unknown option {arg} (see `roadie-pp help` for the full list)."));
+                }
+                a.flags.insert(flag.into());
                 i += 1;
             } else {
                 a.positional.push(arg.into());
@@ -133,7 +162,7 @@ USAGE
   roadie-pp inspect <archive> [--json]
   roadie-pp import  <archive> (--select <key>... | --category <cat>... | --everything)
                     --policy <replace|keep|clear|skip>
-                    [--include-setup] [--include-preferences]
+                    [--include-setup] [--include-preferences] [--include-thumbnails]
                     [--external-placement same|skip|<folder>] [--update-links]
                     [--backup-to <folder>] [--include-program-files] [--dry-run] [--yes]
   roadie-pp readiness [--json]
@@ -157,8 +186,12 @@ NOTES
   ProPresenter 22 keeps the show in support/UserWorkspaces/<name>/... (offered
   folder by folder) or in support/Workspaces (one item: the workspace list and
   local workspace databases). Thumbnail previews are only included with
-  --include-thumbnails or when selected. ProPresenter Cloud workspaces, its own
-  program files, Bibles and passwords are never copied.
+  --include-thumbnails or when selected, on export and again on import.
+  ProPresenter Cloud workspaces, its own program files, Bibles and passwords
+  are never copied. Preferences only move Mac to Mac or Windows to Windows, and
+  the receiving computer keeps its own show-folder location, identity and
+  passwords. Clear & replace never removes a cloud workspace or this computer's
+  own private settings.
   Files ProPresenter uses from outside its folders: `scan --external` lists them,
   `export --include-external` packs them (--everything also does), and on import
   select them with --category external plus --external-placement.
@@ -187,7 +220,8 @@ EXPERIMENTAL (off unless you pass the flag or turn it on in the app)
   --read-compressed  scans also look inside gzip, zip and LevelDB files
   --include-fonts    pack the font files the show uses (user-installed only)
   --update-links     on import, update links to outside files that land in a new place
-  --check-license    readiness also guesses whether ProPresenter is licensed
+  --check-license    readiness (and the notes an export writes) also guess whether
+                     ProPresenter is licensed
 
 GLOBAL
   --docs-dir <path> --support-dir <path>  override ProPresenter's folders
@@ -451,6 +485,8 @@ fn cmd_scan(e: &Engine, a: &Args) -> R<()> {
     println!("Data folder   : {}", e.locations.docs.display());
     println!("Support folder: {}", e.locations.support.display());
     println!();
+    // Widest key decides the column, so long workspace keys stay lined up.
+    let width = items.iter().map(|i| i.key.to_string().chars().count()).max().unwrap_or(0).max(20);
     for i in &items {
         let flag = if i.category.tier() != Tier::Content {
             '!'
@@ -459,7 +495,7 @@ fn cmd_scan(e: &Engine, a: &Args) -> R<()> {
         } else {
             ' '
         };
-        println!("{flag} {:<52} {:>10}  {}", i.key.to_string(), bytes(i.bytes), i.category.title());
+        println!("{flag} {:<width$} {:>10}  {}", i.key.to_string(), bytes(i.bytes), i.category.title());
     }
     println!("\n! = screen/output setup or app preferences (only with --include-setup / --include-preferences)");
     println!("~ = left out unless asked for (--include-thumbnails); ProPresenter rebuilds these");
@@ -628,7 +664,18 @@ fn cmd_inspect(e: &Engine, a: &Args) -> R<()> {
 fn cmd_import(e: &Engine, a: &Args) -> R<()> {
     let v = open_archive(e, a.pos(1))?;
     let available: Vec<(ItemKey, ItemCategory)> = v.manifest.items.iter().map(|i| (i.key.clone(), i.category)).collect();
-    let keys = selection(a, &available)?;
+    let mut keys = selection(a, &available)?;
+    // --everything from another kind of computer: preferences can't come
+    // along (they only work Mac to Mac or Windows to Windows), so they're
+    // left out with a note, the way the app does. Asked for by name, the
+    // plan still refuses them with the reason.
+    if a.has("--everything") && v.manifest.source.platform != roadie_core::model::Platform::current() {
+        let before = keys.len();
+        keys.retain(|k| v.manifest.item_containing(k).is_none_or(|i| i.category != ItemCategory::Preferences));
+        if keys.len() != before {
+            eprintln!("Note: app preferences are left out: they only move between computers of the same kind.");
+        }
+    }
     if keys.is_empty() {
         return Err(nothing_selected());
     }
@@ -641,6 +688,7 @@ fn cmd_import(e: &Engine, a: &Args) -> R<()> {
     };
     let mut opts = PlanOptions::new(policy, e.locations.home.clone());
     opts.include_program_files = a.has("--include-program-files");
+    opts.include_thumbnails = a.has("--include-thumbnails");
     let groups: Vec<String> = keys
         .iter()
         .filter_map(|k| v.manifest.item_containing(k))
@@ -1072,5 +1120,30 @@ fn main() -> ExitCode {
             eprintln!("Error: {m}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every option the code checks is known, so it can't be refused.
+    #[test]
+    fn every_option_the_code_reads_is_known() {
+        let src = include_str!("main.rs");
+        for (needle, list) in [("a.has(\"", &SWITCHES[..]), ("a.one(\"", &VALUE_FLAGS[..]), ("a.all(\"", &VALUE_FLAGS[..])] {
+            for part in src.split(needle).skip(1) {
+                let name = part.split('"').next().unwrap();
+                assert!(list.contains(&name), "{name} is read but not listed");
+            }
+        }
+    }
+
+    #[test]
+    fn typos_and_removed_options_are_refused() {
+        let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(Args::parse(&argv(&["export", "--include-prefs"])).is_err());
+        assert!(Args::parse(&argv(&["export", "--shared-dir", "/x"])).is_err());
+        assert!(Args::parse(&argv(&["export", "--everything", "-y", "--to", "/x"])).is_ok());
     }
 }

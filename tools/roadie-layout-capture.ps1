@@ -1,11 +1,11 @@
 #!/usr/bin/env pwsh
 # =============================================================================
 # Name:        roadie-layout-capture.ps1
+# Project:     Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 # Description: Read-only, privacy-safe snapshot of how ProPresenter lays out
-#              its files on this Windows PC. The report helps "Roadie for
-#              ProPresenter" learn real-world folder layouts for Windows
-#              support. Nothing on the PC is changed. The result is a single
-#              .zip on the Desktop.
+#              its files on this Windows PC. The report helps Roadie learn
+#              real-world folder layouts. Nothing on the PC is changed. The
+#              result is a single .zip on the Desktop.
 # Author:      Rocky Cooper (id10tmau5)
 # Version:     1.0.0
 # Created:     2026-12-20
@@ -33,8 +33,10 @@
 #
 # What is NOT captured:
 #   - No presentation text, lyrics, notes, media or file contents
-#   - No user-named folders/files by default (they become tokens like dir-007);
-#     pass -Names to include real folder names if you are comfortable with it
+#   - No user-named folders/files by default: everything inside a workspace
+#     (presentations, playlists, libraries, media) and any other user-made
+#     name becomes a token like dir-007, and audio devices are numbered.
+#     Pass -Names to include real names if you are comfortable with it
 #   - No serial numbers, license values, account names or passwords
 # =============================================================================
 
@@ -131,11 +133,13 @@ function Get-Files([string]$Root) {
     $stack.Push($Root)
     while ($stack.Count -gt 0) {
         $dir = $stack.Pop()
-        try { $entries = [System.IO.Directory]::GetFileSystemEntries($dir) } catch { continue }
-        foreach ($entry in $entries) {
-            try { $info = Get-Item -LiteralPath $entry -Force -ErrorAction Stop } catch { continue }
+        # One listing per folder (hidden files included); much faster than
+        # asking for each entry separately.
+        try { $infos = @((New-Object System.IO.DirectoryInfo($dir)).EnumerateFileSystemInfos()) } catch { continue }
+        foreach ($info in $infos) {
+            $entry = $info.FullName
             $isLink = ($info.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0
-            if ($info.PSIsContainer) {
+            if ($info -is [System.IO.DirectoryInfo]) {
                 if (-not $isLink) { $stack.Push($entry) }
                 $results.Add([pscustomobject]@{ Kind = 'D'; Rel = $entry.Substring($Root.Length).TrimStart('\'); Size = 0; Full = $entry; Attr = $info.Attributes })
             } else {
@@ -152,7 +156,10 @@ function Get-Files([string]$Root) {
 $script:Tokens = @{}
 $script:TokenCount = @{}
 function Get-SafeName([string]$Name, [string]$Parent, [bool]$Keep) {
-    if ($Names -or $Keep) {
+    # Inside a workspace (UserWorkspaces\<name>\..., Workspaces\<id>\...)
+    # live presentation, playlist and library names: only shown with -Names.
+    $inWorkspace = $Parent -match '\\(UserWorkspaces|Workspaces)(\\|$)'
+    if ($Names -or ($Keep -and -not $inWorkspace)) {
         if ($Name -match '^[A-Za-z0-9._ -]{1,60}$') { return $Name }
     }
     if ($Structural -contains $Name.ToLower()) { return $Name }
@@ -243,7 +250,10 @@ function Write-Fingerprints($Files, [string]$Prefix) {
         if (Test-MediaExt ([System.IO.Path]::GetExtension($name))) { continue }
         $n += 1
         if ($n -gt 400) { break }
-        if ($Names -or $name -match '^[A-Za-z0-9._-]{1,40}$') { $shown = $name }
+        # Inside a workspace only ProPresenter's own files keep their names.
+        $userNamed = ($f.Rel -match '(^|\\)(UserWorkspaces|Workspaces)\\') -and
+            ($f.Rel -notmatch '\\UserWorkspaces\\[^\\]+\\Configuration\\|\\Workspaces\\[^\\]+\\(DocumentStore|MediaStore)\\|\\Workspaces\\registry')
+        if ($Names -or ((-not $userNamed) -and $name -match '^[A-Za-z0-9._-]{1,40}$')) { $shown = $name }
         else { $shown = 'file-' + (Get-ShortHash $f.Rel) + [System.IO.Path]::GetExtension($name) }
         $lines.Add(('| {0} | {1} | {2} |' -f $shown, $f.Size, (Get-Magic $f.Full)))
     }
@@ -282,6 +292,11 @@ function Write-LinkRoots($FileSets) {
     # Never assume C: or \Users: compare against this PC's real folders,
     # wherever Windows has put them (any partition or drive letter).
     $known = Get-KnownFolders
+    # ProPresenter Cloud workspaces (a *.cloud marker): skipped when looking
+    # for links (large databases that sync on their own).
+    $script:CloudWorkspaces = @(Get-ChildItem -LiteralPath (Join-Path $Roaming 'ProPresenter\Workspaces') -Directory -ErrorAction SilentlyContinue |
+        Where-Object { @(Get-ChildItem -LiteralPath $_.FullName -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*.cloud' }).Count -gt 0 } |
+        ForEach-Object { $_.FullName.TrimEnd('\') + '\' })
     $knownOrder = @($known.Keys | Where-Object { $_ -ne 'User profile' } | Sort-Object { $known[$_].Length } -Descending)
     $userProfile = $env:USERPROFILE.TrimEnd('\')
     if ($known.Contains('User profile')) { $userProfile = $known['User profile'] }
@@ -295,6 +310,7 @@ function Write-LinkRoots($FileSets) {
     foreach ($set in $FileSets) {
         foreach ($f in ($set | Where-Object { $null -ne $_ -and $_.Kind -eq 'F' })) {
             if ($f.Rel -like 'Media\*' -or $f.Rel -match '(^|\\)(Media|Thumbnails)\\') { continue }
+            if ($script:CloudWorkspaces | Where-Object { $f.Full.StartsWith($_, [System.StringComparison]::OrdinalIgnoreCase) }) { continue }
             if (Test-MediaExt ([System.IO.Path]::GetExtension($f.Rel))) { continue }
             if ($f.Size -gt $MaxScanBytes) { continue }
             try { $text = $latin1.GetString([System.IO.File]::ReadAllBytes($f.Full)) } catch { continue }
@@ -584,7 +600,13 @@ try {
     }
 } catch { $r.Add('- (screen list unavailable)') }
 Add-Section 'Audio devices'
-foreach ($snd in (Get-CimInstance Win32_SoundDevice -ErrorAction SilentlyContinue)) { $r.Add(('- {0} ({1})' -f $snd.Name, $snd.Status)) }
+# Device names can be personal ("Rocky's AirPods"): numbered unless -Names.
+$i = 0
+foreach ($snd in @(Get-CimInstance Win32_SoundDevice -ErrorAction SilentlyContinue)) {
+    $i += 1
+    $shownName = $(if ($Names) { $snd.Name } else { 'Device ' + $i })
+    $r.Add(('- {0} ({1})' -f $shownName, $snd.Status))
+}
 Add-Section 'NDI / integrations present'
 $pf = Resolve-Folder 'ProgramFiles' $env:ProgramFiles
 $pf86 = Resolve-Folder 'ProgramFilesX86' ${env:ProgramFiles(x86)}

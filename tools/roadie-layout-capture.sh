@@ -1,10 +1,12 @@
 #!/bin/bash
 # =============================================================================
 # Name:        roadie-layout-capture.sh
+# Project:     Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 # Description: Read-only, privacy-safe snapshot of how ProPresenter (7 and
-#              later, including 22's workspaces) lays out its files on this Mac. The report helps "Roadie for
-#              ProPresenter" learn real-world folder layouts. Nothing on the
-#              Mac is changed. The result is a single .zip on the Desktop.
+#              later, including 22's workspaces) lays out its files on this
+#              Mac. The report helps Roadie learn real-world folder layouts.
+#              Nothing on the Mac is changed. The result is a single .zip on
+#              the Desktop.
 # Author:      Rocky Cooper (id10tmau5)
 # Version:     1.0.0
 # Created:     2026-12-20
@@ -25,8 +27,11 @@
 #
 # What is NOT captured:
 #   - No presentation text, lyrics, notes, media or file contents
-#   - No user-named folders/files by default (they become tokens like dir-007);
-#     pass --names to include real folder names if you are comfortable with it
+#   - No user-named folders/files by default: everything inside a workspace
+#     (presentations, playlists, libraries, media) and any other user-made
+#     name becomes a token like dir-007, audio devices are numbered, and home
+#     paths in the error log are hidden. Pass --names to include real names
+#     if you are comfortable with it
 #   - No serial numbers, license values, account names or passwords
 # =============================================================================
 
@@ -160,18 +165,23 @@ magic_of() {
 # is_media_ext: true when an extension is a media/font type we never inspect
 # -----------------------------------------------------------------------------
 is_media_ext() {
-    case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+    # Case-insensitive without starting a process per file.
+    local rc=1 restore=0
+    shopt -q nocasematch || { shopt -s nocasematch; restore=1; }
+    case "$1" in
         mov|mp4|m4v|avi|mkv|mpg|mpeg|webm|mxf|hevc|mp3|m4a|wav|aif|aiff|aac|flac|ogg|\
         jpg|jpeg|png|gif|tif|tiff|heic|bmp|psd|webp|svg|ttf|otf|ttc|dfont|woff|woff2)
-            return 0 ;;
+            rc=0 ;;
     esac
-    return 1
+    [ "$restore" -eq 1 ] && shopt -u nocasematch
+    return "$rc"
 }
 
 # -----------------------------------------------------------------------------
 # tree_report: folder tree with counts, sizes and extension histograms
 #   $1 = root, $2 = label, $3 = names policy ("anon" or "keep")
 #   Real names are kept for structural/app-made names; others become tokens.
+#   "keep" keeps names outside workspaces only; --names shows everything.
 # -----------------------------------------------------------------------------
 tree_report() {
     local root="$1" label="$2" policy="$3"
@@ -179,8 +189,12 @@ tree_report() {
     { list_dirs "$root" | sed "s/^/D${TAB}/"
       list_files_with_sizes "$root" | sed "s/^/F${TAB}/"
     } | awk -F'\t' -v policy="$policy" -v showNames="$SHOW_NAMES" -v maxd="$MAX_DEPTH" -v label="$label" '
-    function safe(name, depth, parent,    lname) {
-        if (showNames == 1 || policy == "keep") {
+    function safe(name, depth, parent,    lname, inws) {
+        # Inside a workspace (UserWorkspaces/<name>/..., Workspaces/<id>/...)
+        # live presentation, playlist and library names: those are only
+        # shown with --names, even in a "keep" tree.
+        inws = (parent ~ /\/(UserWorkspaces|Workspaces)(\/|$)/)
+        if (showNames == 1 || (policy == "keep" && !inws)) {
             if (name ~ /^[A-Za-z0-9._ -]+$/ && length(name) <= 60) return name
         }
         lname = tolower(name)
@@ -237,7 +251,15 @@ fingerprint_report() {
         ext="${name##*.}"; [ "$ext" = "$name" ] && ext=""
         if is_media_ext "$ext"; then continue; fi
         n=$((n + 1))
-        if [ "$SHOW_NAMES" -eq 1 ] || printf '%s' "$name" | grep -Eq '^[A-Za-z0-9._-]{1,40}$'; then
+        # Inside a workspace only ProPresenter's own files keep their names
+        # (Configuration, the databases, the workspace list); presentations,
+        # playlists and media are user-named.
+        user_named=0
+        case "/$rel" in
+            */UserWorkspaces/*/Configuration/*|*/Workspaces/*/DocumentStore/*|*/Workspaces/*/MediaStore/*|*/Workspaces/registry*) ;;
+            */UserWorkspaces/*|*/Workspaces/*) user_named=1 ;;
+        esac
+        if [ "$SHOW_NAMES" -eq 1 ] || { [ "$user_named" -eq 0 ] && printf '%s' "$name" | grep -Eq '^[A-Za-z0-9._-]{1,40}$'; }; then
             shown="$name"
         else
             shown="file-$(short_hash "$rel")${ext:+.$ext}"
@@ -279,7 +301,7 @@ link_roots_report() {
     : > "$tmp"
     for root in "$DOCS" "$SUPPORT"; do
         [ -d "$root" ] || continue
-        list_files_with_sizes "$root" | grep -Ev "$APP_OWN" | while IFS="$TAB" read -r size rel; do
+        list_files_with_sizes "$root" | grep -Ev "$APP_OWN" | { if [ -n "$CLOUD_RE" ]; then grep -Ev "$CLOUD_RE"; else cat; fi; } | while IFS="$TAB" read -r size rel; do
             name="${rel##*/}"; ext="${name##*.}"
             is_media_ext "$ext" && continue
             case "/$rel" in */Media/*|*/Thumbnails/*) continue ;; esac
@@ -485,8 +507,9 @@ hardware_section() {
     system_profiler SPDisplaysDataType 2>/dev/null | grep -Ei 'chipset|resolution|refresh|main display|mirror|online|connection type|display type|ui looks|^ {8}[^ ].*:$' \
         | grep -Evi 'serial|vendor id|device id|product id' | sed 's/^ *//; s/^/- /'
     section "Audio devices"
+    # Device names can be personal ("Rocky's AirPods"): numbered unless --names.
     system_profiler SPAudioDataType 2>/dev/null | grep -E '^ {8}[^ ].*:$|Transport|Default (Output|Input) Device|Output Channels|Input Channels' \
-        | sed 's/^ *//; s/^/- /'
+        | awk -v show="$SHOW_NAMES" '/^ {8}[^ ].*:$/ { n++; if (show != 1) { print "- Device " n ":"; next } } { sub(/^ */, ""); print "- " $0 }'
     section "NDI / integrations present"
     local p
     for p in "/Library/NDI SDK for Apple" /Applications/NDI* "/Library/Application Support/NewTek" \
@@ -537,6 +560,17 @@ main() {
     # ProPresenter's own program files, caches and thumbnails: skipped when
     # sampling formats and links (they're not show data).
     APP_OWN="(^|${TAB}|/)(Helpers|ResiStreamingEngine|Thumbnails|Caches?|Logs)/"
+    # ProPresenter Cloud workspaces (a *.cloud marker): skipped when looking
+    # for links (their databases are large and sync on their own).
+    CLOUD_RE=""
+    for w in "$SUPPORT"/ProPresenter/Workspaces/*/; do
+        for m in "$w"*.cloud "$w".*cloud; do
+            [ -f "$m" ] || continue
+            id="$(basename "$w")"
+            CLOUD_RE="${CLOUD_RE:+$CLOUD_RE|}/Workspaces/$(printf '%s' "$id" | sed 's/[][\\.^$*+?(){}|]/\\&/g')/"
+            break
+        done
+    done
 
     echo "Roadie layout capture $SCRIPT_VERSION — read-only, nothing will be changed." >&2
     {
@@ -602,6 +636,11 @@ main() {
     rm -f "$WORK/.links"
     # Keep the report valid UTF-8 even if something odd slipped in.
     if iconv -f UTF-8 -t UTF-8 -c "$REPORT" > "$REPORT.tmp" 2>/dev/null; then mv "$REPORT.tmp" "$REPORT"; else rm -f "$REPORT.tmp"; fi
+    if [ -s "$WORK/capture-errors.txt" ] && [ "$SHOW_NAMES" -ne 1 ]; then
+        sed -E -e "s#$HOME#~#g" -e 's#/Users/[^/ :]+#/Users/<user>#g' \
+            -e 's#(UserWorkspaces|Workspaces)/[^:]*#\1/<...>#g' "$WORK/capture-errors.txt" > "$WORK/.err" \
+            && mv "$WORK/.err" "$WORK/capture-errors.txt"
+    fi
     [ -s "$WORK/capture-errors.txt" ] || rm -f "$WORK/capture-errors.txt"
 
     if [ "$MAKE_ZIP" -eq 1 ] && command -v ditto >/dev/null 2>&1; then

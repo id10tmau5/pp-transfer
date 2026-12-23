@@ -483,15 +483,27 @@ impl<'a> ReadinessChecker<'a> {
 
 /// Bible module names installed on this computer.
 pub fn installed_bibles(loc: &Locations) -> Vec<String> {
-    let mut out = BTreeSet::new();
-    let mut roots = vec![loc.support.clone(), loc.docs.clone()];
-    if Platform::current() == Platform::Windows {
-        if let Some(pd) = std::env::var_os("ProgramData") {
-            roots.push(PathBuf::from(pd).join("RenewedVision"));
-        }
+    let program_data = if Platform::current() == Platform::Windows {
+        std::env::var_os("ProgramData").map(|pd| PathBuf::from(pd).join("RenewedVision"))
+    } else {
+        None
+    };
+    // Where ProPresenter keeps Bibles (fast); everything only if none are there.
+    let mut known = vec![loc.support.join("RVBibles"), loc.support.join("Bibles"), loc.docs.join("Bibles")];
+    known.extend(program_data.iter().map(|p| p.join("ProPresenter").join("Bibles")));
+    let found = bibles_in(&known);
+    if !found.is_empty() {
+        return found;
     }
+    let mut everywhere = vec![loc.support.clone(), loc.docs.clone()];
+    everywhere.extend(program_data);
+    bibles_in(&everywhere)
+}
+
+fn bibles_in(roots: &[PathBuf]) -> Vec<String> {
+    let mut out = BTreeSet::new();
     for r in roots {
-        for f in scan::walk(&r).files {
+        for f in scan::walk(r).files {
             if f.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rvbible")) {
                 if let Some(stem) = f.path.file_stem() {
                     out.insert(stem.to_string_lossy().into_owned());

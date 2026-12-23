@@ -424,8 +424,13 @@ impl ChangeWriter<'_> {
 
     /// Empties a folder file by file (each saved into the restore point, so
     /// any single file can be put back later), then removes the folders
-    /// left empty. Returns how many files were saved.
+    /// left empty. Returns how many files were saved. Never touches a
+    /// ProPresenter Cloud workspace, a workspace's thumbnails, or this
+    /// computer's own private Windows preference files.
     pub fn clear_folder(&mut self, dir: &Path, cancel: &Cancel) -> Result<usize> {
+        if crate::scan::is_cloud_workspace(dir) {
+            return Err(RoadieError::UnsafePath(format!("{} is a ProPresenter Cloud workspace, which Roadie never clears", dir.display())));
+        }
         if file_kind(dir) != FileKind::Dir {
             if file_kind(dir) == FileKind::Missing {
                 return Ok(0);
@@ -433,7 +438,7 @@ impl ChangeWriter<'_> {
             self.displace(dir, Op::Removed, cancel)?;
             return Ok(1);
         }
-        let files = crate::scan::walk(dir).files;
+        let files: Vec<_> = crate::scan::walk(dir).files.into_iter().filter(|f| !is_private_pref(&f.path)).collect();
         for f in &files {
             cancel.check()?;
             self.displace(&f.path, Op::Removed, cancel)?;
@@ -495,8 +500,14 @@ impl ChangeWriter<'_> {
             return Err(RoadieError::ForbiddenFileType(format!("{domain} isn't a ProPresenter preferences domain on this computer")));
         }
         let (rel, saved) = self.rp.new_saved();
-        let existed = support::run_tool("/usr/bin/defaults", &["read", domain]).is_ok_and(|o| o.status == 0)
-            && support::run_tool("/usr/bin/defaults", &["export", domain, &saved.to_string_lossy()]).is_ok_and(|o| o.status == 0);
+        let existed = support::run_tool("/usr/bin/defaults", &["read", domain]).is_ok_and(|o| o.status == 0);
+        // Preferences that exist but can't be saved first: stop, rather than
+        // replace them without a way back (or without this Mac's own secrets).
+        if existed && !support::run_tool("/usr/bin/defaults", &["export", domain, &saved.to_string_lossy()]).is_ok_and(|o| o.status == 0) {
+            return Err(RoadieError::Io(format!(
+                "Couldn't save this Mac's current {domain} preferences before replacing them, so they were left unchanged."
+            )));
+        }
         let mut e = RestorePoint::entry(Op::Prefs, Path::new(domain));
         e.saved = existed.then_some(rel);
         e.domain = Some(domain.into());
@@ -550,8 +561,21 @@ impl ChangeWriter<'_> {
 pub const FONTS_KEY: &str = r"HKCU\Software\Microsoft\Windows NT\CurrentVersion\Fonts";
 
 /// A folder and every folder inside it (links are never followed).
+/// A Windows preference file this computer keeps for itself
+/// (Preferences/NetworkPreferences.proPref and friends).
+pub fn is_private_pref(path: &Path) -> bool {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else { return false };
+    if name.eq_ignore_ascii_case("PathSettings.proPaths") {
+        return true;
+    }
+    let in_prefs = path.parent().and_then(|p| p.file_name()).is_some_and(|n| n.eq_ignore_ascii_case("Preferences"));
+    in_prefs && crate::prefs::is_windows_private_file(&name)
+}
+
+/// Every folder under `dir` (itself included), never going into a
+/// ProPresenter Cloud workspace.
 fn collect_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
-    if file_kind(dir) != FileKind::Dir {
+    if file_kind(dir) != FileKind::Dir || crate::scan::is_cloud_workspace(dir) {
         return;
     }
     out.push(dir.to_path_buf());
@@ -662,6 +686,9 @@ pub fn revert_locked(
     undo.save_info()?;
     progress.begin(if reason == RestoreReason::Rollback { Phase::RollingBack } else { Phase::Restoring }, entries.len() as u64, 0);
     let mut problems = Vec::new();
+    // Entries that couldn't be put back stay "not undone", so the restore
+    // point ends up partly reverted and the undo can be tried again.
+    let mut failed: BTreeSet<u64> = BTreeSet::new();
     {
         let mut w = ChangeWriter { rp: &mut undo, log, progress: Some(progress) };
         for e in &entries {
@@ -699,7 +726,10 @@ pub fn revert_locked(
                                 w.record_wrote(&dest, sha)?;
                             }
                         }
-                        Err(err) => problems.push(format!("{}: {err}", dest.display())),
+                        Err(err) => {
+                            problems.push(format!("{}: {err}", dest.display()));
+                            failed.insert(e.seq);
+                        }
                     }
                 }
                 Op::Rmdir => {
@@ -714,9 +744,15 @@ pub fn revert_locked(
                         continue;
                     }
                     let (rel, saved) = w.rp.new_saved();
-                    let exists_now = support::run_tool("/usr/bin/defaults", &["read", domain]).is_ok_and(|o| o.status == 0)
-                        && support::run_tool("/usr/bin/defaults", &["export", domain, &saved.to_string_lossy()])
-                            .is_ok_and(|o| o.status == 0);
+                    let exists_now = support::run_tool("/usr/bin/defaults", &["read", domain]).is_ok_and(|o| o.status == 0);
+                    if exists_now
+                        && !support::run_tool("/usr/bin/defaults", &["export", domain, &saved.to_string_lossy()])
+                            .is_ok_and(|o| o.status == 0)
+                    {
+                        problems.push(format!("{domain}: couldn't save the current preferences first, so they were left as they are"));
+                        failed.insert(e.seq);
+                        continue;
+                    }
                     let mut p = RestorePoint::entry(Op::Prefs, Path::new(domain));
                     p.saved = exists_now.then_some(rel);
                     p.domain = Some(domain.clone());
@@ -748,7 +784,7 @@ pub fn revert_locked(
     progress.finish_phase();
     undo.set_status(RestoreStatus::Committed, None)?;
     undo.close()?;
-    target.info.reverted_seqs.extend(entries.iter().filter(|e| e.op.is_change()).map(|e| e.seq));
+    target.info.reverted_seqs.extend(entries.iter().filter(|e| e.op.is_change() && !failed.contains(&e.seq)).map(|e| e.seq));
     let all = target.entries()?;
     let left = all.iter().any(|e| e.op.is_change() && !target.info.reverted_seqs.contains(&e.seq));
     let status = if left {

@@ -706,6 +706,8 @@ struct PlanArgs {
     #[serde(default)]
     include_program_files: bool,
     #[serde(default)]
+    include_thumbnails: bool,
+    #[serde(default)]
     placements: HashMap<String, ExternalPlacement>,
     chosen_folder: Option<String>,
     extra_backup_folder: Option<String>,
@@ -735,6 +737,7 @@ async fn import_plan(state: State<'_, AppState>, args: PlanArgs, on_progress: Ch
         let mut o = PlanOptions::new(args.default_policy, e.locations.home.clone());
         o.policies = args.policies;
         o.include_program_files = args.include_program_files;
+        o.include_thumbnails = args.include_thumbnails;
         o.external.placements = args.placements;
         o.external.chosen_folder = args.chosen_folder.map(PathBuf::from);
         let plan = import::plan(&e, &archive, &selection, &o, &progress(on_progress, None), &cancel).map_err(err)?;

@@ -54,6 +54,7 @@ impl Engine {
         let mut e = Engine::new(locations, paths, settings, Arc::new(platform::propresenter_running));
         e.launch_prompt = Some(Arc::new(AlwaysCancel));
         e.require_disclaimer = true;
+        crate::export::clean_preference_copies(&e.paths.work());
         e
     }
 

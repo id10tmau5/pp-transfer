@@ -316,7 +316,11 @@ impl ProfileStore {
     }
 
     pub fn path_for(&self, p: &Profile) -> PathBuf {
-        self.folder.join(format!("{}-{}.{}", util::sanitized_file_name(&p.name), &p.id[..8], Profile::EXTENSION))
+        // The id comes from a file or the app: never trust its length or
+        // characters when building a file name from it.
+        let short: String = p.id.chars().filter(char::is_ascii_alphanumeric).take(8).collect();
+        let short = if short.is_empty() { "profile".to_string() } else { short };
+        self.folder.join(format!("{}-{}.{}", util::sanitized_file_name(&p.name), short, Profile::EXTENSION))
     }
 
     pub fn list(&self) -> Vec<Profile> {

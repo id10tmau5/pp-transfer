@@ -702,7 +702,10 @@ fn propresenter_22_on_windows_round_trips_without_secrets() {
     let a = open(&dst, r2.package.as_ref().unwrap()).unwrap();
     let res = import_all(&dst, &a, &["support/Workspaces"], ConflictPolicy::ClearAndReplace);
     assert_eq!(fs::read(cloud.join("DocumentStore/db")).unwrap(), b"my cloud db");
-    assert!(dst.engine.locations.support.join(thumbs.trim_start_matches("support/")).join("t1.png").exists());
+    assert!(
+        !dst.engine.locations.support.join(thumbs.trim_start_matches("support/")).join("t1.png").exists(),
+        "thumbnails inside the workspace item only come when asked for"
+    );
     drop(a);
     restore::revert(&dst.engine, &res.restore_point.unwrap().id, &Progress::silent(), &Cancel::new()).unwrap();
     assert_eq!(tree(&dst.root.join("home")), before);
@@ -798,4 +801,240 @@ fn propresenter_22_configuration_names_are_sorted_into_the_right_places() {
     let notes = roadie_core::advisories::calendar_note(&[&k]);
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].severity, roadie_core::advisories::Severity::Info, "a heads-up, not a warning");
+}
+
+// MARK: - Review regressions (each was a confirmed finding) -----------------
+
+/// Re-seals a package after a test edits its manifest or checksums, the way
+/// anyone hand-crafting an archive could (the seal is integrity, not
+/// authenticity).
+fn reseal(pkg: &Path) {
+    let seal = pkg.join("Seal.json");
+    let mut s: serde_json::Value = serde_json::from_slice(&fs::read(&seal).unwrap()).unwrap();
+    s["manifestSha256"] = roadie_core::support::sha256_bytes(&fs::read(pkg.join("Manifest.json")).unwrap()).into();
+    s["checksumsSha256"] = roadie_core::support::sha256_bytes(&fs::read(pkg.join("Checksums.sha256")).unwrap()).into();
+    fs::write(&seal, serde_json::to_vec(&s).unwrap()).unwrap();
+}
+
+#[test]
+fn crafted_empty_items_cant_point_at_protected_folders() {
+    let fx = fixture("emptyitem");
+    show(&fx);
+    let out = fx.root.join("out");
+    let pkg = export_to(&fx, &["docs/Themes"], &out, false).package.unwrap();
+    let m = pkg.join("Manifest.json");
+    let original: serde_json::Value = serde_json::from_slice(&fs::read(&m).unwrap()).unwrap();
+    for bad in ["support/Helpers", "support/RVBibles", "support/Workspaces/CLOUDWS/x.cloud"] {
+        let mut v = original.clone();
+        let mut it = v["items"][0].clone();
+        it["key"] = bad.into();
+        it["bytes"] = 0.into();
+        it["fileCount"] = 0.into();
+        v["items"].as_array_mut().unwrap().push(it);
+        fs::write(&m, serde_json::to_vec(&v).unwrap()).unwrap();
+        reseal(&pkg);
+        assert!(open(&fx, &pkg).is_err(), "{bad} must be refused even with no files");
+    }
+    // A file count that doesn't match the checksum list is tampering.
+    let mut v = original.clone();
+    v["items"][0]["fileCount"] = 0.into();
+    fs::write(&m, serde_json::to_vec(&v).unwrap()).unwrap();
+    reseal(&pkg);
+    assert!(matches!(open(&fx, &pkg), Err(RoadieError::ArchiveTampered)));
+
+    // And Clear & replace never reaches into a cloud workspace on this
+    // computer, even when the archive names a folder of the same name.
+    fs::write(&m, serde_json::to_vec(&original).unwrap()).unwrap();
+    reseal(&pkg);
+    let src = fixture("cloudname-src");
+    write(&src.engine.locations.support.join("Workspaces/SAME/DocumentStore/db"), b"local");
+    let pkg2 = export_to(&src, &["support/Workspaces"], &src.root.join("o"), false).package.unwrap();
+    let dst = fixture("cloudname-dst");
+    let cloud = dst.engine.locations.support.join("Workspaces/SAME");
+    write(&cloud.join("x.cloud"), b"c");
+    write(&cloud.join("DocumentStore/db"), b"cloud db");
+    let a = open(&dst, &pkg2).unwrap();
+    let opts = PlanOptions::new(ConflictPolicy::ClearAndReplace, dst.engine.locations.home.clone());
+    let plan = import::plan(&dst.engine, &a, &[key("support/Workspaces")], &opts, &Progress::silent(), &Cancel::new());
+    assert!(matches!(plan, Err(RoadieError::UnsafePath(_))), "writing into a cloud workspace is refused before anything changes");
+    assert_eq!(fs::read(cloud.join("DocumentStore/db")).unwrap(), b"cloud db");
+}
+
+#[test]
+fn outside_files_never_land_in_startup_or_hidden_folders() {
+    let fx = fixture("extstart");
+    let home = fx.engine.locations.home.clone();
+    let mapper_opts = roadie_core::external::ExternalOptions::new(home.clone());
+    let mapper = roadie_core::external::ExternalMapper { options: &mapper_opts };
+    for bad in [
+        "external/home/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
+        "external/home/Library/LaunchAgents",
+        "external/home/.config/autostart",
+        "external/movies/.hidden",
+    ] {
+        assert!(!mapper.same_location_allowed(bad), "{bad}");
+        let file = key(&format!("{bad}/run.bat"));
+        assert!(mapper.destination(&file, ExternalPlacement::SameLocation).is_err(), "{bad}");
+    }
+    assert!(mapper.same_location_allowed("external/movies/Loops"));
+    for p in ["run.bat", "x.CMD", "go.ps1", "a.vbs", "s.lnk", "i.msi", "t.command"] {
+        let f = fx.root.join(p);
+        fs::write(&f, b"text").unwrap();
+        assert!(validate::looks_like_program(&f), "{p} counts as a program");
+    }
+    let movie = fx.root.join("loop.mov");
+    fs::write(&movie, b"movie").unwrap();
+    assert!(!validate::looks_like_program(&movie));
+}
+
+#[test]
+fn clear_and_replace_keeps_this_computers_private_preferences() {
+    let src = fixture("wpsrc");
+    win22(&src);
+    let pkg = export_to(&src, &["support/Preferences"], &src.root.join("o"), false).package.unwrap();
+    let dst = fixture("wpdst");
+    let p = dst.engine.locations.support.join("Preferences");
+    write(&p.join("NetworkPreferences.proPref"), b"MY-NETWORK-PASSWORD");
+    write(&p.join("DisplayPreferences.proPref"), b"my screens");
+    write(&dst.engine.locations.support.join("PathSettings.proPaths"), b"D:\\Show");
+    write(&p.join("Old.proPref"), b"old");
+    let a = open(&dst, &pkg).unwrap();
+    let extra = dst.root.join("extra");
+    fs::create_dir_all(&extra).unwrap();
+    let opts = PlanOptions::new(ConflictPolicy::ClearAndReplace, dst.engine.locations.home.clone());
+    let plan = import::plan(&dst.engine, &a, &[key("support/Preferences")], &opts, &Progress::silent(), &Cancel::new()).unwrap();
+    let req = ImportRequest {
+        archive: &a,
+        plan,
+        mode: TransferMode::Advanced,
+        extra_backup_folder: Some(extra.clone()),
+        dry_run: false,
+        relink_links: false,
+    };
+    let r = import::run(&dst.engine, &req, &Progress::silent(), &Cancel::new()).unwrap();
+    assert_eq!(fs::read(p.join("NetworkPreferences.proPref")).unwrap(), b"MY-NETWORK-PASSWORD");
+    assert_eq!(fs::read(p.join("DisplayPreferences.proPref")).unwrap(), b"my screens");
+    assert!(!p.join("Old.proPref").exists(), "everything else is cleared as asked");
+    assert!(p.join("AppPreferences.proPref").exists());
+    let backup: Vec<String> = roadie_core::scan::walk(&r.backup_package.unwrap()).files.into_iter().map(|f| f.relative).collect();
+    assert!(backup.iter().all(|f| !f.contains("NetworkPreferences") && !f.contains("DisplayPreferences")), "{backup:?}");
+}
+
+#[test]
+fn a_workspace_left_with_only_thumbnails_is_handled_consistently() {
+    let fx = fixture("thumbonly");
+    let s = fx.engine.locations.support.clone();
+    write(&s.join("Workspaces/X/Thumbnails/t.png"), b"thumb");
+    write(&s.join("Workspaces/Y/DocumentStore/db"), b"db");
+    write(&s.join("Workspaces/registry-v1.sqlite3"), b"reg");
+    let r = export_to(&fx, &["support/Workspaces"], &fx.root.join("o1"), false);
+    assert!(r.preflight.files.iter().all(|f| !f.payload_path.contains("Thumbnails")), "not asked for");
+    let r = export_to(&fx, &["support/Workspaces", "support/Workspaces/X/Thumbnails"], &fx.root.join("o2"), false);
+    assert_eq!(r.preflight.files.iter().filter(|f| f.payload_path.contains("Thumbnails")).count(), 1, "packed once");
+}
+
+#[test]
+fn import_brings_workspace_thumbnails_only_when_asked() {
+    let src = fixture("thumbimp-src");
+    let s = src.engine.locations.support.clone();
+    write(&s.join("Workspaces/W/DocumentStore/db"), b"db");
+    write(&s.join("Workspaces/W/Thumbnails/t.png"), b"t");
+    let pkg = export_to(&src, &["support/Workspaces", "support/Workspaces/W/Thumbnails"], &src.root.join("o"), false).package.unwrap();
+    let dst = fixture("thumbimp-dst");
+    let a = open(&dst, &pkg).unwrap();
+    let mut opts = PlanOptions::new(ConflictPolicy::Replace, dst.engine.locations.home.clone());
+    let plan = import::plan(&dst.engine, &a, &[key("support/Workspaces")], &opts, &Progress::silent(), &Cancel::new()).unwrap();
+    assert_eq!(plan.thumbnails_left_out, 1);
+    assert!(plan.groups.iter().flat_map(|g| &g.files).all(|f| !f.payload_path.contains("Thumbnails")));
+    opts.include_thumbnails = true;
+    let plan = import::plan(&dst.engine, &a, &[key("support/Workspaces")], &opts, &Progress::silent(), &Cancel::new()).unwrap();
+    assert_eq!(plan.thumbnails_left_out, 0);
+    assert!(plan.groups.iter().flat_map(|g| &g.files).any(|f| f.payload_path.contains("Thumbnails")));
+}
+
+#[test]
+fn clear_and_replace_never_touches_cloud_workspaces() {
+    let src = fixture("cl-src");
+    write(&src.engine.locations.support.join("Workspaces/A/DocumentStore/db"), b"db");
+    let pkg = export_to(&src, &["support/Workspaces"], &src.root.join("o"), false).package.unwrap();
+    let dst = fixture("cl-dst");
+    let s = dst.engine.locations.support.clone();
+    write(&s.join("Workspaces/cloudy/x.cloud"), b"c");
+    fs::create_dir_all(s.join("Workspaces/cloudy/EmptyStore")).unwrap();
+    write(&s.join("Workspaces/L/DocumentStore/db"), b"local");
+    let a = open(&dst, &pkg).unwrap();
+    import_all(&dst, &a, &["support/Workspaces"], ConflictPolicy::ClearAndReplace);
+    assert!(s.join("Workspaces/cloudy/EmptyStore").is_dir(), "empty folders inside a cloud workspace stay");
+    assert!(s.join("Workspaces/cloudy/x.cloud").exists());
+    assert!(!s.join("Workspaces/L/DocumentStore/db").exists(), "the local workspace was cleared as asked");
+}
+
+#[test]
+fn a_failed_undo_can_be_tried_again() {
+    let src = fixture("undo-src");
+    show(&src);
+    let pkg = export_to(&src, &["docs/Themes"], &src.root.join("o"), false).package.unwrap();
+    let dst = fixture("undo-dst");
+    let mine = dst.engine.locations.docs.join("Themes/Sermon.pro");
+    write(&mine, b"mine");
+    let a = open(&dst, &pkg).unwrap();
+    let res = import_all(&dst, &a, &["docs/Themes"], ConflictPolicy::Replace);
+    let id = res.restore_point.unwrap().id;
+    let originals = dst.engine.paths.restore_points().join(&id).join("originals");
+    let saved: Vec<PathBuf> = fs::read_dir(&originals).unwrap().map(|e| e.unwrap().path()).collect();
+    for p in &saved {
+        fs::write(p, b"damaged").unwrap();
+    }
+    assert!(restore::revert(&dst.engine, &id, &Progress::silent(), &Cancel::new()).is_err());
+    let status = restore::list(&dst.engine.paths.restore_points()).into_iter().find(|i| i.id == id).unwrap().status;
+    assert_eq!(status, RestoreStatus::PartlyReverted, "not marked done");
+    for p in &saved {
+        fs::write(p, b"mine").unwrap();
+    }
+    restore::revert(&dst.engine, &id, &Progress::silent(), &Cancel::new()).expect("the retry works");
+    assert_eq!(fs::read(&mine).unwrap(), b"mine");
+}
+
+#[test]
+fn repair_from_the_archive_alone_handles_outside_files_and_thumbnails() {
+    use roadie_core::repair;
+    let src = fixture("rep");
+    let outside = src.engine.locations.home.join("Downloads/pp-test/bg one.png");
+    write(&outside, b"PNGDATA");
+    let abs = relink::url_variants(&outside.to_string_lossy()).into_iter().find(|u| u.contains("%20")).unwrap();
+    write(&src.engine.locations.docs.join("Libraries/Default/Song.pro"), &pro_with_link(&abs));
+    let found = ReferenceScanner::new(&src.engine.locations).scan(&Progress::silent(), &Cancel::new()).unwrap();
+    let mut refs = found.references.clone();
+    refs[0].included = true;
+    let out = src.root.join("out");
+    fs::create_dir_all(&out).unwrap();
+    let mut req = ExportRequest::new(vec![key("docs/Libraries")], out.clone());
+    req.external_references = refs;
+    let pkg = export::run(&src.engine, &req, &Progress::silent(), &Cancel::new()).unwrap().package.unwrap();
+    let m: roadie_core::archive::Manifest = serde_json::from_slice(&fs::read(pkg.join("Manifest.json")).unwrap()).unwrap();
+    let rq = repair::request_from_archive(&pkg, &m).unwrap();
+    repair::check_export(&src.engine, &pkg, &rq, None, &Progress::silent(), &Cancel::new()).expect("outside files don't break repair");
+
+    let s = src.engine.locations.support.clone();
+    write(&s.join("Workspaces/W/DocumentStore/db"), b"db");
+    write(&s.join("Workspaces/W/Thumbnails/t.png"), b"t");
+    let pkg2 = export_to(&src, &["support/Workspaces", "support/Workspaces/W/Thumbnails"], &src.root.join("out2"), false).package.unwrap();
+    let m2: roadie_core::archive::Manifest = serde_json::from_slice(&fs::read(pkg2.join("Manifest.json")).unwrap()).unwrap();
+    let rq2 = repair::request_from_archive(&pkg2, &m2).unwrap();
+    let c2 = repair::check_export(&src.engine, &pkg2, &rq2, None, &Progress::silent(), &Cancel::new()).unwrap();
+    assert!(c2.removed.is_empty(), "thumbnails chosen at export aren't seen as removed: {:?}", c2.removed);
+}
+
+#[test]
+fn configuration_with_only_content_parts_is_still_opened_up() {
+    let fx = fixture("cal-only");
+    let w = fx.engine.locations.support.join("UserWorkspaces/ProPresenter");
+    write(&w.join("Libraries/Presentations/Song.pro"), b"song");
+    for n in ["Calendar", "Groups", "Labels"] {
+        write(&w.join("Configuration").join(n), b"x");
+    }
+    let c = catalog(&fx);
+    assert_eq!(c["support/UserWorkspaces/ProPresenter/Configuration/Calendar"], ItemCategory::Calendar);
+    assert_eq!(c["support/UserWorkspaces/ProPresenter/Configuration/Groups"], ItemCategory::Organization);
+    assert!(!c.contains_key("support/UserWorkspaces/ProPresenter/Configuration"));
 }

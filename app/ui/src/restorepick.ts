@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : restorepick.ts
-// Project     : Roadie for ProPresenter
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Partial restore: pick changes (grouped many ways), check them,
 //               undo just those, or copy originals out for inspection.
 // Author      : Rocky Cooper (id10tmau5)

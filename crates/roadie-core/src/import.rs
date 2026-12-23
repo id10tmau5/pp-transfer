@@ -174,6 +174,10 @@ pub struct ImportPlan {
     pub excluded_program_files: Vec<String>,
     /// Files whose names this OS can't store (skipped, with the reason).
     pub skipped_names: Vec<(String, String)>,
+    /// Thumbnail previews left out (PlanOptions::include_thumbnails off).
+    pub thumbnails_left_out: u64,
+    /// Incoming Windows preference files this computer keeps its own copy of.
+    pub kept_private: Vec<String>,
 }
 
 impl ImportPlan {
@@ -197,13 +201,38 @@ pub struct PlanOptions {
     /// Per item key ("docs/Themes").
     pub policies: HashMap<String, ConflictPolicy>,
     pub include_program_files: bool,
+    /// Bring workspace thumbnail previews that travel inside a workspace
+    /// item (off: ProPresenter makes them again).
+    pub include_thumbnails: bool,
     pub external: ExternalOptions,
 }
 
 impl PlanOptions {
     pub fn new(default_policy: ConflictPolicy, home: PathBuf) -> Self {
-        PlanOptions { default_policy, policies: HashMap::new(), include_program_files: false, external: ExternalOptions::new(home) }
+        PlanOptions {
+            default_policy,
+            policies: HashMap::new(),
+            include_program_files: false,
+            include_thumbnails: false,
+            external: ExternalOptions::new(home),
+        }
     }
+}
+
+/// A file inside a workspace's thumbnail folder
+/// ("support/Workspaces/<id>/Thumbnails/..." or the classic equivalent).
+pub fn is_thumbnail_payload(path: &str) -> bool {
+    let p: Vec<&str> = path.split('/').collect();
+    p.len() > 4
+        && p[0] == "support"
+        && (p[1].eq_ignore_ascii_case(scan::WORKSPACE_DATABASES) || p[1].eq_ignore_ascii_case(scan::CLASSIC_WORKSPACES))
+        && p[3].eq_ignore_ascii_case("Thumbnails")
+}
+
+/// True when `path` is in a ProPresenter Cloud workspace on this computer
+/// (checked from `root` down), which an import must never write into.
+fn in_cloud_workspace(path: &Path, root: &Path) -> bool {
+    path.ancestors().take_while(|a| a.starts_with(root) && *a != root).any(scan::is_cloud_workspace)
 }
 
 fn file_state(dest: &Path, size: u64, hash: &str, stop: &Path, progress: &Progress, cancel: &Cancel) -> Result<FileState> {
@@ -255,6 +284,8 @@ pub fn plan(
     let mapper = ExternalMapper { options: &o.external };
     let mut excluded = Vec::new();
     let mut skipped_names = Vec::new();
+    let mut thumbnails_left_out = 0u64;
+    let mut kept_private = Vec::new();
     let mut groups = Vec::new();
     let total: usize = keys.iter().map(|k| archive.files_under(k).len()).sum();
     let total_bytes: u64 = keys
@@ -311,6 +342,16 @@ pub fn plan(
         } else {
             (engine.locations.safe_path_for(key)?, None)
         };
+        if let Some(root) = engine.locations.root_dir(key.root) {
+            if scan::is_cloud_workspace(&base) || in_cloud_workspace(&base, root) {
+                return Err(RoadieError::UnsafePath(format!(
+                    "{key} is a ProPresenter Cloud workspace on this computer, which Roadie never changes"
+                )));
+            }
+        }
+        // Thumbnails chosen on their own come in; inside a workspace they
+        // only come with include_thumbnails.
+        let thumbs_wanted = o.include_thumbnails || scan::category_for(key) == ItemCategory::Thumbnails;
 
         let mut planned = Vec::new();
         let mut incoming = BTreeSet::new();
@@ -319,6 +360,14 @@ pub fn plan(
             progress.advance(1, &path);
             if programs.contains(&path) && !o.include_program_files {
                 excluded.push(path);
+                continue;
+            }
+            if !thumbs_wanted && is_thumbnail_payload(&path) {
+                thumbnails_left_out += 1;
+                continue;
+            }
+            if key.root == Root::Support && crate::restore::is_private_pref(Path::new(&path)) {
+                kept_private.push(path);
                 continue;
             }
             if windows {
@@ -332,6 +381,13 @@ pub fn plan(
                 Some(p) => mapper.destination(&file_key, p)?,
                 None => engine.locations.safe_path_for(&file_key)?,
             };
+            if let Some(root) = engine.locations.root_dir(key.root) {
+                if in_cloud_workspace(&dest, root) {
+                    return Err(RoadieError::UnsafePath(format!(
+                        "{path} would go into a ProPresenter Cloud workspace on this computer, which Roadie never changes"
+                    )));
+                }
+            }
             incoming.insert(dest.clone());
             let source = paths::join_rel(&archive.payload(), &path);
             let size = std::fs::metadata(&source).map(|m| m.len()).unwrap_or(0);
@@ -343,7 +399,7 @@ pub fn plan(
         let mut existing_only_bytes = 0;
         if placement.is_none() && file_kind(&base) == FileKind::Dir {
             for f in scan::walk(&base).files {
-                if !incoming.contains(&f.path) {
+                if !incoming.contains(&f.path) && !crate::restore::is_private_pref(&f.path) {
                     existing_only.push(f.relative);
                     existing_only_bytes += f.size;
                 }
@@ -362,7 +418,7 @@ pub fn plan(
         });
     }
     progress.finish_phase();
-    Ok(ImportPlan { groups, excluded_program_files: excluded, skipped_names })
+    Ok(ImportPlan { groups, excluded_program_files: excluded, skipped_names, thumbnails_left_out, kept_private })
 }
 
 // MARK: - Space ----------------------------------------------------------------------
@@ -547,7 +603,11 @@ fn run_inner(engine: &Engine, req: &ImportRequest, log: &RunLog, progress: &Prog
 
     progress.set_plan(estimate(engine, req.archive, plan, req.extra_backup_folder.as_deref(), false).plan());
     let backup = match &req.extra_backup_folder {
-        Some(folder) => make_extra_backup(engine, plan, folder, log, progress, cancel)?,
+        Some(folder) => {
+            let made = make_extra_backup(engine, plan, folder, log, progress, cancel);
+            crate::export::clean_preference_copies(&engine.paths.work());
+            made?
+        }
         None => None,
     };
 
@@ -784,7 +844,7 @@ fn relink_moved_files(
     let mut targets = Vec::new();
     for base in [&engine.locations.docs, &engine.locations.support] {
         for f in scan::walk(base).files {
-            if f.relative.starts_with("Media/") || f.size > decoders::MAX_INPUT as u64 || external::skip_extension(&f.path) {
+            if crate::external::in_media_folder(&f.relative) || f.size > decoders::MAX_INPUT as u64 || external::skip_extension(&f.path) {
                 continue;
             }
             let ext = f.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -860,9 +920,19 @@ fn make_extra_backup(
                 gf.push(PackageFile { source: src, payload_path: payload, size, modified: None, reuse: None });
             }
         };
-        if prefs || (g.policy == ConflictPolicy::ClearAndReplace && g.key.root != Root::External) {
+        if prefs {
+            // Never the raw file: it holds passwords. The same stripped copy
+            // an export makes (removed after the backup is written).
+            match crate::export::export_preferences(g.key.name(), &engine.paths.work()) {
+                Some(copy) => {
+                    let size = std::fs::metadata(&copy).map(|m| m.len()).unwrap_or(0);
+                    add(copy, g.key.to_string(), size);
+                }
+                None => log.info(&format!("Extra backup leaves out {} (couldn't remove its passwords safely).", g.key)),
+            }
+        } else if g.policy == ConflictPolicy::ClearAndReplace && g.key.root != Root::External {
             let w = scan::walk(&g.destination);
-            for f in w.files {
+            for f in w.files.into_iter().filter(|f| !crate::restore::is_private_pref(&f.path)) {
                 let p = if f.relative.is_empty() { g.key.to_string() } else { format!("{}/{}", g.key, f.relative) };
                 add(f.path, p, f.size);
             }
@@ -938,6 +1008,24 @@ pub fn review_advisories(
     let incoming: Vec<&ItemKey> = plan.groups.iter().filter(|g| g.policy != ConflictPolicy::Skip).map(|g| &g.key).collect();
     v.extend(advisories::workspace_styles(&incoming, &engine.locations));
     v.extend(advisories::calendar_note(&incoming));
+    if plan.thumbnails_left_out > 0 {
+        v.push(advisories::Advisory::new(
+            "import.thumbnails",
+            advisories::Severity::Info,
+            format!("{} thumbnail preview(s) left out", plan.thumbnails_left_out),
+            "ProPresenter makes them again by itself. To bring them anyway, switch on \"Bring thumbnail previews too\".",
+            false,
+        ));
+    }
+    if !plan.kept_private.is_empty() {
+        v.push(advisories::Advisory::new(
+            "import.keptPrivate",
+            advisories::Severity::Info,
+            "This computer keeps its own network, sign-in and screen settings",
+            format!("Left as they are here: {}", crate::error::short_list(&plan.kept_private)),
+            false,
+        ));
+    }
     if let Some(e) = check_space(engine, plan, None).error() {
         v.push(advisories::Advisory::new("import.space", advisories::Severity::Blocker, "Not enough free space", e.to_string(), false));
     }

@@ -112,7 +112,27 @@ pub fn request_from_archive(package: &Path, manifest: &Manifest) -> Result<Expor
     let folder = package.parent().ok_or_else(|| RoadieError::ArchiveInvalid("no parent folder".into()))?.to_path_buf();
     let mut selection = Vec::new();
     for i in &manifest.items {
-        selection.push(i.key.clone());
+        // Outside files come back through external_references, never as
+        // selected keys.
+        if i.key.root != crate::model::Root::External {
+            selection.push(i.key.clone());
+        }
+    }
+    // Thumbnails that travelled inside a workspace item were chosen on
+    // their own: choose them again, or a repair would drop them.
+    for base in [crate::scan::WORKSPACE_DATABASES, crate::scan::CLASSIC_WORKSPACES] {
+        let dir = package.join(archive::PAYLOAD).join("support").join(base);
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if file_kind(&e.path().join("Thumbnails")) != FileKind::Dir {
+                continue;
+            }
+            let Ok(k) = crate::model::ItemKey::parse(&format!("support/{base}/{}/Thumbnails", e.file_name().to_string_lossy())) else {
+                continue;
+            };
+            if manifest.items.iter().any(|i| i.key.contains(&k)) && !selection.contains(&k) {
+                selection.push(k);
+            }
+        }
     }
     let stem = package.file_stem().map(|s| s.to_string_lossy().into_owned());
     let mut req = ExportRequest::new(selection, folder);

@@ -1,6 +1,6 @@
 // =============================================================================
 // File        : repairui.ts
-// Project     : Roadie for ProPresenter
+// Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : "Check and repair" after ProPresenter was opened during an
 //               export or import: find what changed, then choose to redo just
 //               those files (and re-verify everything) or redo it all.

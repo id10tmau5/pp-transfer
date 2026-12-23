@@ -225,7 +225,7 @@ pub fn scan_usage(
     let mut files = Vec::new();
     for (root, base) in [(Root::Docs, &loc.docs), (Root::Support, &loc.support)] {
         for f in scan::walk(base).files {
-            if f.relative.starts_with("Media/") || f.size > decoders::MAX_INPUT as u64 || external::skip_extension(&f.path) {
+            if external::in_media_folder(&f.relative) || f.size > decoders::MAX_INPUT as u64 || external::skip_extension(&f.path) {
                 continue;
             }
             files.push((f.path, format!("{}/{}", root.as_str(), f.relative)));

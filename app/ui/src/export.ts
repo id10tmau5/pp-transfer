@@ -262,7 +262,7 @@ function chooseGuided(view: HTMLElement): void {
   const sel = new Set(f.groupsNotSure ? ["notSure"] : f.groups);
   view.append(checkQuestion("Which parts of the show should be included?",
     "Tick everything the other computer needs. Exporting more is harmless: the receiving computer chooses what to actually import.",
-    [...groups.map((g) => ({ id: g.id, title: g.title, detail: g.detail })), { id: "notSure", title: "Not sure", detail: "Include all show content (but not screen setup or app preferences).", safe: true }],
+    [...groups.map((g) => ({ id: g.id, title: g.title, detail: g.detail })), { id: "notSure", title: "Not sure", detail: "Include all show content, the calendar too (but not screen setup or app preferences). The receiving computer picks what to import.", safe: true }],
     sel, (id, on) => {
       if (id === "notSure") {
         f.groupsNotSure = on;

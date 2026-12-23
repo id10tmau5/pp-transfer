@@ -160,23 +160,38 @@ pub fn space_needs(dest: &Path, total: u64, also_zip: bool) -> Vec<SpaceNeed> {
     v
 }
 
-/// Current values of a macOS preference domain, via `defaults export`
-/// (includes values cached in memory); falls back to the file on disk.
-/// A copy of a preferences domain with passwords, this computer's
-/// identity and updater state removed. None means it couldn't be made
-/// safely, and the preferences are left out rather than copied as they are.
-fn export_preferences(file_name: &str, work: &Path) -> Option<PathBuf> {
+/// A copy of a macOS preferences domain (current values, via `defaults
+/// export`) with passwords, this computer's identity and its own settings
+/// removed, in Roadie's Work folder. None means it couldn't be made safely:
+/// the preferences are left out rather than copied as they are, and
+/// nothing is left behind.
+pub(crate) fn export_preferences(file_name: &str, work: &Path) -> Option<PathBuf> {
     if Platform::current() != Platform::Macos {
         return None;
     }
     let domain = file_name.trim_end_matches(".plist");
-    let dir = work.join(format!("prefs-{}", util::new_id()));
+    let dir = work.join(format!("{PREFS_COPY_PREFIX}{}", util::new_id()));
     let out = dir.join(file_name);
     let ok = std::fs::create_dir_all(&dir).is_ok()
         && support::run_tool("/usr/bin/defaults", &["export", domain, &out.to_string_lossy()]).is_ok_and(|o| o.status == 0)
         && file_kind(&out) == FileKind::File
         && crate::prefs::strip_file(&out).is_ok();
+    if !ok {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     ok.then_some(out)
+}
+
+const PREFS_COPY_PREFIX: &str = "prefs-";
+
+/// Removes temporary preference copies from the Work folder. Runs before
+/// and after every export, and when Roadie starts.
+pub fn clean_preference_copies(work: &Path) {
+    for e in std::fs::read_dir(work).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with(PREFS_COPY_PREFIX) && e.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 /// Everything that can be checked without writing anything.
@@ -203,6 +218,7 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
     let mut files: Vec<PackageFile> = Vec::new();
     let mut skipped = Vec::new();
     let mut left_out: Vec<String> = Vec::new();
+    let mut packed: BTreeSet<String> = BTreeSet::new();
     for key in &selection {
         if scan::is_never_offered(key.root, key.components()[0]) {
             return Err(RoadieError::UnsafePath(format!("{key} is ProPresenter's own program or license data, which Roadie never copies")));
@@ -246,6 +262,10 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
             let file_name = payload.rsplit('/').next().unwrap_or_default();
             if key.root == Root::Support && crate::prefs::is_windows_private_file(file_name) {
                 left_out.push(format!("{payload} (may hold sign-ins, network passwords or this computer's screen setup)"));
+                continue;
+            }
+            // Never pack a file twice, however the choices overlap.
+            if !packed.insert(payload.clone()) {
                 continue;
             }
             b += f.size;
@@ -385,7 +405,9 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
 /// Runs the export.
 pub fn run(engine: &Engine, req: &ExportRequest, progress: &Progress, cancel: &Cancel) -> Result<ExportResult> {
     let log = engine.log(if req.dry_run { "export-dryrun" } else { "export" });
+    clean_preference_copies(&engine.paths.work());
     let result = run_inner(engine, req, &log, progress, cancel);
+    clean_preference_copies(&engine.paths.work());
     match &result {
         Ok(r) if r.dry_run => log.info("Dry run complete. Nothing was written."),
         Ok(r) => log.info(&format!("Export complete: {}", r.package.as_deref().unwrap_or(Path::new("")).display())),
