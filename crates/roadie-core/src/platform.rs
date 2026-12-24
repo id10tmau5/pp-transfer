@@ -345,8 +345,9 @@ pub fn user_font_dir(home: &Path) -> PathBuf {
     }
 }
 
-/// True when a file's contents live only in the cloud (Dropbox/iCloud/
-/// OneDrive placeholders). Never downloads anything.
+/// True when a file's contents live only in the cloud, whichever service it
+/// is. Never downloads anything. On Windows, use the details from a folder's
+/// listing: one of the flags only shows up there.
 pub fn is_online_only(meta: &std::fs::Metadata) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -358,8 +359,9 @@ pub fn is_online_only(meta: &std::fs::Metadata) -> bool {
     {
         use std::os::windows::fs::MetadataExt;
         const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+        const RECALL_ON_OPEN: u32 = 0x0004_0000;
         const OFFLINE: u32 = 0x0000_1000;
-        meta.file_attributes() & (RECALL_ON_DATA_ACCESS | OFFLINE) != 0
+        meta.file_attributes() & (RECALL_ON_DATA_ACCESS | RECALL_ON_OPEN | OFFLINE) != 0
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
@@ -564,19 +566,12 @@ pub fn network_share(name: &str) -> Option<PathBuf> {
 pub fn find_volume(name: &str) -> Option<PathBuf> {
     match Platform::current() {
         Platform::Windows => {
-            for letter in b'D'..=b'Z' {
-                let root = PathBuf::from(format!("{}:\\", letter as char));
-                if !root.is_dir() {
-                    continue;
-                }
-                let label = volume_label(&root).unwrap_or_default();
-                if crate::paths::name_key(&label) == crate::paths::name_key(name)
-                    || name.eq_ignore_ascii_case(&(letter as char).to_string())
-                {
-                    return Some(root);
-                }
-            }
-            None
+            // By name only. A drive without one was recorded by its letter,
+            // which says nothing here: E: can be any stick.
+            other_drives().into_iter().find(|root| {
+                let label = volume_label(root).unwrap_or_default();
+                crate::paths::name_key(&label) == crate::paths::name_key(name)
+            })
         }
         _ => {
             let p = PathBuf::from("/Volumes").join(name);
@@ -587,6 +582,70 @@ pub fn find_volume(name: &str) -> Option<PathBuf> {
             }
         }
     }
+}
+
+/// Folders with apps' settings that may have been moved elsewhere (Windows).
+pub fn settings_folders() -> Vec<PathBuf> {
+    if !cfg!(windows) {
+        return vec![];
+    }
+    [dirs::config_dir(), dirs::data_local_dir(), std::env::var("ProgramData").ok().map(PathBuf::from)].into_iter().flatten().collect()
+}
+
+/// Folders whose contents the system opens by itself.
+pub fn startup_folders(home: &Path) -> Vec<PathBuf> {
+    if cfg!(windows) {
+        let tail = |base: PathBuf| base.join(r"Microsoft\Windows\Start Menu\Programs\Startup");
+        let mut v: Vec<PathBuf> = settings_folders().into_iter().map(tail).collect();
+        v.extend(windows_startup_folders());
+        return v;
+    }
+    let mut v = vec![home.join("Library/LaunchAgents")];
+    v.extend(["/Library/LaunchAgents", "/Library/LaunchDaemons", "/Library/StartupItems"].map(PathBuf::from));
+    v
+}
+
+/// Where Windows says they are (they can be moved).
+fn windows_startup_folders() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        use windows_sys::Win32::UI::Shell::{FOLDERID_CommonStartup, FOLDERID_Startup, SHGetKnownFolderPath};
+        [FOLDERID_Startup, FOLDERID_CommonStartup]
+            .iter()
+            .filter_map(|id| {
+                let mut out: *mut u16 = std::ptr::null_mut();
+                // SAFETY: on success `out` is a NUL-terminated string that
+                // is freed once; the call allows freeing null too.
+                unsafe {
+                    let ok = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut out) == 0 && !out.is_null();
+                    let text = ok.then(|| {
+                        let len = (0..32_768).take_while(|i| *out.add(*i) != 0).count();
+                        String::from_utf16_lossy(std::slice::from_raw_parts(out, len))
+                    });
+                    CoTaskMemFree(out.cast());
+                    text.map(PathBuf::from)
+                }
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    vec![]
+}
+
+/// Windows: every connected drive except the one Windows runs from, which
+/// isn't always C:.
+pub fn other_drives() -> Vec<PathBuf> {
+    if !cfg!(windows) {
+        return vec![];
+    }
+    let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_ascii_uppercase();
+    drive_letters(&system).map(|l| PathBuf::from(format!("{l}:\\"))).filter(|root| root.is_dir()).collect()
+}
+
+/// C to Z (A and B are floppy drives) without the system drive ("D:").
+fn drive_letters(system: &str) -> impl Iterator<Item = char> + '_ {
+    ('C'..='Z').filter(|l| !system.starts_with(*l))
 }
 
 /// Windows volume label for a drive root.

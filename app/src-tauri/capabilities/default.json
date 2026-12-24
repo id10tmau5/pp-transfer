@@ -1,10 +1,11 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The only things the Roadie window may do: call Roadie's own commands and open native file/folder pickers.",
+  "description": "The only things the Roadie window may do: call Roadie's own commands, open native file/folder pickers, and change the size of its text.",
   "windows": ["main"],
   "permissions": [
     "core:event:default",
+    "core:webview:allow-set-webview-zoom",
     "dialog:allow-open",
     "dialog:allow-save",
     "dialog:allow-ask",

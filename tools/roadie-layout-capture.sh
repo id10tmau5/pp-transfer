@@ -23,7 +23,7 @@
 #   - Where linked media lives (root folders only, e.g. /Volumes/<volume-1>)
 #   - Preference *key names* (values only for update-related on/off settings,
 #     and for the show-folder settings only *where* they point, never a path)
-#   - Update, Time Machine, Dropbox "online-only", display/audio and NDI status
+#   - Update, Time Machine, online-only cloud files, display/audio and NDI status
 #
 # What is NOT captured:
 #   - No presentation text, lyrics, notes, media or file contents
@@ -517,14 +517,16 @@ backups_section() {
 }
 
 # -----------------------------------------------------------------------------
-# cloud_section: cloud folders + Dropbox online-only (dataless) file counts
+# cloud_section: cloud folders + online-only (dataless) file counts
 # -----------------------------------------------------------------------------
 cloud_section() {
     section "Cloud storage (read-only)"
     local d prov total dl
-    for d in "$HOME"/Library/CloudStorage/* "$HOME"/Dropbox; do
-        [ -d "$d" ] || continue
+    for d in "$HOME"/Library/CloudStorage/* "$HOME/Library/Mobile Documents/com~apple~CloudDocs" "$HOME"/Dropbox; do
+        [ -d "$d" ] && [ ! -L "$d" ] || continue
+        # The service only: the rest of the name can be an e-mail address.
         prov="${d##*/}"; prov="${prov%%-*}"
+        [ "$prov" = "com~apple~CloudDocs" ] && prov="iCloud Drive"
         total="$(find "$d" -maxdepth 3 -type f 2>/dev/null | head -n 20000 | wc -l | tr -d ' ')"
         dl="$(find "$d" -maxdepth 3 -type f -flags +dataless 2>/dev/null | head -n 20000 | wc -l | tr -d ' ')"
         echo "- $prov: $total files checked (top 3 levels), $dl online-only (not downloaded)"

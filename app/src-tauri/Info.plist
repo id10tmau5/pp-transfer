@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  File        : Info.plist
+  Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
+  Description : Why Roadie asks for each folder, shown by macOS in its
+                permission question. Tauri adds everything else.
+  Author      : Rocky Cooper (id10tmau5)
+  Version     : 1.0.0
+  Created     : 2026-12-24
+  License     : MIT
+-->
+<plist version="1.0">
+<dict>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>Older ProPresenter versions keep the show in Documents. Roadie reads it for an export and writes it for an import.</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>Roadie reads your show's files on the Desktop, and saves archives there if you choose that place.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>Roadie reads your show's files in Downloads, and saves archives there if you choose that place.</string>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>Roadie reads your show's files on this drive, and saves archives there if you choose that place.</string>
+  <key>NSNetworkVolumesUsageDescription</key>
+  <string>Roadie reads your show's files in this network folder, and saves archives there if you choose that place.</string>
+  <key>NSFileProviderDomainUsageDescription</key>
+  <string>Roadie reads your show's files in this cloud folder, and saves archives there if you choose that place.</string>
+</dict>
+</plist>

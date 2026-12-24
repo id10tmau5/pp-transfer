@@ -247,7 +247,7 @@ impl ItemCategory {
         use ItemCategory::*;
         match self {
             Themes => "Adds or updates templates. Presentations that use a theme with the same name pick up the incoming look.",
-            Libraries => "Adds presentations. Same-named presentations are replaced only if you choose Replace or Clear & replace.",
+            Libraries => "Adds presentations. Same-named presentations are replaced only if you choose Replace or Clear out and replace.",
             Playlists => "Playlists point to presentations and media. Bring those along too, or playlist items can show as missing.",
             Media => "Can be very large. Media stored outside ProPresenter's folders is not included unless you bring outside files too.",
             Props => "Adds or replaces props. Props that reference media need that media on this computer.",

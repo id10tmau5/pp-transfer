@@ -54,8 +54,19 @@ impl Engine {
         let mut e = Engine::new(locations, paths, settings, Arc::new(platform::propresenter_running));
         e.launch_prompt = Some(Arc::new(AlwaysCancel));
         e.require_disclaimer = true;
-        crate::export::clean_preference_copies(&e.paths.work());
+        e.tidy_up();
         e
+    }
+
+    /// Removes what an earlier Roadie left behind when it was cut off (not
+    /// while another one is working).
+    fn tidy_up(&self) {
+        crate::unfinished::clean_work(&self.paths.work());
+        if let Some(_lock) = crate::support::RunLock::try_now(&self.paths.lock_file()) {
+            crate::export::clean_preference_copies(&self.paths.work());
+            crate::restore::finish_deleting(&self.paths.restore_points());
+            crate::unfinished::clean(&self.paths);
+        }
     }
 
     /// Starts watching for ProPresenter launches during a task.

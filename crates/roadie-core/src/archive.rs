@@ -87,6 +87,27 @@ pub struct Manifest {
     pub external_references: Option<Vec<ExternalReference>>,
     #[serde(default)]
     pub extras: Option<ShowExtras>,
+    /// What the archive was made for (see `Purpose`), when that's known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<Purpose>,
+    /// Repaired archives: the checksum of the seal they had before, so an
+    /// outdated .zip copy is recognized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repaired_from: Option<String>,
+}
+
+/// What someone said an archive is for, to show as a hint when it's opened.
+/// Unknown values read as `Other`, so newer archives still open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Purpose {
+    Run,
+    Update,
+    Replace,
+    Backup,
+    Share,
+    #[serde(other)]
+    Other,
 }
 
 impl Manifest {

@@ -6,12 +6,13 @@
 #               check dependencies (cargo-deny); type-check the UI and run
 #               the interface tests (Linux); run the read-only layout capture
 #               scripts on macOS and Windows; build the desktop apps and the
-#               CLI; collect third-party licenses. Tags v* make a draft
+#               CLI and start the apps; collect third-party licenses. Tags v* make a draft
 #               GitHub Release with SHA256SUMS.txt and build attestations,
 #               only in the public roadie-pp repository. Tags with a dash
 #               (v1.1.0-beta.1) are pre-releases: on Windows they get the
 #               .exe installer but no .msi, whose version can't say "beta".
-#               Actions are pinned to exact commits; Dependabot updates them.
+#               Actions are pinned to exact commits and Rust to an exact
+#               version (rust-toolchain.toml); Dependabot updates them.
 # Author      : Rocky Cooper (id10tmau5)
 # Version     : 1.0.0
 # Created     : 2026-12-21
@@ -47,6 +48,7 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
       windows_bundles: ${{ steps.v.outputs.windows_bundles }}
+      systems: ${{ steps.v.outputs.systems }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: v
@@ -65,26 +67,25 @@ jobs:
           fi
           echo "version=$V" >> "$GITHUB_OUTPUT"
           if [[ "$CARGO" == *-* ]]; then echo "windows_bundles=nsis"; else echo "windows_bundles=nsis,msi"; fi >> "$GITHUB_OUTPUT"
+          # GitHub has few Macs, so pull requests are tested on two of the three.
+          SYSTEMS='{"name":"macOS 26","os":"macos-26"},{"name":"macOS Intel","os":"macos-15-intel"},{"name":"Windows","os":"windows-latest"},{"name":"Linux","os":"ubuntu-24.04"}'
+          [[ "$GITHUB_EVENT_NAME" == pull_request ]] || SYSTEMS+=',{"name":"macOS 15","os":"macos-15"}'
+          echo "systems=[$SYSTEMS]" >> "$GITHUB_OUTPUT"
 
   test:
     name: Test (${{ matrix.name }})
+    needs: version
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: macOS Apple Silicon, os: macos-15 }
-          - { name: macOS 26, os: macos-26 }
-          - { name: macOS Intel, os: macos-15-intel }
-          - { name: Windows, os: windows-latest }
-          - { name: Linux, os: ubuntu-24.04 }
+        include: ${{ fromJSON(needs.version.outputs.systems) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
-        with:
-          toolchain: stable
-          components: clippy, rustfmt
+      - name: Rust (the version in rust-toolchain.toml)
+        shell: bash
+        run: rustup toolchain install && rustc --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Linux app libraries
         if: runner.os == 'Linux'
@@ -129,31 +130,10 @@ jobs:
           PY=$(command -v python3 || command -v python)
           $BIN readiness --json --accept-disclaimer < /dev/null | "$PY" -c "import json,sys; json.load(sys.stdin)"
           $BIN readiness --json < /dev/null > /dev/null
-
-  deny:
-    name: Dependencies (licenses, advisories, sources)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-        with:
-          command: check
-
-  scripts:
-    name: Layout capture script (${{ matrix.name }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: macOS, os: macos-15 }
-          - { name: Windows, os: windows-latest }
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Run (macOS, Bash 3.2, ProPresenter 22 layout)
-        if: runner.os == 'macOS'
+      # Here rather than in a job of its own: one Mac fewer to wait for. Last,
+      # because it leaves a made-up show in this account.
+      - name: Layout capture script (Bash 3.2, ProPresenter 22 layout)
+        if: matrix.os == 'macos-26'
         env:
           ROADIE_CAPTURE_DEST: ${{ runner.temp }}
         run: |
@@ -202,8 +182,24 @@ jobs:
           if grep -q 'No such file' */capture-errors.txt 2>/dev/null; then echo "missing-file errors"; exit 1; fi
           if grep -Eiq 'Smith|Eulogy' "$R"; then echo "user-named folders or files leaked"; grep -niE 'Smith|Eulogy' "$R"; exit 1; fi
           echo "Report checks passed."
+
+  deny:
+    name: Dependencies (licenses, advisories, sources)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+
+  scripts:
+    name: Layout capture script (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Analyze and run (Windows PowerShell 5.1 and PowerShell 7, ProPresenter 22 layout)
-        if: runner.os == 'Windows'
         shell: powershell
         env:
           ROADIE_CAPTURE_DEST: ${{ runner.temp }}
@@ -260,9 +256,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
-        with:
-          toolchain: stable
+      - name: Rust (the version in rust-toolchain.toml)
+        shell: bash
+        run: rustup toolchain install && rustc --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
       - name: Collect
@@ -299,10 +295,14 @@ jobs:
             cli: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
-        with:
-          toolchain: stable
-          targets: ${{ matrix.targets }}
+      - name: Rust (the version in rust-toolchain.toml)
+        shell: bash
+        run: rustup toolchain install && rustc --version
+      - name: Rust targets
+        shell: bash
+        run: |
+          IFS=, read -ra T <<< "${{ matrix.targets }}"
+          rustup target add "${T[@]}"
       # Releases are always built from scratch.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
@@ -350,6 +350,11 @@ jobs:
             codesign --verify --deep --strict --verbose=2 "$APP"
             MIN=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist")
             [[ "$MIN" == 14.0 ]] || { echo "::error::The app says it needs macOS $MIN"; exit 1; }
+            for K in Documents Desktop Downloads; do KEYS+=" NS${K}FolderUsageDescription"; done
+            for K in $KEYS NSRemovableVolumesUsageDescription NSNetworkVolumesUsageDescription NSFileProviderDomainUsageDescription; do
+              /usr/libexec/PlistBuddy -c "Print :$K" "$APP/Contents/Info.plist" > /dev/null || { echo "::error::No reason given for $K"; exit 1; }
+            done
+            [[ "$(lipo -archs "$APP/Contents/MacOS/roadie" | xargs -n1 | sort | xargs)" == "arm64 x86_64" ]] || { echo "::error::The app isn't universal"; exit 1; }
             OUT="dist/$N-macos-universal.dmg" one "$B"/dmg/*.dmg
             ditto -c -k --keepParent "$APP" "dist/$N-macos-universal.app.zip"
           else
@@ -358,6 +363,28 @@ jobs:
           fi
           ls -la dist
           if ls dist | grep -q ' '; then echo "::error::A file name has a space in it."; exit 1; fi
+      # A build can finish and still not start.
+      - name: Start the app (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          "target/universal-apple-darwin/release/bundle/macos/Roadie for ProPresenter.app/Contents/MacOS/roadie" > app.log 2>&1 &
+          PID=$!
+          sleep 10
+          kill -0 "$PID" || { cat app.log; echo "::error::The app stopped by itself."; exit 1; }
+          kill "$PID"
+          echo "The app stayed open."
+      - name: Start the app (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $p = Start-Process target\release\roadie.exe -PassThru
+          Start-Sleep 10
+          $p.Refresh()
+          if ($p.HasExited) { throw "The app stopped by itself ($($p.ExitCode))." }
+          # An app stuck on an error box is still running, so look at its title.
+          if ($p.MainWindowTitle -ne 'Roadie for ProPresenter') { throw "Unexpected window: '$($p.MainWindowTitle)'" }
+          Stop-Process -Id $p.Id
+          Write-Host 'The app stayed open.'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: roadie-${{ runner.os }}

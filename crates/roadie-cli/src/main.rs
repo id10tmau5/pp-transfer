@@ -336,7 +336,7 @@ NOTES
   ProPresenter Cloud workspaces, its own program files, Bibles and passwords
   are never copied. Preferences only move Mac to Mac or Windows to Windows, and
   the receiving computer keeps its own show-folder location, identity and
-  passwords. Clear & replace never removes a cloud workspace or this computer's
+  passwords. Clear out and replace never removes a cloud workspace or this computer's
   own private settings.
   --policy: `keep` adds files that aren't here yet and leaves everything here as
   it is. `replace` also swaps files that differ. `clear` makes each chosen item
@@ -649,7 +649,7 @@ fn cmd_scan(e: &Engine, a: &Args) -> R<()> {
     println!("\n! = screen/output setup or app preferences (only with --include-setup / --include-preferences)");
     println!("~ = left out unless asked for (--include-thumbnails): preview images only");
     for note in scan::not_offered(&e.locations) {
-        println!("Note: {note}");
+        println!("Note: {}", note.text);
     }
     Ok(())
 }
@@ -738,7 +738,7 @@ fn cmd_export(e: &Engine, a: &Args) -> R<()> {
         println!("Including {} font file(s) the show uses. Check that their licenses allow copying.", f.len());
         refs.extend(f);
     }
-    let mut req = ExportRequest::new(keys, PathBuf::from(&to));
+    let mut req = ExportRequest::new(keys, output_folder(&to, a.has("--dry-run"))?);
     req.package_name = a.one("--name");
     req.notes = a.one("--notes");
     req.also_zip = a.has("--zip");
@@ -747,8 +747,8 @@ fn cmd_export(e: &Engine, a: &Args) -> R<()> {
     req.external_references = refs;
     req.extras = Some(extras);
 
-    let pf = export::preflight(e, &req, &roadie_core::support::RunLog::null())?;
-    println!("Exporting {} item(s), {} files, {}:", pf.items.len(), pf.files.len(), bytes(pf.total_bytes));
+    let pf = export::preflight(e, &req, &roadie_core::support::RunLog::null(), &stop())?;
+    println!("Exporting {} item(s), {} files, {}:", pf.items.len(), pf.total_files, bytes(pf.total_bytes));
     for i in &pf.items {
         println!("  {} {}", if i.category.tier() == Tier::Content { ' ' } else { '!' }, i.key);
     }
@@ -782,9 +782,35 @@ fn cmd_export(e: &Engine, a: &Args) -> R<()> {
         if let Some(z) = &r.zip {
             println!("Zip copy: {}", z.display());
         }
+        if let Some(why) = &r.zip_problem {
+            println!("!! No .zip copy: {why}. The archive itself is complete and verified.");
+        }
         println!("Log: {}", r.log.display());
+        if stop().is_cancelled() {
+            return Err(CliError("Stopped after the archive was finished.".into(), STOPPED));
+        }
     }
     Ok(())
+}
+
+/// A folder given with --to: its last part is created if it's missing (not
+/// on a dry run, which writes nothing).
+fn output_folder(path: &str, dry_run: bool) -> R<PathBuf> {
+    let p = PathBuf::from(path);
+    if p.exists() {
+        return Ok(p);
+    }
+    let parent = p.parent().filter(|x| !x.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if !parent.is_dir() {
+        return Err(failure(format!("The folder \"{}\" doesn't exist. Check the path, or that the drive is connected.", parent.display())));
+    }
+    if dry_run {
+        return Err(failure(format!(
+            "The folder \"{path}\" doesn't exist yet. A real run creates it; for a dry run, give one that exists."
+        )));
+    }
+    std::fs::create_dir(&p).map_err(|e| failure(format!("Couldn't create \"{path}\": {e}")))?;
+    Ok(p)
 }
 
 fn open_archive(e: &Engine, path: Option<&str>) -> R<validate::ValidatedArchive> {
@@ -824,10 +850,30 @@ fn cmd_inspect(e: &Engine, a: &Args) -> R<()> {
     Ok(())
 }
 
+/// What an import can choose from, by the archive's own list.
+fn listed(m: &archive::Manifest) -> Vec<(ItemKey, ItemCategory)> {
+    m.items.iter().map(|i| (i.key.clone(), i.category)).collect()
+}
+
+const NEEDS_PLACEMENT: &str =
+    "This selection includes files from outside ProPresenter's folders. Add --external-placement same|skip|<folder>.";
+
 fn cmd_import(e: &Engine, a: &Args) -> R<()> {
+    let policy = match a.one("--policy").as_deref() {
+        Some("replace") => ConflictPolicy::Replace,
+        Some("keep") => ConflictPolicy::KeepExisting,
+        Some("clear") => ConflictPolicy::ClearAndReplace,
+        Some("skip") => ConflictPolicy::Skip,
+        _ => return Err(failure("import needs --policy replace|keep|clear|skip (what to do with files that already exist).")),
+    };
+    // Checking a big archive takes minutes: say what's missing before that.
+    if let Some(m) = a.pos(1).and_then(|p| validate::peek(Path::new(p))).filter(|_| a.one("--external-placement").is_none()) {
+        if selection(a, &listed(&m)).is_ok_and(|k| k.iter().any(|k| k.root == roadie_core::model::Root::External)) {
+            return Err(failure(NEEDS_PLACEMENT));
+        }
+    }
     let v = open_archive(e, a.pos(1))?;
-    let available: Vec<(ItemKey, ItemCategory)> = v.manifest.items.iter().map(|i| (i.key.clone(), i.category)).collect();
-    let mut available = available;
+    let mut available = listed(&v.manifest);
     available.extend(v.nested_thumbnails().into_iter().map(|k| (k, ItemCategory::Thumbnails)));
     let mut keys = selection(a, &available)?;
     // --everything from another kind of computer: preferences can't come
@@ -844,13 +890,6 @@ fn cmd_import(e: &Engine, a: &Args) -> R<()> {
     if keys.is_empty() {
         return Err(nothing_selected());
     }
-    let policy = match a.one("--policy").as_deref() {
-        Some("replace") => ConflictPolicy::Replace,
-        Some("keep") => ConflictPolicy::KeepExisting,
-        Some("clear") => ConflictPolicy::ClearAndReplace,
-        Some("skip") => ConflictPolicy::Skip,
-        _ => return Err(failure("import needs --policy replace|keep|clear|skip (what to do with files that already exist).")),
-    };
     let mut opts = PlanOptions::new(policy, e.locations.home.clone());
     opts.include_program_files = a.has("--include-program-files");
     opts.include_thumbnails = a.has("--include-thumbnails");
@@ -861,9 +900,7 @@ fn cmd_import(e: &Engine, a: &Args) -> R<()> {
         .map(|i| i.key.to_string())
         .collect();
     if !groups.is_empty() {
-        let choice = a.one("--external-placement").ok_or_else(|| {
-            failure("This selection includes files from outside ProPresenter's folders. Add --external-placement same|skip|<folder>.")
-        })?;
+        let choice = a.one("--external-placement").ok_or_else(|| failure(NEEDS_PLACEMENT))?;
         let placement = match choice.as_str() {
             "same" => ExternalPlacement::SameLocation,
             "skip" => ExternalPlacement::Skip,
@@ -1144,6 +1181,7 @@ fn cmd_restore(e: &Engine, a: &Args) -> R<()> {
             }
             if sub == "copy" {
                 let to = a.one("--to").ok_or_else(|| failure("restore copy needs --to <folder>"))?;
+                let to = output_folder(&to, false)?;
                 let r = recovery::extract(e, id, picked.as_ref(), Path::new(&to), a.has("--with-current"), &reporter(), &stop())?;
                 end_progress();
                 println!(

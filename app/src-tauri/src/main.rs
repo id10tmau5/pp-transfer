@@ -19,9 +19,8 @@
 
 use roadie_core::engine::Engine;
 use roadie_core::error::RoadieError;
-use roadie_core::export::{ExportPreflight, ExportResult};
-use roadie_core::external::{ExternalReference, ExternalScanResult, ReferenceScanner};
-use roadie_core::fleet::{self, DriftRow, FleetSnapshot};
+use roadie_core::export::{self, ExportPreflight, ExportResult};
+use roadie_core::external::{ExternalScanResult, ReferenceScanner};
 use roadie_core::guard::{LaunchDecision, LaunchPrompt, TaskKind};
 use roadie_core::import::{ImportPlan, ImportResult};
 use roadie_core::model::{CatalogItem, ItemKey, Platform};
@@ -31,7 +30,7 @@ use roadie_core::settings::{ExperimentalFeature, KnownSystem, Profile, ProfileSt
 use roadie_core::support::{Cancel, Progress, ProgressUpdate};
 use roadie_core::system::{self, DestinationInfo};
 use roadie_core::validate::ValidatedArchive;
-use roadie_core::{disclaimer, facts, fonts, hardware, layout, recovery, repair, scan, speed, ui, util};
+use roadie_core::{disclaimer, facts, recovery, repair, scan, speed, ui, util};
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -201,7 +200,18 @@ fn save_settings(state: State<'_, AppState>, mut settings: ToolSettings) -> Res<
     let current = state.engine().settings.clone();
     settings.disclaimer_version = current.disclaimer_version;
     settings.disclaimer_accepted_at = current.disclaimer_accepted_at;
+    // Hidden notes have commands of their own: a screen that was open longer
+    // than the last one must not bring them back.
+    settings.suppressed_advisories = current.suppressed_advisories;
     state.reload(settings)
+}
+
+/// "Show all notes again" in Settings.
+#[tauri::command]
+fn show_all_notes(state: State<'_, AppState>) -> Res<()> {
+    let mut s = state.engine().settings.clone();
+    s.suppressed_advisories.clear();
+    state.reload(s)
 }
 
 /// The disclaimer text, and when it was accepted here (if it was).
@@ -262,7 +272,7 @@ async fn scan_live(state: State<'_, AppState>) -> Res<Vec<CatalogItem>> {
 /// What Roadie deliberately leaves out on this computer (cloud workspaces,
 /// ProPresenter's own program files), as plain sentences.
 #[tauri::command]
-async fn not_offered(state: State<'_, AppState>) -> Res<Vec<String>> {
+async fn not_offered(state: State<'_, AppState>) -> Res<Vec<scan::NotOffered>> {
     let e = state.engine();
     blocking(move || Ok(scan::not_offered(&e.locations))).await
 }
@@ -293,26 +303,12 @@ async fn scan_external(state: State<'_, AppState>, on_progress: Channel<Progress
     .await
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct FontPreview {
-    used: Vec<fonts::FontUse>,
-    transferable: Vec<ExternalReference>,
-}
-
 /// Fonts the show uses (experimental font transfer shows which can travel).
 #[tauri::command]
-async fn scan_fonts(state: State<'_, AppState>, on_progress: Channel<ProgressUpdate>) -> Res<FontPreview> {
+async fn scan_fonts(state: State<'_, AppState>, on_progress: Channel<ProgressUpdate>) -> Res<ui::FontPreview> {
     let e = state.engine();
     let cancel = state.new_cancel();
-    blocking(move || {
-        let installed = fonts::installed(&e.locations.home);
-        let expand = e.settings.is_on(ExperimentalFeature::ReadCompressed);
-        let used = fonts::scan_usage(&e.locations, &installed, expand, &progress(on_progress, None), &cancel).map_err(err)?;
-        let transferable = fonts::references(&used, true);
-        Ok(FontPreview { used, transferable })
-    })
-    .await
+    blocking(move || ui::scan_fonts(&e, &progress(on_progress, None), &cancel).map_err(err)).await
 }
 
 #[tauri::command]
@@ -351,7 +347,8 @@ async fn rough_export_estimate(state: State<'_, AppState>, docs_bytes: u64, supp
 #[tauri::command]
 async fn export_preflight(state: State<'_, AppState>, args: ui::ExportArgs) -> Res<ExportPreflight> {
     let e = state.engine();
-    blocking(move || ui::export_preflight(&e, args).map_err(err)).await
+    let cancel = state.new_cancel();
+    blocking(move || ui::export_preflight(&e, args, &cancel).map_err(err)).await
 }
 
 #[tauri::command]
@@ -409,25 +406,13 @@ async fn export_repair(
     r
 }
 
-/// Removes an archive (and its .zip copy) replaced by a full retry. Only
-/// folders that really are Roadie archives can be removed this way.
+/// Removes an archive (and its own .zip copy) replaced by a full retry.
 #[tauri::command]
 async fn export_discard(state: State<'_, AppState>, package: String) -> Res<()> {
+    let e = state.engine();
     let package = PathBuf::from(package);
-    let is_archive = package.extension().is_some_and(|x| x == roadie_core::archive::EXTENSION)
-        && package.join(roadie_core::archive::MANIFEST).is_file()
-        && package.join(roadie_core::archive::SEAL).is_file();
-    if !is_archive {
-        return Err("That isn't a Roadie archive, so it wasn't removed.".into());
-    }
-    std::fs::remove_dir_all(&package).map_err(|e| e.to_string())?;
-    let zip = package.with_extension("zip");
-    if zip.is_file() {
-        let _ = std::fs::remove_file(&zip);
-        let _ = std::fs::remove_file(format!("{}.sha256", zip.display()));
-    }
     state.exports.lock().unwrap_or_else(|p| p.into_inner()).remove(&package);
-    Ok(())
+    blocking(move || export::discard(&e, &package).map_err(err)).await
 }
 
 /// Checks every file an import wrote against what it wrote. Read-only.
@@ -475,9 +460,15 @@ async fn open_archive(state: State<'_, AppState>, path: String, on_progress: Cha
 }
 
 #[tauri::command]
-fn close_archive(state: State<'_, AppState>, archive_id: String) {
-    state.archives.lock().unwrap_or_else(|p| p.into_inner()).remove(&archive_id);
+async fn close_archive(state: State<'_, AppState>, archive_id: String) -> Res<()> {
     state.plans.lock().unwrap_or_else(|p| p.into_inner()).remove(&archive_id);
+    let archive = state.archives.lock().unwrap_or_else(|p| p.into_inner()).remove(&archive_id);
+    // Removing an unpacked .zip can take a while: not on the window's thread.
+    blocking(move || {
+        drop(archive);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -582,7 +573,7 @@ async fn restore_copy(
 #[tauri::command]
 async fn restore_delete(state: State<'_, AppState>, id: String) -> Res<()> {
     let e = state.engine();
-    blocking(move || restore::delete(&e.paths.restore_points(), &id).map_err(err)).await
+    blocking(move || restore::delete(&e, &id).map_err(err)).await
 }
 
 // MARK: - Profiles and systems ----------------------------------------------------------------
@@ -593,21 +584,8 @@ fn profiles_list(state: State<'_, AppState>) -> Vec<Profile> {
 }
 
 #[tauri::command]
-fn profile_save(state: State<'_, AppState>, profile: Profile, backup_folder: Option<String>) -> Res<Option<PathBuf>> {
-    let e = state.engine();
-    let store = ProfileStore::new(&e.paths);
-    let mut p = profile;
-    if p.id.is_empty() {
-        p = Profile::new(&p.name, p.export.clone(), p.import.clone(), &e.snapshot().computer_name);
-    }
-    if p.name.trim().is_empty() {
-        return Err("Give the profile a name.".into());
-    }
-    store.save(&p).map_err(err)?;
-    match backup_folder {
-        Some(f) => store.export_copy(&p, Path::new(&f)).map(Some).map_err(err),
-        None => Ok(None),
-    }
+fn profile_save(state: State<'_, AppState>, profile: Profile, backup_folder: Option<PathBuf>) -> Res<Option<PathBuf>> {
+    ui::profile_save(&state.engine(), profile, backup_folder.as_deref()).map_err(err)
 }
 
 #[tauri::command]
@@ -633,67 +611,27 @@ fn system_update(state: State<'_, AppState>, system: KnownSystem) -> Res<()> {
 // MARK: - Fleet, layout, screenshot -----------------------------------------------------------
 
 #[tauri::command]
-async fn fleet_snapshot(state: State<'_, AppState>, nickname: Option<String>, folder: Option<String>) -> Res<PathBuf> {
+async fn fleet_snapshot(state: State<'_, AppState>, nickname: Option<String>, folder: Option<PathBuf>) -> Res<PathBuf> {
     let e = state.engine();
-    blocking(move || {
-        let snap = FleetSnapshot::new(nickname, e.snapshot().clone(), hardware::capture(), Some(facts::readiness(&e, false)));
-        let dir = folder.map(PathBuf::from).unwrap_or_else(|| e.paths.fleet());
-        std::fs::create_dir_all(&dir).map_err(|x| x.to_string())?;
-        snap.save(&dir).map_err(err)
-    })
-    .await
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct FleetView {
-    names: Vec<String>,
-    rows: Vec<DriftRow>,
-    markdown: String,
+    blocking(move || ui::fleet_snapshot(&e, nickname, folder).map_err(err)).await
 }
 
 #[tauri::command]
-async fn fleet_compare(paths: Vec<String>) -> Res<FleetView> {
-    blocking(move || {
-        let snaps = paths.iter().map(|p| FleetSnapshot::load(Path::new(p))).collect::<Result<Vec<_>, _>>().map_err(err)?;
-        if snaps.len() < 2 {
-            return Err("Choose at least two .roadiesystem files.".into());
-        }
-        Ok(FleetView {
-            names: snaps.iter().map(|s| s.display_name()).collect(),
-            rows: fleet::compare(&snaps),
-            markdown: fleet::markdown(&snaps),
-        })
-    })
-    .await
+async fn fleet_compare(paths: Vec<PathBuf>) -> Res<ui::FleetView> {
+    blocking(move || ui::fleet_compare(&paths).map_err(err)).await
 }
 
 #[tauri::command]
-async fn save_text(state: State<'_, AppState>, path: String, text: String) -> Res<()> {
+async fn save_text(state: State<'_, AppState>, path: PathBuf, text: String) -> Res<()> {
     let e = state.engine();
-    blocking(move || {
-        let p = PathBuf::from(&path);
-        let ext = p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
-        if !matches!(ext.as_str(), "md" | "txt") {
-            return Err("Reports can only be saved as .md or .txt files.".into());
-        }
-        if e.locations.protected().iter().any(|x| roadie_core::paths::is_inside(&p, x)) {
-            return Err("Choose a folder outside ProPresenter's own folders.".into());
-        }
-        util::write_atomic(&p, text.as_bytes()).map_err(err)
-    })
-    .await
+    blocking(move || ui::save_text(&e, &path, &text).map_err(err)).await
 }
 
 #[tauri::command]
 async fn layout_report(state: State<'_, AppState>, on_progress: Channel<ProgressUpdate>) -> Res<String> {
     let e = state.engine();
     let cancel = state.new_cancel();
-    blocking(move || {
-        let ext = ReferenceScanner::new(&e.locations).scan(&progress(on_progress, None), &cancel).ok();
-        Ok(layout::generate(&e.locations, e.snapshot(), 3, ext.as_ref(), false))
-    })
-    .await
+    blocking(move || Ok(ui::layout_report(&e, &progress(on_progress, None), &cancel))).await
 }
 
 /// Experimental: screenshot of ProPresenter's Screen Configuration window.
@@ -748,6 +686,7 @@ fn main() {
             app_info,
             save_settings,
             suppress_advisory,
+            show_all_notes,
             cancel_task,
             reveal,
             scan_live,
@@ -795,6 +734,13 @@ fn main() {
             layout_report,
             capture_screen_config,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Roadie");
+        .build(tauri::generate_context!())
+        .expect("error while running Roadie")
+        .run(|app, event| {
+            // Unpacked .zip archives are removed when they're closed, and
+            // closing the window closes them all.
+            if let tauri::RunEvent::Exit = event {
+                app.state::<AppState>().archives.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            }
+        });
 }

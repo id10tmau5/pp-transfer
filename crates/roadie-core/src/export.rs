@@ -29,7 +29,7 @@ use crate::error::{bytes, Result, RoadieError};
 use crate::external::{self, ExternalReference};
 use crate::fleet::ShowExtras;
 use crate::guard::{GuardReport, TaskKind};
-use crate::model::{ItemCategory, ItemKey, Locations, Platform, Root};
+use crate::model::{AppPaths, ItemCategory, ItemKey, Locations, Platform, Root};
 use crate::paths::{self, file_kind, FileKind};
 use crate::scan;
 use crate::settings::TransferMode;
@@ -37,6 +37,7 @@ use crate::space::{self, SpaceNeed, SpaceReport};
 use crate::speed;
 use crate::support::{self, Cancel, KeepAwake, Phase, Progress, RunLock, RunLog};
 use crate::system::{self, DestinationInfo};
+use crate::unfinished::Unfinished;
 use crate::util;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,6 +56,8 @@ pub struct ExportRequest {
     /// Every outside reference found; those with `included` are copied.
     pub external_references: Vec<ExternalReference>,
     pub extras: Option<ShowExtras>,
+    /// What the archive is for (a hint for the other computer).
+    pub purpose: Option<archive::Purpose>,
 }
 
 impl ExportRequest {
@@ -69,6 +72,7 @@ impl ExportRequest {
             dry_run: false,
             external_references: vec![],
             extras: None,
+            purpose: None,
         }
     }
 }
@@ -93,14 +97,22 @@ pub struct PackageFile {
 #[serde(rename_all = "camelCase")]
 pub struct ExportPreflight {
     pub items: Vec<ManifestItem>,
+    /// Not sent to the window: with a big show it's a very long list.
+    #[serde(skip)]
     pub files: Vec<PackageFile>,
+    pub total_files: usize,
     pub skipped: Vec<String>,
     /// Left out on purpose (cloud workspaces, thumbnails, private settings).
+    #[serde(skip)]
     pub left_out: Vec<String>,
     pub destination: DestinationInfo,
     pub package_name: String,
     pub advisories: Vec<Advisory>,
     pub space: SpaceReport,
+    #[serde(skip)]
+    pub needs: Vec<SpaceNeed>,
+    /// Whether a .zip copy will be made: asked for, and it fits the drive.
+    pub also_zip: bool,
     pub total_bytes: u64,
     pub largest_file: u64,
     /// How long the export should take (writing only; scans are done).
@@ -112,6 +124,9 @@ pub struct ExportPreflight {
 pub struct ExportResult {
     pub package: Option<PathBuf>,
     pub zip: Option<PathBuf>,
+    /// Why there's no .zip copy, when one was asked for. The archive itself
+    /// is complete.
+    pub zip_problem: Option<String>,
     pub manifest: Option<Manifest>,
     pub preflight: ExportPreflight,
     pub log: PathBuf,
@@ -134,11 +149,12 @@ pub fn default_name(computer: &str) -> String {
     format!("Roadie_{}_{}", util::sanitized_file_name(computer), util::stamp(util::unix_now()))
 }
 
-/// folder/base.ext, or "base 2.ext", "base 3.ext" ... if taken.
+/// folder/base.ext, or "base 2.ext", "base 3.ext" ... if taken (also by a
+/// checksum file someone has there).
 pub fn unique_path(folder: &Path, base: &str, ext: &str) -> PathBuf {
     let mut candidate = folder.join(format!("{base}.{ext}"));
     let mut n = 2;
-    while file_kind(&candidate) != FileKind::Missing {
+    while file_kind(&candidate) != FileKind::Missing || file_kind(&sum_file(&candidate)) != FileKind::Missing {
         candidate = folder.join(format!("{base} {n}.{ext}"));
         n += 1;
     }
@@ -146,7 +162,11 @@ pub fn unique_path(folder: &Path, base: &str, ext: &str) -> PathBuf {
 }
 
 /// Space a write of `total` bytes needs at `dest` (archive + optional zip).
+/// On a cloud app's own drive, the files wait on the system drive until
+/// they're uploaded, and the drive's own figure means nothing.
 pub fn space_needs(dest: &Path, total: u64, also_zip: bool) -> Vec<SpaceNeed> {
+    let local = crate::cloud::place_of(dest).filter(|c| c.virtual_drive).and_then(|_| dirs::home_dir());
+    let dest = local.as_deref().unwrap_or(dest);
     let mut v = vec![SpaceNeed::new("Export archive", dest, total)];
     if also_zip {
         v.push(SpaceNeed::new("Zip copy of the archive", dest, total));
@@ -198,8 +218,13 @@ pub fn check_destination(engine: &Engine, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The checksum file next to a .zip.
+pub(crate) fn sum_file(zip: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.sha256", zip.display()))
+}
+
 /// Everything that can be checked without writing anything.
-pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<ExportPreflight> {
+pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog, cancel: &Cancel) -> Result<ExportPreflight> {
     let loc: &Locations = &engine.locations;
     let selection = ItemKey::normalize(&req.selection);
     let externals: Vec<&ExternalReference> = req.external_references.iter().filter(|r| r.included && r.exists).collect();
@@ -218,13 +243,26 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
             selection.push(k.clone());
         }
     }
-    let mut items = Vec::new();
+    let mut items: Vec<ManifestItem> = Vec::new();
+    // Still in the cloud: they download when they're copied.
+    let mut online: BTreeMap<PathBuf, (usize, u64)> = BTreeMap::new();
+    let mut online_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut note_online = |f: &scan::WalkedFile| {
+        if f.online_only {
+            let o = online.entry(f.path.parent().unwrap_or(&f.path).to_path_buf()).or_default();
+            o.0 += 1;
+            o.1 += f.size;
+            online_files.insert(f.path.clone());
+        }
+    };
+    let mut item_at: std::collections::HashMap<ItemKey, usize> = Default::default();
     let mut files: Vec<PackageFile> = Vec::new();
     let mut skipped = Vec::new();
     let mut left_out: Vec<String> = Vec::new();
     let mut packed: BTreeSet<String> = BTreeSet::new();
     let mut unreadable: Vec<String> = Vec::new();
     for key in &selection {
+        cancel.check()?;
         scan::check_library_choice(key, &loc.path_for(key)?)?;
         if scan::is_never_offered(key.root, key.components()[0]) {
             return Err(RoadieError::UnsafePath(format!("{key} is ProPresenter's own program or license data, which Roadie never copies")));
@@ -252,8 +290,8 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
                 continue;
             };
             let size = std::fs::metadata(&source).map(|m| m.len()).unwrap_or(0);
-            let modified = crate::platform::unix_time(std::fs::metadata(&source).and_then(|m| m.modified()));
-            files.push(PackageFile { source, payload_path: key.to_string(), size, modified, reuse: None });
+            // No date: this is Roadie's own fresh copy, which nobody edits.
+            files.push(PackageFile { source, payload_path: key.to_string(), size, modified: None, reuse: None });
             items.push(ManifestItem { key: key.clone(), category: ItemCategory::Preferences, bytes: size, file_count: 1 });
             continue;
         }
@@ -283,6 +321,7 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
             }
             b += f.size;
             n += 1;
+            note_online(f);
             files.push(PackageFile { source: f.path.clone(), payload_path: payload, size: f.size, modified: mtime(&f.path), reuse: None });
         }
         if n == 0 && category == ItemCategory::Preferences {
@@ -290,11 +329,12 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
         }
         // Thumbnails chosen along with their workspace travel inside the
         // workspace's item (archive items never overlap).
-        if let Some(parent) = items.iter_mut().find(|i: &&mut ManifestItem| i.key != *key && i.key.contains(key)) {
-            parent.bytes += b;
-            parent.file_count += n;
+        if let Some(at) = key.containing().filter(|k| k != key).find_map(|k| item_at.get(&k).copied()) {
+            items[at].bytes += b;
+            items[at].file_count += n;
             continue;
         }
+        item_at.insert(key.clone(), items.len());
         items.push(ManifestItem { key: key.clone(), category, bytes: b, file_count: n });
     }
 
@@ -302,6 +342,7 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
     let mut groups: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     let mut taken: BTreeSet<String> = files.iter().map(|f| f.payload_path.clone()).collect();
     for r in externals {
+        cancel.check()?;
         let Some(key) = r.key() else {
             skipped.push(format!("{} (unsupported path)", r.original_path));
             continue;
@@ -314,6 +355,7 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
             if paths::validate_relative(&payload).is_err() || !taken.insert(payload.clone()) {
                 continue;
             }
+            note_online(f);
             files.push(PackageFile { source: f.path.clone(), payload_path: payload, size: f.size, modified: mtime(&f.path), reuse: None });
             let g = groups.entry(r.group_key()).or_default();
             g.0 += f.size;
@@ -355,12 +397,21 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
     let largest = files.iter().map(|f| f.size).max().unwrap_or(0);
 
     // Free space on every drive involved, before anything is written.
-    let space = space::check(&space_needs(dest, total, req.also_zip));
+    // A .zip that could pass the drive's limit for one file isn't started.
+    let zip_fits = info.max_file_bytes.is_none_or(|limit| zip_size_limit(total, files.len()) <= limit);
+    let also_zip = req.also_zip && zip_fits;
+    let mut needs = space_needs(dest, total, also_zip);
+    needs.extend(online.iter().map(|(folder, (_, b))| SpaceNeed::new("Downloading files from the cloud", folder, *b)));
+    let space = space::check(&needs);
 
     let mut adv = advisories::destination(&info, largest);
+    if req.also_zip && !zip_fits {
+        adv.push(advisories::no_room_for_zip(total));
+    }
     if let Some(e) = space.error() {
         adv.push(Advisory::new("destination.space", Severity::Blocker, "Not enough free space", e.to_string(), false));
     }
+    adv.extend(advisories::downloads_first(online.values().map(|o| o.0).sum(), online.values().map(|o| o.1).sum()));
     let cats: BTreeSet<ItemCategory> = items.iter().map(|i| i.category).collect();
     adv.extend(advisories::categories(&cats, false));
     adv.extend(advisories::macro_targets(&cats, &scan::present_categories(loc), false));
@@ -370,7 +421,14 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
     }
     let programs: Vec<String> = files
         .iter()
-        .filter(|f| f.payload_path.starts_with("external/") && crate::validate::looks_like_program(&f.source))
+        .filter(|f| f.payload_path.starts_with("external/"))
+        .filter(|f| {
+            if online_files.contains(&f.source) {
+                crate::validate::named_like_program(&f.source)
+            } else {
+                crate::validate::looks_like_program(&f.source)
+            }
+        })
         .map(|f| f.payload_path.clone())
         .collect();
     adv.extend(advisories::program_files(&programs));
@@ -413,12 +471,13 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
         if req.dry_run { speed::SpeedStore::load(&engine.paths) } else { speed::ensure_measured(&engine.paths, &reads, &[dest.as_path()]) };
     let sources: Vec<(&Path, u64)> = by_drive.iter().map(|(p, b)| (p.as_path(), *b)).collect();
     let estimate =
-        speed::estimate_export(&store, &sources, files.len() as u64, Some(dest), req.also_zip, engine.settings.engine.verify_after_write);
+        speed::estimate_export(&store, &sources, files.len() as u64, Some(dest), also_zip, engine.settings.engine.verify_after_write);
     let package_name =
         util::sanitized_file_name(&req.package_name.clone().unwrap_or_else(|| default_name(&engine.snapshot().computer_name)));
     log.info(&format!("Preflight: {} items, {} files, {} -> {}", items.len(), files.len(), bytes(total), dest.display()));
     Ok(ExportPreflight {
         items,
+        total_files: files.len(),
         files,
         skipped,
         left_out,
@@ -426,10 +485,18 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
         package_name,
         advisories: adv,
         space,
+        needs,
+        also_zip,
         total_bytes: total,
         largest_file: largest,
         estimate,
     })
+}
+
+/// The most a .zip of `files` files with `bytes` bytes can take.
+fn zip_size_limit(bytes: u64, files: usize) -> u64 {
+    // Names and records; compressing never adds more than a few per mille.
+    bytes + bytes / 1000 + files as u64 * 1024 + (1 << 20)
 }
 
 /// Runs the export.
@@ -450,9 +517,12 @@ fn run_inner(engine: &Engine, req: &ExportRequest, log: &RunLog, progress: &Prog
     engine.preconditions()?;
     let _lock = RunLock::acquire(&engine.paths.lock_file())?;
     let _awake = KeepAwake::start();
+    if !req.dry_run {
+        crate::unfinished::clean(&engine.paths);
+    }
 
     progress.begin(Phase::Preflight, 0, 0);
-    let pf = preflight(engine, req, log)?;
+    let pf = preflight(engine, req, log, cancel)?;
     if let Some(b) = advisories::blocker(&pf.advisories) {
         return Err(match pf.space.error() {
             Some(e) => e,
@@ -471,6 +541,7 @@ fn run_inner(engine: &Engine, req: &ExportRequest, log: &RunLog, progress: &Prog
         return Ok(ExportResult {
             package: None,
             zip: None,
+            zip_problem: None,
             manifest: None,
             preflight: pf,
             log: log.path().to_path_buf(),
@@ -481,7 +552,7 @@ fn run_inner(engine: &Engine, req: &ExportRequest, log: &RunLog, progress: &Prog
     }
 
     // Check again right before writing, in case space shrank meanwhile.
-    space::require(&space_needs(&req.destination, pf.total_bytes, req.also_zip))?;
+    space::require(&pf.needs)?;
     progress.set_plan(pf.estimate.plan());
     let guard = engine.guard(TaskKind::Export, cancel, log);
 
@@ -494,25 +565,36 @@ fn run_inner(engine: &Engine, req: &ExportRequest, log: &RunLog, progress: &Prog
         notes: req.notes.clone(),
         external,
         extras: req.extras.clone(),
-        replace: None,
+        purpose: req.purpose,
+        repaired_from: None,
     };
     let (package, manifest) = write_package(engine, &pf.files, &pf.items, &pf.skipped, &opts, log, progress, cancel)?;
 
     if let Some(first) = pf.files.first() {
         speed::learn_export(&engine.paths, &first.source, &req.destination, &progress.stats(), pf.files.len() as u64);
     }
-    let zip = if req.also_zip {
-        let z = zip_package(&package, &req.destination, &pf.package_name, progress, cancel)?;
-        log.info(&format!("Zip copy: {}", z.display()));
+    // From here on the archive is done: a problem with the .zip copy is
+    // reported, not treated as a failed export.
+    let mut zip_problem = (req.also_zip && !pf.also_zip).then(|| "it could be larger than 4 GB, which this drive can't hold".to_string());
+    let mut zip = None;
+    if pf.also_zip {
+        match zip_package(&engine.paths, &package, &req.destination, &pf.package_name, progress, cancel) {
+            Ok(z) => {
+                log.info(&format!("Zip copy: {}", z.display()));
+                zip = Some(z);
+            }
+            Err(e) => {
+                log.warn(&format!("No .zip copy: {e}"));
+                zip_problem = Some(if e == RoadieError::Cancelled { "you cancelled it".into() } else { e.to_string() });
+            }
+        }
         progress.finish_phase();
-        Some(z)
-    } else {
-        None
-    };
+    }
     // Anything edited while it was being copied may be half old, half new.
     let changed_during: Vec<String> = pf
         .files
         .iter()
+        .filter(|f| f.modified.is_some())
         .filter(|f| std::fs::metadata(&f.source).map(|m| m.len()).ok() != Some(f.size) || mtime(&f.source) != f.modified)
         .map(|f| f.payload_path.clone())
         .collect();
@@ -523,6 +605,7 @@ fn run_inner(engine: &Engine, req: &ExportRequest, log: &RunLog, progress: &Prog
     Ok(ExportResult {
         package: Some(package),
         zip,
+        zip_problem,
         manifest: Some(manifest),
         preflight: pf,
         log: log.path().to_path_buf(),
@@ -549,8 +632,9 @@ pub struct PackageOptions<'a> {
     pub notes: Option<String>,
     pub external: Option<Vec<ExternalReference>>,
     pub extras: Option<ShowExtras>,
-    /// Repairs only: the archive this one replaces (same name, swapped in at the end).
-    pub replace: Option<&'a Path>,
+    pub purpose: Option<archive::Purpose>,
+    /// Repairs only: the checksum of the old archive's seal.
+    pub repaired_from: Option<String>,
 }
 
 /// Writes a complete, verified package (exports and pre-import backups).
@@ -565,12 +649,40 @@ pub fn write_package(
     progress: &Progress,
     cancel: &Cancel,
 ) -> Result<(PathBuf, Manifest)> {
-    let final_path = match o.replace {
-        Some(p) => p.to_path_buf(),
-        None => unique_path(o.folder, o.name, archive::EXTENSION),
-    };
+    let final_path = unique_path(o.folder, o.name, archive::EXTENSION);
+    let (built, manifest) = build_package(engine, files, items, skipped, o, &final_path, log, progress, cancel)?;
+    match built.finish(&final_path) {
+        Ok(()) => Ok((final_path, manifest)),
+        Err(failed) => {
+            let (built, e) = *failed;
+            // It's complete and verified; only its name isn't final.
+            let there = built.path().display().to_string();
+            built.keep();
+            Err(RoadieError::Io(format!(
+                "The archive is complete and verified, but it couldn't be given its final name ({e}). It's here: \"{there}\". Rename it to \"{}\" to use it.",
+                final_path.file_name().unwrap_or_default().to_string_lossy()
+            )))
+        }
+    }
+}
+
+/// The first half: everything written and verified beside `final_path`,
+/// under a temporary name.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_package(
+    engine: &Engine,
+    files: &[PackageFile],
+    items: &[ManifestItem],
+    skipped: &[String],
+    o: &PackageOptions,
+    final_path: &Path,
+    log: &RunLog,
+    progress: &Progress,
+    cancel: &Cancel,
+) -> Result<(Unfinished, Manifest)> {
     let final_name = final_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let partial = o.folder.join(format!(".{final_name}.partial-{}", &util::new_id()[..8]));
+    let unfinished = Unfinished::begin(&engine.paths, o.folder.join(format!(".{final_name}.partial-{}", &util::new_id()[..8])))?;
+    let partial = unfinished.path().to_path_buf();
     std::fs::create_dir(&partial).map_err(|e| RoadieError::DestinationNotWritable(format!("{} ({e})", o.folder.display())))?;
     let result = (|| -> Result<Manifest> {
         let payload = partial.join(archive::PAYLOAD);
@@ -631,6 +743,8 @@ pub fn write_package(
             skipped: skipped.to_vec(),
             external_references: o.external.clone(),
             extras: o.extras.clone(),
+            purpose: o.purpose,
+            repaired_from: o.repaired_from.clone(),
         };
         let manifest_data = serde_json::to_vec_pretty(&manifest)?;
         util::write_atomic(&partial.join(archive::MANIFEST), &manifest_data)?;
@@ -675,50 +789,44 @@ pub fn write_package(
         let _ = std::fs::copy(log.path(), logs.join(format!("{kind}.log")));
         Ok(manifest)
     })();
-    match result {
-        Ok(m) if o.replace.is_some() => {
-            // Swap: old aside, new in, then remove the old one. If the swap
-            // fails, the old archive goes back exactly as it was.
-            let aside = o.folder.join(format!(".{final_name}.old-{}", &util::new_id()[..8]));
-            std::fs::rename(&final_path, &aside).map_err(|e| {
-                let _ = std::fs::remove_dir_all(&partial);
-                RoadieError::Io(format!("Couldn't replace \"{}\": {e}", final_path.display()))
-            })?;
-            if let Err(e) = std::fs::rename(&partial, &final_path) {
-                let _ = std::fs::rename(&aside, &final_path);
-                let _ = std::fs::remove_dir_all(&partial);
-                return Err(RoadieError::Io(format!("Couldn't replace \"{}\": {e}", final_path.display())));
-            }
-            if let Err(e) = std::fs::remove_dir_all(&aside) {
-                log.warn(&format!("The old copy {} couldn't be removed ({e}); it's safe to delete.", aside.display()));
-            }
-            Ok((final_path, m))
-        }
-        Ok(m) => {
-            std::fs::rename(&partial, &final_path).map_err(|e| {
-                let _ = std::fs::remove_dir_all(&partial);
-                RoadieError::Io(format!("Couldn't finish \"{}\": {e}", final_path.display()))
-            })?;
-            Ok((final_path, m))
-        }
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&partial);
-            Err(e)
-        }
-    }
+    result.map(|m| (unfinished, m))
 }
 
 /// Single-file .zip copy of a package plus a .sha256 next to it. Media is
 /// stored (already compressed); everything else is deflated.
-pub fn zip_package(package: &Path, folder: &Path, base: &str, progress: &Progress, cancel: &Cancel) -> Result<PathBuf> {
+pub fn zip_package(paths: &AppPaths, package: &Path, folder: &Path, base: &str, progress: &Progress, cancel: &Cancel) -> Result<PathBuf> {
     let target = unique_path(folder, base, "zip");
-    let partial = folder.join(format!(".{}.partial-{}", target.file_name().unwrap_or_default().to_string_lossy(), &util::new_id()[..8]));
     let top = package.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let result = (|| -> Result<()> {
-        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&partial).map_err(RoadieError::from)?;
+    let (zip, sum) = build_zip(paths, package, &top, &target, progress, cancel)?;
+    // The checksum file first: a .zip is never there without it.
+    sum.finish(&sum_file(&target)).map_err(|failed| RoadieError::from(failed.1))?;
+    if let Err(failed) = zip.finish(&target) {
+        let _ = std::fs::remove_file(sum_file(&target));
+        return Err(RoadieError::Io(format!("Couldn't finish \"{}\": {}", target.display(), failed.1)));
+    }
+    Ok(target)
+}
+
+/// The first half: the .zip of `package` (as folder `top` inside it) and its
+/// checksum file, both complete under temporary names beside `target`.
+pub(crate) fn build_zip(
+    paths: &AppPaths,
+    package: &Path,
+    top: &str,
+    target: &Path,
+    progress: &Progress,
+    cancel: &Cancel,
+) -> Result<(Unfinished, Unfinished)> {
+    let name = target.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let temp = target.with_file_name(format!(".{name}.partial-{}", &util::new_id()[..8]));
+    let unfinished = Unfinished::begin(paths, temp.clone())?;
+    {
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp).map_err(RoadieError::from)?;
         let mut zip = zip::ZipWriter::new(std::io::BufWriter::new(file));
         let all = package_files(package)?;
         progress.begin(Phase::Compressing, all.len() as u64, all.iter().map(|f| f.size).sum());
+        // In chunks, so big media files move the bar (and can be cancelled) as they go.
+        let mut buf = vec![0u8; 1 << 20];
         for f in all {
             cancel.check()?;
             let name = format!("{top}/{}", f.relative);
@@ -729,8 +837,6 @@ pub fn zip_package(package: &Path, folder: &Path, base: &str, progress: &Progres
                 .large_file(f.size >= u32::MAX as u64);
             zip.start_file(name.as_str(), opts).map_err(|e| RoadieError::Io(format!("zip: {e}")))?;
             let mut src = std::fs::File::open(&f.path).map_err(RoadieError::from)?;
-            // In chunks, so big media files move the bar (and can be cancelled) as they go.
-            let mut buf = vec![0u8; 1 << 20];
             progress.set_item(&f.relative);
             loop {
                 cancel.check()?;
@@ -745,22 +851,86 @@ pub fn zip_package(package: &Path, folder: &Path, base: &str, progress: &Progres
         }
         let mut inner = zip.finish().map_err(|e| RoadieError::Io(format!("zip: {e}")))?;
         inner.flush().map_err(RoadieError::from)?;
-        inner.get_ref().sync_all().map_err(RoadieError::from)?;
-        Ok(())
-    })();
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(&partial);
-        return Err(e);
+        support::flush_file(inner.get_ref()).map_err(RoadieError::from)?;
     }
-    let size = std::fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
+    let size = std::fs::metadata(&temp).map(|m| m.len()).unwrap_or(0);
     progress.begin(Phase::Finalizing, 1, size);
     progress.set_item("Checksumming the .zip copy");
-    let digest = support::sha256_file_progress(&partial, progress, cancel)?;
+    let digest = support::sha256_file_progress(&temp, progress, cancel)?;
     progress.advance(1, "Checksumming the .zip copy");
-    std::fs::rename(&partial, &target).map_err(RoadieError::from)?;
-    let name = target.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    util::write_atomic(&PathBuf::from(format!("{}.sha256", target.display())), format!("{digest}  {name}\n").as_bytes())?;
-    Ok(target)
+    let sum = Unfinished::begin(paths, sum_file(&temp))?;
+    util::write_atomic(sum.path(), format!("{digest}  {name}\n").as_bytes())?;
+    Ok((unfinished, sum))
+}
+
+/// The .zip copies of `package` in its folder, and whether each is up to
+/// date. Told by the seal inside, never by name: other people's .zip files
+/// can have the same name.
+pub(crate) fn own_zips(package: &Path) -> Vec<(PathBuf, bool)> {
+    let limit = 1 << 20;
+    let Ok(seal) = std::fs::read(package.join(archive::SEAL)) else { return vec![] };
+    let before = util::load_json::<serde_json::Value>(&package.join(archive::MANIFEST), archive::MAX_MANIFEST_BYTES)
+        .ok()
+        .and_then(|m| m.get("repairedFrom")?.as_str().map(str::to_string));
+    let folder = package.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = e.path();
+        let is_zip = path.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip")) && !e.file_name().to_string_lossy().starts_with('.');
+        if !is_zip || file_kind(&path) != FileKind::File {
+            continue;
+        }
+        let Some(inside) = std::fs::File::open(&path).ok().and_then(|f| seal_inside(f, limit)) else { continue };
+        if inside == seal {
+            out.push((path, true));
+        } else if before.as_deref() == Some(support::sha256_bytes(&inside).as_str()) {
+            out.push((path, false));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// "<name>.roadie/Seal.json" in a .zip.
+fn seal_inside(f: std::fs::File, limit: u64) -> Option<Vec<u8>> {
+    let mut zip = zip::ZipArchive::new(f).ok()?;
+    let at = (0..zip.len()).find(|i| {
+        let name = zip.name_for_index(*i).and_then(|n| n.ok()).map(|n| n.to_string()).unwrap_or_default();
+        name.split_once('/').is_some_and(|(top, rest)| rest == archive::SEAL && top.ends_with(&format!(".{}", archive::EXTENSION)))
+    })?;
+    let mut data = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(zip.by_index(at).ok()?, limit), &mut data).ok()?;
+    Some(data)
+}
+
+/// Removes an archive that a newer one replaces, with its .zip copies.
+pub fn discard(engine: &Engine, package: &Path) -> Result<()> {
+    let _lock = RunLock::acquire(&engine.paths.lock_file())?;
+    if package.extension().is_none_or(|x| x != archive::EXTENSION) || crate::validate::read_sealed(package).is_err() {
+        return Err(RoadieError::ArchiveInvalid("It isn't an undamaged Roadie archive, so it wasn't removed.".into()));
+    }
+    let zips = own_zips(package);
+    std::fs::remove_dir_all(package).map_err(RoadieError::from)?;
+    for (zip, _) in zips {
+        remove_zip(&zip);
+    }
+    Ok(())
+}
+
+/// Removes a .zip and its checksum file, if that one is about this .zip.
+fn remove_zip(zip: &Path) {
+    let name = zip.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let sum = sum_file(zip);
+    if is_sum_of(&sum, &name) {
+        let _ = std::fs::remove_file(&sum);
+    }
+    let _ = std::fs::remove_file(zip);
+}
+
+/// A checksum file with one line, naming `name`.
+pub(crate) fn is_sum_of(sum: &Path, name: &str) -> bool {
+    std::fs::metadata(sum).is_ok_and(|m| m.len() < 4096)
+        && std::fs::read_to_string(sum).is_ok_and(|t| t.trim_end().split_once("  ").is_some_and(|(h, n)| h.len() == 64 && n == name))
 }
 
 /// Every file in a package, including names `scan::walk` ignores, but
@@ -774,6 +944,7 @@ fn package_files(root: &Path) -> Result<Vec<scan::WalkedFile>> {
                 path: p.to_path_buf(),
                 relative: rel.into(),
                 size: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+                online_only: false,
             }),
             FileKind::Dir => {
                 let mut names: Vec<String> =

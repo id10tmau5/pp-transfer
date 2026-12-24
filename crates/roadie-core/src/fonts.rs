@@ -304,6 +304,8 @@ pub fn references(fonts: &[FontUse], include: bool) -> Vec<ExternalReference> {
             referenced_by: by,
             is_program: false,
             included: include,
+            online_only_files: 0,
+            online_only_bytes: 0,
         });
     }
     out

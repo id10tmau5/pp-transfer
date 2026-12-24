@@ -83,6 +83,28 @@ pub fn load_json<T: DeserializeOwned>(path: &Path, limit: u64) -> Result<T> {
     serde_json::from_slice(&data).map_err(|e| RoadieError::ArchiveInvalid(format!("\"{}\" couldn't be read ({e}).", path.display())))
 }
 
+/// Renames a file or folder. On Windows another program (a virus scanner, a
+/// cloud app) can hold it open for a moment, so there it's tried again for
+/// up to 10 seconds.
+pub fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut pause = 50;
+    loop {
+        match fs::rename(from, to) {
+            Err(e) if cfg!(windows) && held_open(e.raw_os_error()) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(pause));
+                pause = (pause * 2).min(1000);
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Windows: access denied, sharing violation, lock violation.
+fn held_open(code: Option<i32>) -> bool {
+    matches!(code, Some(5 | 32 | 33))
+}
+
 /// Writes JSON atomically: temp file, flush to disk, rename.
 pub fn save_json<T: Serialize>(value: &T, path: &Path) -> Result<()> {
     let data = serde_json::to_vec_pretty(value)?;
@@ -98,16 +120,17 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     {
         let mut f = fs::File::create(&tmp).ctx("write", &tmp)?;
         f.write_all(data).ctx("write", &tmp)?;
-        f.sync_all().ctx("write", &tmp)?;
+        crate::support::flush_file(&f).ctx("write", &tmp)?;
     }
-    fs::rename(&tmp, path).map_err(|e| {
+    rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         RoadieError::Io(format!("Couldn't save \"{}\": {e}", path.display()))
     })
 }
 
 /// File name safe on macOS and Windows: no path separators, reserved
-/// characters or control characters; trimmed; never empty.
+/// characters or control characters, no names Windows reserves; trimmed;
+/// short enough for every drive (they count bytes); never empty.
 pub fn sanitized_file_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -117,13 +140,26 @@ pub fn sanitized_file_name(name: &str) -> String {
             c => c,
         })
         .collect();
-    let trimmed = cleaned.trim().trim_end_matches('.').trim();
-    if trimmed.is_empty() {
+    let tidy = |n: &str| n.trim().trim_end_matches('.').trim().to_string();
+    let mut end = 0;
+    for (i, c) in cleaned.trim_start().char_indices().take(120) {
+        if i + c.len_utf8() > MAX_NAME_BYTES {
+            break;
+        }
+        end = i + c.len_utf8();
+    }
+    let short = tidy(&cleaned.trim_start()[..end]);
+    if short.is_empty() {
         "Roadie-Export".to_string()
+    } else if crate::paths::windows_name_problem(&short).is_some() {
+        format!("Roadie-{short}")
     } else {
-        trimmed.chars().take(120).collect()
+        short
     }
 }
+
+/// Room for an ending and Roadie's temporary names within the usual 255.
+const MAX_NAME_BYTES: usize = 180;
 
 #[cfg(test)]
 mod tests {
@@ -142,5 +178,15 @@ mod tests {
         assert_eq!(sanitized_file_name("a/b:c*?"), "a-b-c--");
         assert_eq!(sanitized_file_name("  ..  "), "Roadie-Export");
         assert_eq!(hex(&[0, 255, 16]), "00ff10");
+        let korean = sanitized_file_name(&"찬양".repeat(60));
+        assert!(korean.len() <= MAX_NAME_BYTES && korean.chars().count() == 60, "{korean}");
+        assert_eq!(sanitized_file_name("CON"), "Roadie-CON");
+        assert_eq!(sanitized_file_name("Easter 2027"), "Easter 2027");
+        assert_eq!(sanitized_file_name(&format!("{}. x", "a".repeat(119))), "a".repeat(119));
+    }
+
+    #[test]
+    fn only_a_busy_file_is_tried_again() {
+        assert!(held_open(Some(32)) && held_open(Some(5)) && !held_open(Some(2)) && !held_open(None));
     }
 }

@@ -18,6 +18,7 @@
         "minWidth": 900,
         "minHeight": 640,
         "resizable": true,
+        "zoomHotkeysEnabled": true,
         "backgroundColor": "#07090C"
       }
     ],

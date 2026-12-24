@@ -147,6 +147,7 @@ impl NameCache {
 }
 
 /// `safe_destination_with` for a single path.
+#[cfg(test)]
 pub fn safe_destination(base: &Path, relative: &str) -> Result<PathBuf> {
     safe_destination_with(base, relative, Some(&NameCache::default()))
 }

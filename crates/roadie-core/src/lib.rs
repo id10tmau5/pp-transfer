@@ -15,6 +15,7 @@
 
 pub mod advisories;
 pub mod archive;
+pub mod cloud;
 pub mod decoders;
 pub mod disclaimer;
 pub mod engine;
@@ -44,6 +45,7 @@ pub mod speed;
 pub mod support;
 pub mod system;
 pub mod ui;
+pub mod unfinished;
 pub mod util;
 pub mod validate;
 

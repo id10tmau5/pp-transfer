@@ -25,7 +25,7 @@ use crate::space::{self, SpaceNeed};
 use crate::support::{self, Cancel, Phase, Progress, RunLog};
 use crate::util;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Hard limits for untrusted zips.
@@ -47,6 +47,8 @@ pub struct ValidatedArchive {
     pub program_files: Vec<String>,
     /// Temporary folder to delete when done (zips only).
     pub extracted_to: Option<PathBuf>,
+    /// Shows other Roadies that this folder is in use.
+    held: std::sync::Mutex<Option<support::RunLock>>,
     /// Listed name -> name on disk, where they're spelled with different
     /// Unicode forms (a USB stick or share can change that on the way).
     pub respelled: BTreeMap<String, String>,
@@ -126,7 +128,8 @@ impl ValidatedArchive {
 
     pub fn cleanup(&self) {
         if let Some(dir) = &self.extracted_to {
-            let _ = std::fs::remove_dir_all(dir);
+            let lock = self.held.lock().unwrap_or_else(|p| p.into_inner()).take();
+            crate::unfinished::release(dir, lock);
         }
     }
 }
@@ -186,8 +189,13 @@ pub const PROGRAM_EXTENSIONS: [&str; 41] = [
 /// its header. The executable permission isn't used: Macs can report it for
 /// every file on a FAT or exFAT USB stick and on some network shares.
 pub fn looks_like_program(path: &Path) -> bool {
+    named_like_program(path) || std::fs::File::open(path).is_ok_and(|mut f| has_program_header(&mut f))
+}
+
+/// By its extension alone, without opening it.
+pub fn named_like_program(path: &Path) -> bool {
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    PROGRAM_EXTENSIONS.contains(&ext.as_str()) || std::fs::File::open(path).is_ok_and(|mut f| has_program_header(&mut f))
+    PROGRAM_EXTENSIONS.contains(&ext.as_str())
 }
 
 /// Checks the whole header, not just its first two letters: ProPresenter's
@@ -343,6 +351,7 @@ pub fn safe_unzip(zip_path: &Path, work: &Path, log: &RunLog, progress: &Progres
     // 3. Extract, counting real bytes (sizes in the zip can lie).
     progress.begin(Phase::Unpacking, plan.len() as u64, total);
     let mut written: u64 = 0;
+    let mut buf = vec![0u8; 1 << 20];
     for (i, name, is_dir) in plan {
         cancel.check()?;
         // A new folder: other spellings of a name are matched up later.
@@ -358,7 +367,19 @@ pub fn safe_unzip(zip_path: &Path, work: &Path, log: &RunLog, progress: &Progres
         let declared = entry.size();
         let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&target).map_err(RoadieError::from)?;
         let mut limited = entry.take(declared + 1);
-        let n = std::io::copy(&mut limited, &mut out).map_err(|e| RoadieError::ArchiveInvalid(format!("zip entry {name}: {e}")))?;
+        // In chunks, so a big video moves the bar and can be cancelled.
+        progress.set_item(&name);
+        let mut n = 0u64;
+        loop {
+            cancel.check()?;
+            let got = limited.read(&mut buf).map_err(|e| RoadieError::ArchiveInvalid(format!("zip entry {name}: {e}")))?;
+            if got == 0 {
+                break;
+            }
+            out.write_all(&buf[..got]).map_err(RoadieError::from)?;
+            n += got as u64;
+            progress.add_bytes(got as u64);
+        }
         if n != declared {
             return Err(RoadieError::ArchiveInvalid(format!("zip entry {name} isn't the size it claims")));
         }
@@ -366,7 +387,6 @@ pub fn safe_unzip(zip_path: &Path, work: &Path, log: &RunLog, progress: &Progres
         if written > total {
             return Err(RoadieError::ArchiveInvalid("The .zip file unpacks larger than it claims.".into()));
         }
-        progress.add_bytes(n);
         progress.advance(1, &name);
     }
     progress.finish_phase();
@@ -471,7 +491,7 @@ pub fn validate_package(
         check_place(&key, true)?;
     }
     // Item names get the same checks as files: an item with no files must
-    // not be able to point an import (or Clear & replace) at a forbidden
+    // not be able to point an import (or Clear out and replace) at a forbidden
     // place. And each item's file count must match the checksum list.
     for item in &manifest.items {
         check_place(&item.key, false)?;
@@ -531,7 +551,8 @@ pub fn validate_package(
     }
 
     // 4. Re-hash everything.
-    let total: u64 = on_disk.iter().filter(|(p, _)| !clutter.contains(p)).map(|(_, size)| size).sum();
+    let ignored: BTreeSet<&String> = clutter.iter().collect();
+    let total: u64 = on_disk.iter().filter(|(p, _)| !ignored.contains(p)).map(|(_, size)| size).sum();
     progress.begin(Phase::Validating, checksums.len() as u64, total);
     let mut bad = Vec::new();
     let mut programs = Vec::new();
@@ -570,9 +591,26 @@ pub fn validate_package(
         checksums,
         program_files: programs,
         extracted_to,
+        held: Default::default(),
         respelled,
         clutter,
     })
+}
+
+/// An archive's list of contents, read without checking anything: only good
+/// for asking the right questions early. `open` decides what's trusted.
+pub fn peek(path: &Path) -> Option<Manifest> {
+    let data = if file_kind(path) == FileKind::Dir {
+        read_limited(&path.join(archive::MANIFEST), archive::MAX_MANIFEST_BYTES).ok()?
+    } else {
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()?;
+        let wanted = |n: &str| n.split_once('/').is_some_and(|(_, rest)| rest == archive::MANIFEST);
+        let at = (0..zip.len()).find(|i| zip.name_for_index(*i).and_then(|n| n.ok()).is_some_and(|n| wanted(&n)))?;
+        let mut data = Vec::new();
+        zip.by_index(at).ok()?.take(archive::MAX_MANIFEST_BYTES).read_to_end(&mut data).ok()?;
+        data
+    };
+    serde_json::from_slice(&data).ok()
 }
 
 /// Opens a .roadie folder or .zip and verifies everything.
@@ -583,10 +621,12 @@ pub fn open(engine: &Engine, path: &Path, progress: &Progress, cancel: &Cancel) 
         let is_zip = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
         if is_zip {
             let work = engine.paths.work().join(format!("unzip-{}", util::new_id()));
+            let lock = crate::unfinished::hold(&work)?;
             let unpacked = safe_unzip(path, &work, &log, progress, cancel)
                 .and_then(|pkg| validate_package(&pkg, path, Some(work.clone()), &log, progress, cancel));
-            if unpacked.is_err() {
-                let _ = std::fs::remove_dir_all(&work);
+            match &unpacked {
+                Ok(a) => *a.held.lock().unwrap_or_else(|p| p.into_inner()) = Some(lock),
+                Err(_) => crate::unfinished::release(&work, Some(lock)),
             }
             unpacked
         } else {

@@ -70,8 +70,8 @@ Download the file for your system from [Releases](../../releases). Every release
 **macOS 14 Sonoma or later (Apple Silicon or Intel)**, the same as current ProPresenter releases
 
 1. Open the `.dmg` and drag **Roadie for ProPresenter** to Applications.
-2. The first time you open it, macOS blocks it, because the app is open source and isn't notarized by Apple (it only carries a free, "ad-hoc" signature). Click **Done**, not *Move to Trash*, then go to **System Settings ▸ Privacy & Security**, scroll down, and click **Open Anyway** next to "Roadie". You only need to do this once per Mac.
-3. If macOS asks, allow access to **Documents** (where older ProPresenter versions keep their files). If you use USB drives, allow **removable volumes** too.
+2. The first time you open it, macOS blocks it, because the app is open source and isn't notarized by Apple (it only carries a free, "ad-hoc" signature). Click **Done**, not *Move to Trash*, then go to **System Settings ▸ Privacy & Security**, scroll down, and click **Open Anyway** next to "Roadie". The button appears for about an hour after you tried to open Roadie; if it's gone, open Roadie again. macOS asks again for each new version you install.
+3. If macOS asks, allow access to **Documents** (where older ProPresenter versions keep their files). If you use USB drives, network folders or a cloud folder, allow those too. macOS can ask again after an update.
 
 **Windows 10 (1903 or later) or Windows 11, 64-bit**
 
@@ -99,23 +99,23 @@ Exporting only **reads** ProPresenter's folders; nothing on that computer change
 The first screen shows a rough time guide for exporting everything, plus a few minutes for your choices.
 
 1. **How.** Choose how you'll pick what goes in.
-   - **Guided:** describe your situation, and Roadie works out what to take. You don't need to know how ProPresenter stores things. It asks what you're trying to do (run the service elsewhere, update a computer, replace this one, keep a safety copy, or share a few things), whether the other computer has the same screens, whether it should start the same things by itself, and how you'll get the archive there. No answer is picked for you, only questions that apply are shown, and every one has a safe **"Not sure"**. Then **What we'll take** lists every part in plain words with its size and the reason it's in or out, outside files included. Tick or untick anything.
+   - **Guided:** describe your situation, and Roadie works out what to take. You don't need to know how ProPresenter stores things. It asks what you're trying to do (run the service elsewhere, send the latest changes, replace this computer, keep a safety copy, or share a few things) and, where it matters, whether the other computer has the same screens, whether it should start the same things by itself, and how you'll get the archive there. No answer is picked for you, only questions that apply are shown, and every one has a safe **"Not sure"**. Then **What we'll take** lists every part in plain words with its size and the reason it's in or out, outside files included. Tick or untick anything. Parts that ProPresenter keeps as one set (service orders, lower thirds, messages, timers, macros) say so, because the whole set is swapped on the other computer. Songs in ProPresenter Cloud and Bibles stay behind, and that's said at the top of the list. If you go back and change an answer, choices that still fit are kept.
    - **Advanced:** everything that exists, shown as an expandable tree, grouped **by category** (Media, Libraries, Calendar…) or **by folder** (nested the way it sits on disk). Each category and folder shows its file count and total size, and ticking it covers everything inside. Tick exactly what you want, down to single files.
    - **Everything:** all of it in one step. You confirm a warning for each machine-specific item.
 
    **Thumbnail previews** are left out unless you ask for them: a switch in Everything, "Preview pictures" in Guided's list, and their own row in the tree in Advanced. A **Not offered on purpose** note lists anything Roadie deliberately leaves out on this computer, such as ProPresenter Cloud workspaces.
 
    Below your choices, a running total shows how many items, files and how much space you've selected. In case you're short on space or time, fine print names the big parts you could leave out, with their sizes: parts the show runs without (thumbnails, app preferences), and parts that are only optional in certain cases, such as media the other computer already has. If the destination is already known and the selection won't fit, it says so.
-2. **Outside files** (part of What we'll take in Guided). Roadie looks for media and other files the show uses from *outside* ProPresenter's folders (Dropbox, Desktop, Downloads, other drives), and you choose whether to bring them. Files that are already missing on this computer are listed too.
-3. **Destination.** The size of your selection is shown, and any destination without enough room for it is marked. Dropbox and other cloud folders are found automatically, and Guided only lists the kind of place you said you'd use. You can also pick a USB or external drive, or any folder. The drive's format is checked: FAT32 drives can't hold files over 4 GB. You can also add a single-file `.zip` copy, and switch on a **dry run** that checks and plans everything but writes nothing.
+2. **Outside files** (part of What we'll take in Guided). Roadie looks for media and other files the show uses from *outside* ProPresenter's folders (a cloud folder, Desktop, Downloads, other drives), and you choose whether to bring them. Files that are only in the cloud aren't downloaded while looking; Roadie says how much would be downloaded if you bring them. Files that are already missing on this computer are listed too.
+3. **Destination.** The size of your selection is shown, and any destination without enough room for it is marked. [Cloud folders](#cloud-folders) and connected drives are found automatically, and Guided only lists the kind of place you said you'd use. You can also pick any other folder. Nothing is picked for you; the export folder from Settings comes first in the list. Roadie only looks at the places it lists. It writes a small test file, removed at once, to the one you choose. The drive's format is checked: FAT32 drives can't hold files over 4 GB, and a `.zip` that would be bigger is left out with a note. You can also add a single-file `.zip` copy, and switch on a **dry run** that checks and plans everything but writes nothing.
 4. **Review.** You see every item and its size, and **how long it should take** for your exact choices and destination (a range, plus the time of day it should finish). A **free-space table** shows each drive that will be written to, what it's for, how much is needed (with a safety margin) and how much is free. Warnings are listed, and serious ones need a tick to confirm. If you chose macros without other parts they can trigger (props, messages, timers…), a note reminds you. You can also save your choices as a **profile**.
-5. **Export.** See [Progress while it runs](#progress-while-it-runs). Files are copied and hashed, then everything is re-read and verified. Only then is the archive renamed into place, so an interrupted export never looks complete.
+5. **Export.** See [Progress while it runs](#progress-while-it-runs). Files are copied and hashed, then everything is re-read and verified. Only then is the archive renamed into place, so an interrupted export never looks complete. Guided ends with the next steps for a USB stick, a cloud folder, a single file or a safety copy.
 
 ### Import (on the receiving computer)
 
 1. **Open** a `.roadie` folder or its `.zip`. It is **fully verified** before you decide anything. A damaged, incomplete or altered archive is refused. Files the system adds when someone browses the folder (such as `.DS_Store`, or `._` files on a USB drive) are ignored, listed and never imported.
 2. **About.** See where the archive came from, a version table (source vs this computer), missing fonts and Bibles, differences in screens and audio, and any notes about moving between macOS and Windows.
-3. **Choose** what this computer should get (Guided, Advanced or Everything). Guided asks what this computer is for, whether anyone changed songs or slides here that you want to keep, and whether the screens and equipment are the same (Roadie shows how many screens each computer had). Then **What we'll bring in** lists every part with the reason. Outside files go to the matching place by themselves, and you're only asked when there isn't one. The same sizes, running total and space-saving tips as on export are shown, and a heads-up appears if the selection won't fit on ProPresenter's drive here. Screen/output setup and app preferences are **never** imported unless you explicitly ask for them. If the archive stores the show differently from this computer (a classic workspace vs ProPresenter 22's workspace library), the review screen warns that ProPresenter may not show it: try it first, and use Undo if needed. If the archive holds thumbnail previews, they're left out unless you ask for them. App preferences are only offered when both computers are Macs or both are Windows, and this computer keeps its own passwords, show-folder location and identity.
+3. **Choose** what this computer should get (Guided, Advanced or Everything). Guided asks what you're doing (getting the latest changes, running the service here, taking over, bringing changes back, putting this computer back from its own copy, or taking a few things), whether anyone changed something here that you want to keep and, where it matters, whether the screens and equipment are the same (Roadie shows how many screens each computer had). **"Not sure" never replaces anything that's already here.** If both computers have a ProPresenter 22 library, only one can be here: Roadie shows the size and date of each, and the comparison has one button to use the other one. Then **What we'll bring in** lists every part with the reason. Outside files go to the matching place by themselves, and you're only asked when there isn't one. The same sizes, running total and space-saving tips as on export are shown, and a heads-up appears if the selection won't fit on ProPresenter's drive here. Screen/output setup and app preferences are **never** imported unless you explicitly ask for them. If the archive stores the show differently from this computer (a classic workspace vs ProPresenter 22's workspace library), the review screen warns that ProPresenter may not show it: try it first, and use Undo if needed. If the archive holds thumbnail previews, they're left out unless you ask for them. App preferences are only offered when both computers are Macs or both are Windows, and this computer keeps its own passwords, show-folder location and identity.
 4. **Outside files** (if you chose any). Choose where each group goes:
    - **The same place, adjusted for this computer's user.** For example, `~/Downloads/x` goes to this user's Downloads, Windows' Videos maps to macOS' Movies, and a drive goes to the drive with the same name. ProPresenter stores links as "standard folder + relative path", so it usually finds the files with no extra setup.
    - **A folder I choose.** The folder structure is kept.
@@ -136,7 +136,7 @@ The first screen shows a rough time guide for exporting everything, plus a few m
 
    Databases move together with their side files (`-wal`, `-shm`, `-journal`), so one computer's database never meets another's leftovers. If any part of the workspace library would have to be left out, none of it is imported.
 
-   You can also save an **extra backup copy** of everything that's about to change, to Dropbox or a drive.
+   You can also save an **extra backup copy** of everything that's about to change, to a cloud folder or a drive.
 6. **Review.** See exactly what will happen, how long it should take, the free-space table, and every warning.
 7. **Import.** Before anything changes, free space is checked again on every drive the import touches: ProPresenter's folders, outside-file folders, the restore point and the backup folder. If one is short, the import stops and nothing changes. Every file written is verified (see [Progress while it runs](#progress-while-it-runs)). If anything fails, or you press Cancel, **everything is rolled back automatically**.
 8. **Done.** The **Undo this import** button is right there. Past imports are listed under **Restore points**.
@@ -147,7 +147,7 @@ The first screen shows a rough time guide for exporting everything, plus a few m
 - **A bar for each step** (checking, copying, verifying, compressing…) with files and bytes. Bars that are still working pulse with a soft glow and a moving highlight, so you can tell it isn't frozen during a long single file. They turn amber while paused and go still when done.
 - **"Where it's at" side panel:** every step (done ✓, now ▶, still to come ○), every item you chose with the one being worked on highlighted and its own small bar, the exact file being worked on, and the last few files finished. Familiar names going by make it easy to judge how far along it really is.
 - **Why it can look long.** The **i** next to every time estimate explains it. Roadie deliberately goes over your show two to four times: it checksums each file while copying, reads it back to verify, and does it again for a `.zip`. Imports also compare first, save a restore point, and verify after writing.
-- **How estimates work.** Before a task, Roadie times a quick test on each drive involved (it reads and writes a 64 MB temporary file, which is deleted straight away, and skips the write test on a drive with less than 1 GB free). After every real run it learns each drive's actual speed, so estimates improve over time. Speeds are kept in `speeds.json` in Roadie's own folder. Dropbox's upload afterwards isn't included.
+- **How estimates work.** Before a task, Roadie times a quick test on each drive involved (it reads and writes a 64 MB temporary file, which is deleted straight away, and skips the write test on a drive with less than 1 GB free). After every real run it learns each drive's actual speed, so estimates improve over time. Speeds are kept in `speeds.json` in Roadie's own folder. Uploading to a cloud service afterwards isn't included.
 
 ### If ProPresenter is opened mid-task
 
@@ -165,7 +165,7 @@ Opening it anyway is logged and noted on the result screen, along with what to c
   - *Export:* only the changed files are copied again. Unchanged files are hard-linked from the existing archive, which is instant, or copied where the drive can't link. Then every file is verified, and the `.zip` is rebuilt. The repaired archive is built next to the old one and swapped in only after it verifies, so a failed repair leaves the old archive exactly as it was.
   - *Import:* the archive's copy of each changed file is put back inside a new restore point. Then **every** imported file is checked. If anything still doesn't match, the repair undoes itself. A successful repair can also be undone later.
 - **Redo the whole thing.**
-  - *Export:* your choices are kept and you go straight to Review. The old archive is removed only after the new one verifies.
+  - *Export:* your choices are kept and you go straight to Review. If you leave them as they are, the old archive is removed once the new one verifies. If you change something, the old one stays. Review says which it'll be.
   - *Import:* the import is undone first, then you're taken back to compare and review with the same choices. The archive doesn't need verifying again.
 - **Not sure** follows Roadie's suggestion. Roadie suggests a repair when no more than 50 files changed and together they're either under 64 MB or less than half of the show; otherwise it suggests redoing it all.
 
@@ -210,16 +210,25 @@ On Windows, Roadie never assumes `C:`. Documents, Videos, AppData and the other 
 
 - **Automatic updates:** whether macOS or Windows may install updates (and restart) by itself, and whether ProPresenter updates itself.
 - **Backups:** Time Machine on macOS, File History on Windows. If you use another backup tool, you can skip this check on that computer.
-- **Cloud folders:** counts **online-only** files in Dropbox, OneDrive, iCloud or Google Drive, so you can make the folder available offline before the service.
+- **Cloud folders:** counts **online-only** files in every [cloud folder](#cloud-folders), so you can make the folder available offline before the service. It names the menu option that service uses. Cloud services that show up as a drive of their own can't be checked this way, and Roadie says so.
 - **NDI and Planning Center:** whether NDI software is installed, and a reminder that sign-ins don't travel with files.
 - **Bibles:** lists installed Bible modules. Imports warn when the source computer had Bibles this one doesn't. Bibles are licensed per computer and are never copied.
 - **Screens and audio:** displays, resolutions, graphics and audio devices, with no serial numbers. This record is saved in every export, so the receiving computer can tell you what's different.
 
 After each import, a **rehearsal reminder** suggests a run-through. You can turn it off in Settings.
 
+### Cloud folders
+
+Roadie treats every cloud service the same: Dropbox, Google Drive, OneDrive, iCloud Drive, Box, Proton Drive, Nextcloud, Synology Drive, pCloud and others. It asks the operating system and the services' own records where their folders are, so a folder that's only *named* "Dropbox" doesn't count. If yours isn't listed, pick its folder yourself; everything else works the same.
+
+- **After an export,** keep the computer on until the service's own app says it's up to date. Roadie can't see an upload finish.
+- **Before an import,** wait until the app on that computer is up to date too. Roadie checks every file first, so an archive that's only half there is refused, not imported.
+- **Services with a drive of their own** (such as Google Drive on Windows) don't tell how much cloud space is left, so Roadie doesn't show a number for them. It does count the room their temporary copy needs on this computer.
+- A cloud folder's name can hold an e-mail address. Roadie shows a short name instead, such as "Google Drive ▸ Shows". The full path of an outside file is kept in the archive's manifest, because updating links needs it.
+
 ### Fleet
 
-Save a **system snapshot** (`.roadiesystem`) on each computer that runs the show and put the files somewhere shared; Dropbox works. Then compare them under **Fleet**. Roadie shows the computers side by side, with differences first:
+Save a **system snapshot** (`.roadiesystem`) on each computer that runs the show and put the files somewhere shared, such as a cloud folder. Then compare them under **Fleet**. Roadie shows the computers side by side, with differences first:
 
 - ProPresenter and OS versions, and processor
 - fonts missing on each computer, and Bibles
@@ -242,7 +251,7 @@ These are **off by default**, marked **EXPERIMENTAL** in the app, and turned on 
 
 ### Profiles and systems
 
-- **Profiles** save an export, an import, or an export + import pair. A profile counts for the one start you press; the screen shows its name, with **Don't use it** to drop it. If parts of a category were handled differently, the most careful answer is saved. Import profiles are saved by category, so they work with future archives. They're kept in Roadie's own folder (**Settings ▸ Folders ▸ Show Roadie's folder**, in `Profiles`). You can save a copy of the `.roadieprofile` file to Dropbox and add it on another computer. Guided answers aren't stored, only what they chose, so a Guided export opens again as Advanced with the same items ticked.
+- **Profiles** save an export, an import, or an export + import pair. A profile counts for the one start you press; the screen shows its name, with **Don't use it** to drop it. If parts of a category were handled differently, the most careful answer is saved. Import profiles are saved by category, so they work with future archives. They're kept in Roadie's own folder (**Settings ▸ Folders ▸ Show Roadie's folder**, in `Profiles`). You can save a copy of the `.roadieprofile` file to a cloud folder and add it on another computer. Guided answers aren't stored, only what they chose, so a Guided export opens again as Advanced with the same items ticked.
 - **Systems** remembers every computer you've exchanged archives with: nickname, role (main / secondary / portable…), favorite, trusted, and "wired the same as this computer". Trusted only hides the "unfamiliar source" note. It never skips a safety check.
 - **Hiding notes.** Informational notes have a "Don't show this note again on this computer" option, which you can undo in Settings. Serious warnings (version risks, screen setup, program files, failed checks) can't be hidden.
 
@@ -276,8 +285,8 @@ These are **off by default**, marked **EXPERIMENTAL** in the app, and turned on 
 - **Paths.** Archive paths can't contain `..`, absolute paths, drive letters or control characters. They can't pass through symbolic links or junctions, and they can't leave the allowed folders. Zip entries are checked *before* extraction ("zip slip"), as are their sizes.
 - **No surprise files.** Archives with extra, missing or changed files, links or special files are rejected, and so are items whose names point at a folder Roadie never touches. Files that look like programs (`#!` scripts, Mac, Windows or Linux programs, and script or installer types such as `.bat`, `.ps1`, `.command` or `.pkg`) are flagged and left out, and only the command line can include them (`--include-program-files`). Imported files are never made executable. System clutter such as `.DS_Store` is the one exception to "no extra files": it's ignored, never imported.
 - **Outside files stay out of system folders.** With *Same place*, an outside file can't land in a hidden folder, `Library` or `AppData` (where startup items live); choose a folder instead.
-- **Preferences.** On a Mac, only ProPresenter's own domains are accepted, the file must be a real property list, and it's applied through macOS `defaults`. Passwords, the cloud-collaboration identity (`CRDTPeerIdentifier`) and updater state are removed before export, and on import the receiving Mac keeps its own values; if that can't be done safely, nothing is changed. Settings that belong to one computer (its network name, crash-report ID, license acceptance) stay with that computer too. The receiving computer also keeps its own show-folder settings (`applicationShowDirectory`, `userWorkspaces`), so each computer keeps ProPresenter pointed at its own folders. On Windows, the network, communications, services (sign-ins) and display preference files and `PathSettings.proPaths` stay behind, and **Clear & replace** never removes them. Preferences only move between computers of the same kind.
-- **Never touched.** ProPresenter's program files (`Helpers`), caches, crash logs, Bibles, its license (`Registration`) and ProPresenter Cloud workspaces are never offered, and archives that try to write there are rejected. **Clear & replace** never clears a cloud workspace on the receiving computer.
+- **Preferences.** On a Mac, only ProPresenter's own domains are accepted, the file must be a real property list, and it's applied through macOS `defaults`. Passwords, the cloud-collaboration identity (`CRDTPeerIdentifier`) and updater state are removed before export, and on import the receiving Mac keeps its own values; if that can't be done safely, nothing is changed. Settings that belong to one computer (its network name, crash-report ID, license acceptance) stay with that computer too. The receiving computer also keeps its own show-folder settings (`applicationShowDirectory`, `userWorkspaces`), so each computer keeps ProPresenter pointed at its own folders. On Windows, the network, communications, services (sign-ins) and display preference files and `PathSettings.proPaths` stay behind, and **Clear out and replace** never removes them. Preferences only move between computers of the same kind.
+- **Never touched.** ProPresenter's program files (`Helpers`), caches, crash logs, Bibles, its license (`Registration`) and ProPresenter Cloud workspaces are never offered, and archives that try to write there are rejected. **Clear out and replace** never clears a cloud workspace on the receiving computer.
 - **Commands.** System tools run by absolute path with argument lists, never through a shell.
 - **The app.** The window can only call Roadie's own commands and open native file pickers. A strict Content-Security-Policy allows only Roadie's bundled scripts and styles, and no remote content is ever loaded. The only web page Roadie ever opens is the license on GitHub, in your own browser, and only when you click **View on GitHub**.
 
@@ -314,12 +323,12 @@ roadie-pp license                                      # the MIT License
 roadie-pp scan                                         # list everything (! = machine-specific)
 roadie-pp scan --external                              # files the show uses from outside ProPresenter's folders
 roadie-pp layout --out layout.md                       # folder layout report (no file contents, names replaced)
-roadie-pp export --to ~/Dropbox/PP --category themes --category libraries --category playlists
+roadie-pp export --to ~/Desktop/PP --category themes --category libraries --category playlists
 roadie-pp export --to /Volumes/USB --everything --zip --dry-run
 roadie-pp export --to /Volumes/USB --everything --include-thumbnails   # thumbnails are opt-in
-roadie-pp verify  ~/Dropbox/PP/Roadie_Main_2026-12-21_1730.roadie   # checksums and seal, changes nothing
-roadie-pp inspect ~/Dropbox/PP/Roadie_Main_2026-12-21_1730.roadie
-roadie-pp import <archive> --everything --policy keep --dry-run       # preview a whole-show import
+roadie-pp verify  ~/Desktop/PP/Roadie_Main_2026-12-21_1730.roadie   # checksums and seal, changes nothing
+roadie-pp inspect ~/Desktop/PP/Roadie_Main_2026-12-21_1730.roadie
+roadie-pp import <archive> --everything --policy keep --external-placement same --dry-run   # preview a whole-show import
 roadie-pp import <archive> --category themes --policy replace --backup-to ~/Desktop
 roadie-pp import <archive> --category external --external-placement same --policy replace
 roadie-pp restore list
@@ -328,14 +337,14 @@ roadie-pp restore show <id>                            # every change, numbered
 roadie-pp restore check <id> --only type:removed       # edited or deleted since the import?
 roadie-pp restore undo <id> --only "ProPresenter data/Themes/Mine.pro"
 roadie-pp restore copy <id> --to ~/Desktop/look --only ext:mov --with-current
-roadie-pp repair export ~/Dropbox/PP/Roadie_Main_2026-12-21_1730.roadie --check   # what changed since the export?
+roadie-pp repair export ~/Desktop/PP/Roadie_Main_2026-12-21_1730.roadie --check   # what changed since the export?
 roadie-pp repair import <restore-id> --archive <the archive that was imported>     # put back changed files
 roadie-pp readiness                                    # read-only service-day checks
-roadie-pp fleet snapshot --to ~/Dropbox/PP/Fleet --nickname "Portable rig"
+roadie-pp fleet snapshot --to ~/Desktop/PP/Fleet --nickname "Portable rig"
 roadie-pp fleet compare main.roadiesystem portable.roadiesystem --out drift.md
 ```
 
-On Windows, use the same commands with Windows paths, for example `roadie-pp export --to "D:\Dropbox\PP" --category themes`.
+On Windows, use the same commands with Windows paths, for example `roadie-pp export --to "D:\Shows\PP" --category themes`.
 
 `roadie-pp help` lists every command and option. The ones you'll use most:
 
@@ -371,7 +380,7 @@ On Windows, use the same commands with Windows paths, for example `roadie-pp exp
 
 ## Building from source
 
-You need Rust 1.89 or newer and Node.js 20 or newer. On Linux, building the app also needs the WebKitGTK development packages (see Tauri's prerequisites).
+You need [rustup](https://rustup.rs) and Node.js 20 or newer. The Rust version is pinned in `rust-toolchain.toml`, and rustup installs it by itself; it's the version CI tests with. On Linux, building the app also needs the WebKitGTK development packages (see Tauri's prerequisites).
 
 ```bash
 cargo test --workspace                 # engine tests (real file operations in temp folders)
@@ -398,7 +407,7 @@ Layout of the repository:
 | `tools` | Read-only layout capture scripts for macOS and Windows |
 | `design` | Brand assets and the script that generates them |
 
-CI runs the tests, the linters and the license and advisory checks on Apple Silicon and Intel Macs, Windows and Linux, and the interface tests on Linux. It also builds the apps on every push.
+CI runs the tests, the linters and the license and advisory checks on Apple Silicon and Intel Macs, Windows and Linux, and the interface tests on Linux. It also builds the apps on every push, starts them, and checks that they stay open.
 
 ## Disclaimer
 

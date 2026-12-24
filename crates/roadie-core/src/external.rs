@@ -155,6 +155,15 @@ pub struct ExternalReference {
     pub referenced_by: Vec<String>,
     pub is_program: bool,
     pub included: bool,
+    /// How much of it is only in the cloud, and downloads when it's copied.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub online_only_files: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub online_only_bytes: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl ExternalReference {
@@ -275,7 +284,16 @@ impl<'a> ReferenceScanner<'a> {
             }
         }
         progress.finish_phase();
-        let mut refs: Vec<ExternalReference> = referenced_by.into_iter().filter_map(|(p, by)| self.classify(&p, by)).collect();
+        let mut refs: Vec<ExternalReference> = referenced_by
+            .into_iter()
+            .map(|(p, by)| {
+                cancel.check()?;
+                Ok(self.classify(&p, by, cancel))
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect();
         refs.sort_by_key(|r| r.key_path());
         Ok(ExternalScanResult { references: refs, scanned_files: files.len() as u64 })
     }
@@ -314,7 +332,7 @@ impl<'a> ReferenceScanner<'a> {
     }
 
     /// Tag + relative path for an absolute path on this computer.
-    pub fn classify(&self, path_str: &str, referenced_by: Vec<String>) -> Option<ExternalReference> {
+    pub fn classify(&self, path_str: &str, referenced_by: Vec<String>, cancel: &Cancel) -> Option<ExternalReference> {
         let path = PathBuf::from(path_str);
         let kind = file_kind(&path);
         let exists = matches!(kind, FileKind::File | FileKind::Dir);
@@ -323,13 +341,18 @@ impl<'a> ReferenceScanner<'a> {
         if rel.is_empty() || paths::validate_relative(&rel).is_err() {
             return None;
         }
-        let (size, count, is_program) = if exists {
-            let w = scan::walk(&path);
-            let prog = w.files.iter().any(|f| crate::validate::looks_like_program(&f.path));
-            (w.total_bytes(), w.files.len() as u64, prog)
-        } else {
-            (0, 0, false)
-        };
+        let w = if exists { scan::walk(&path) } else { scan::Walk::default() };
+        // Only the name of a file that's still in the cloud: opening it
+        // would download it, before anyone chose anything.
+        let is_program = w.files.iter().take_while(|_| !cancel.is_cancelled()).any(|f| {
+            if f.online_only {
+                crate::validate::named_like_program(&f.path)
+            } else {
+                crate::validate::looks_like_program(&f.path)
+            }
+        });
+        let online = || w.files.iter().filter(|f| f.online_only);
+        let (size, count) = (w.total_bytes(), w.files.len() as u64);
         Some(ExternalReference {
             original_path: path_str.to_string(),
             exists,
@@ -342,6 +365,8 @@ impl<'a> ReferenceScanner<'a> {
             referenced_by,
             is_program,
             included: false,
+            online_only_files: online().count() as u64,
+            online_only_bytes: online().map(|f| f.size).sum(),
         })
     }
 
@@ -462,8 +487,9 @@ pub fn file_url_to_path(url: &str) -> Option<String> {
     Some(decoded)
 }
 
-/// Absolute path for this OS from a link.
-pub fn path_to_file_url(path: &str) -> String {
+/// A link for an absolute path of this OS (for tests).
+#[cfg(test)]
+fn path_to_file_url(path: &str) -> String {
     let mut out = String::from("file://");
     let normalized = path.replace('\\', "/");
     if !normalized.starts_with('/') {
@@ -568,6 +594,38 @@ fn share_named(name: &str) -> Option<PathBuf> {
     platform::network_share(name).filter(|_| platform::find_volume(name).is_none())
 }
 
+/// A place where the system starts things by itself, keeps programs, or
+/// hides files, judged by the folder names on the way (any drive).
+pub fn is_autorun_place(folders: &[&str]) -> bool {
+    const NAMES: [&str; 9] = [
+        "LaunchAgents",
+        "LaunchDaemons",
+        "StartupItems",
+        "Start Menu",
+        "Startup",
+        "ProgramData",
+        "AppData",
+        "$Recycle.Bin",
+        "System Volume Information",
+    ];
+    const AT_TOP: [&str; 4] = ["Windows", "Program Files", "Program Files (x86)", "System"];
+    let is = |c: &str, list: &[&str]| list.iter().any(|n| c.eq_ignore_ascii_case(n));
+    folders.iter().any(|c| c.starts_with('.') || is(c, &NAMES))
+        || folders.first().is_some_and(|c| is(c, &AT_TOP))
+        // Someone's home folder on that drive. (Other folders called
+        // "Library" are fine: media drives have them.)
+        || folders.windows(3).any(|w| w[0].eq_ignore_ascii_case("Users") && w[2].eq_ignore_ascii_case("Library"))
+}
+
+/// This user's own folder, which may be a link to a bigger drive. The
+/// archive has no say in that, so it's followed. (Links below it aren't.)
+fn own_folder(base: PathBuf) -> PathBuf {
+    if !cfg!(windows) && file_kind(&base) == FileKind::Link && base.is_dir() {
+        return paths::real_path(&base);
+    }
+    base
+}
+
 impl<'a> ExternalMapper<'a> {
     pub fn new(options: &'a ExternalOptions) -> Self {
         ExternalMapper { options, names: Default::default() }
@@ -606,6 +664,9 @@ impl<'a> ExternalMapper<'a> {
                     }
                     None => platform::find_volume(name)?,
                 };
+                if is_autorun_place(&comps[2..comps.len().max(3) - 1]) {
+                    return None;
+                }
                 Some((base, 2))
             }
             ExternalRootTag::AppSupport => {
@@ -622,13 +683,13 @@ impl<'a> ExternalMapper<'a> {
                 Some((tag_folder(tag, &self.options.home)?, 1))
             }
             _ => {
-                let base = tag_folder(tag, &self.options.home)?;
+                let base = own_folder(tag_folder(tag, &self.options.home)?);
                 // Never into a hidden folder (at any depth), and never into a
                 // home folder's ~/Library or AppData, where startup items,
                 // settings and programs live.
                 let rest = &comps[1..];
                 let folders = &rest[..rest.len().saturating_sub(1)];
-                if folders.iter().any(|c| c.starts_with('.')) {
+                if folders.iter().any(|c| c.starts_with('.')) || is_autorun_place(folders) {
                     return None;
                 }
                 if tag == ExternalRootTag::Home
@@ -662,7 +723,7 @@ impl<'a> ExternalMapper<'a> {
             }
             ExternalPlacement::ChosenFolder => {
                 let base = self.options.chosen_folder.as_ref().ok_or_else(|| RoadieError::Unsupported("Choose a folder first.".into()))?;
-                paths::safe_destination_with(base, &key.path, Some(&self.names))
+                paths::safe_destination_with(&own_folder(base.clone()), &key.path, Some(&self.names))
             }
         }
     }
@@ -672,7 +733,7 @@ impl<'a> ExternalMapper<'a> {
         let tail = group_key.trim_start_matches("external/");
         match placement {
             ExternalPlacement::Skip => None,
-            ExternalPlacement::ChosenFolder => self.options.chosen_folder.as_ref().map(|b| paths::join_rel(b, tail)),
+            ExternalPlacement::ChosenFolder => self.options.chosen_folder.as_ref().map(|b| paths::join_rel(&own_folder(b.clone()), tail)),
             ExternalPlacement::SameLocation => {
                 if !self.same_location_allowed(group_key) {
                     return None;
@@ -730,7 +791,7 @@ pub fn report(refs: &[ExternalReference]) -> String {
             lines.push("(none)".into());
         }
         for r in group {
-            lines.push(format!("- {}", r.original_path));
+            lines.push(format!("- {}", crate::cloud::shown(Path::new(&r.original_path))));
             lines.push(format!("    place: {} / {}", r.location_title(), r.relative_path));
             if !r.referenced_by.is_empty() {
                 lines.push(format!("    used by: {}", r.referenced_by.join(", ")));

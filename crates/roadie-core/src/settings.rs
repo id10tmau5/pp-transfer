@@ -160,7 +160,8 @@ impl ToolSettings {
         self.skipped_checks.contains(c.as_str())
     }
 
-    pub fn set_skipped(&mut self, c: ReadinessCheck, skipped: bool) {
+    #[cfg(test)]
+    fn set_skipped(&mut self, c: ReadinessCheck, skipped: bool) {
         if skipped {
             self.skipped_checks.insert(c.as_str().to_string());
         } else {
@@ -168,7 +169,7 @@ impl ToolSettings {
         }
     }
 
-    pub fn readiness_options(&self, cloud_folders: Vec<PathBuf>) -> ReadinessOptions {
+    pub fn readiness_options(&self, cloud_folders: Vec<crate::cloud::CloudPlace>) -> ReadinessOptions {
         ReadinessOptions {
             skipped: ReadinessCheck::ALL.iter().copied().filter(|c| self.is_skipped(*c)).collect(),
             experimental: if self.is_on(ExperimentalFeature::LicenseCheck) { [ReadinessCheck::License].into() } else { BTreeSet::new() },
@@ -245,6 +246,8 @@ pub struct ExportProfile {
     pub include_external: bool,
     /// The outside files picked by hand (None: all of them).
     pub outside_files: Option<Vec<String>>,
+    /// Experimental: the show's fonts too.
+    pub include_fonts: bool,
 }
 
 /// A saved import setup, by category so it works with any archive.

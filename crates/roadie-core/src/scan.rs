@@ -17,6 +17,7 @@
 
 use crate::model::{CatalogItem, ItemCategory, ItemKey, Locations, Root};
 use crate::paths::{self, file_kind, FileKind};
+use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -185,6 +186,10 @@ pub fn category_for(key: &ItemKey) -> ItemCategory {
         if all.len() < 3 {
             return ItemCategory::Workspace;
         }
+        // Media ProPresenter downloaded for this workspace.
+        if all[2].eq_ignore_ascii_case("Downloads") {
+            return ItemCategory::Media;
+        }
         &all[2..]
     } else {
         &all
@@ -211,6 +216,8 @@ pub struct WalkedFile {
     /// Forward-slash path relative to the walked item ("" for a single file).
     pub relative: String,
     pub size: u64,
+    /// Its contents are only in the cloud: reading it downloads it.
+    pub online_only: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -235,21 +242,26 @@ impl Walk {
 /// Regular files under `root` (or `root` itself if it's a file).
 pub fn walk(root: &Path) -> Walk {
     let mut w = Walk::default();
-    visit(root, "", &mut w);
+    visit(root, "", None, &mut w);
     w
 }
 
-fn visit(path: &Path, rel: &str, w: &mut Walk) {
+/// `listed`: the details from the parent folder's listing (on Windows, one
+/// of the "only in the cloud" flags is only there).
+fn visit(path: &Path, rel: &str, listed: Option<&fs::Metadata>, w: &mut Walk) {
     let label =
         if rel.is_empty() { path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() } else { rel.to_string() };
     match file_kind(path) {
         FileKind::File => {
-            let size = fs::symlink_metadata(path).map(|m| m.len()).unwrap_or(0);
-            w.files.push(WalkedFile { path: path.to_path_buf(), relative: rel.to_string(), size });
+            let own = fs::symlink_metadata(path).ok();
+            let size = own.as_ref().map(|m| m.len()).unwrap_or(0);
+            let online_only = own.iter().chain(listed).any(crate::platform::is_online_only);
+            w.files.push(WalkedFile { path: path.to_path_buf(), relative: rel.to_string(), size, online_only });
         }
         FileKind::Dir => {
-            let mut names: Vec<String> = match fs::read_dir(path) {
-                Ok(rd) => rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect(),
+            let details = |e: &fs::DirEntry| if cfg!(windows) { e.metadata().ok() } else { None };
+            let mut names: Vec<(String, Option<fs::Metadata>)> = match fs::read_dir(path) {
+                Ok(rd) => rd.filter_map(|e| e.ok()).map(|e| (e.file_name().to_string_lossy().into_owned(), details(&e))).collect(),
                 Err(e) => {
                     w.unreadable.push(format!("{} ({e})", path.display()));
                     return;
@@ -257,13 +269,13 @@ fn visit(path: &Path, rel: &str, w: &mut Walk) {
             };
             // A cloud workspace below the walk's own folder is left out,
             // found from this same listing (no second read per folder).
-            if !rel.is_empty() && names.iter().any(|n| is_cloud_marker(n) && file_kind(&path.join(n)) == FileKind::File) {
+            if !rel.is_empty() && names.iter().any(|(n, _)| is_cloud_marker(n) && file_kind(&path.join(n)) == FileKind::File) {
                 w.left_out.push(format!("{rel} (ProPresenter Cloud workspace)"));
                 return;
             }
-            names.sort();
+            names.sort_by(|a, b| a.0.cmp(&b.0));
             let workspace = is_workspace_folder(path);
-            for name in names {
+            for (name, listed) in names {
                 if is_ignored(&name) {
                     continue;
                 }
@@ -281,7 +293,7 @@ fn visit(path: &Path, rel: &str, w: &mut Walk) {
                     w.left_out.push(format!("{child_rel} (thumbnail previews; chosen separately)"));
                     continue;
                 }
-                visit(&child, &child_rel, w);
+                visit(&child, &child_rel, listed.as_ref(), w);
             }
         }
         FileKind::Link | FileKind::Other => w.skipped.push(label),
@@ -479,10 +491,29 @@ pub fn present_categories(loc: &Locations) -> std::collections::BTreeSet<ItemCat
     found
 }
 
+/// Something on this computer that Roadie deliberately leaves out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotOffered {
+    pub kind: NotOfferedKind,
+    pub count: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NotOfferedKind {
+    CloudWorkspace,
+    Unreadable,
+    Program,
+    Bibles,
+}
+
 /// Things on this computer Roadie deliberately doesn't offer, with why,
 /// so people aren't left wondering where they went.
-pub fn not_offered(loc: &Locations) -> Vec<String> {
+pub fn not_offered(loc: &Locations) -> Vec<NotOffered> {
     let mut notes = Vec::new();
+    let mut note = |kind, count, text| notes.push(NotOffered { kind, count, text });
     let mut cloud = (0u64, 0u64);
     let mut unreadable: Vec<PathBuf> = [&loc.docs, &loc.support].into_iter().cloned().collect();
     for base in [loc.support.join(WORKSPACE_DATABASES), loc.support.join(CLASSIC_WORKSPACES)] {
@@ -496,27 +527,29 @@ pub fn not_offered(loc: &Locations) -> Vec<String> {
         }
     }
     if cloud.0 > 0 {
-        notes.push(format!(
+        let text = format!(
             "{} ProPresenter Cloud workspace(s) ({}) are left out. They sync through ProPresenter Cloud: sign in to ProPresenter on the other computer to get them. Copying them by hand could clash with that sync.",
             cloud.0,
             crate::error::bytes(cloud.1)
-        ));
+        );
+        note(NotOfferedKind::CloudWorkspace, cloud.0, text);
     }
     unreadable.retain(|p| file_kind(p) == FileKind::Dir && fs::read_dir(p).is_err());
     if !unreadable.is_empty() {
         let list: Vec<String> = unreadable.iter().map(|p| p.display().to_string()).collect();
-        notes.push(format!(
+        let text = format!(
             "Couldn't open {}. Anything inside isn't listed here: check the folder's permissions, then scan again.",
             crate::error::short_list(&list)
-        ));
+        );
+        note(NotOfferedKind::Unreadable, unreadable.len() as u64, text);
     }
     let program: u64 = ["Helpers", "ResiStreamingEngine"].iter().map(|n| loc.support.join(n)).filter(|p| p.exists()).count() as u64;
     if program > 0 {
-        notes.push("ProPresenter's own program files and caches (Helpers, streaming cache) are left out. Install ProPresenter on the other computer instead.".into());
+        note(NotOfferedKind::Program, program, "ProPresenter's own program files and caches (Helpers, streaming cache) are left out. Install ProPresenter on the other computer instead.".into());
     }
     let bibles: u64 = ["RVBibles", "Bibles"].iter().map(|n| walk_all(&loc.support.join(n))).sum();
     if bibles > 0 {
-        notes.push("Bibles are left out: they're licensed per computer. Download them inside ProPresenter on the other computer (Bible panel ▸ Download).".into());
+        note(NotOfferedKind::Bibles, 1, "Bibles are left out: they're licensed per computer. Download them inside ProPresenter on the other computer (Bible panel ▸ Download).".into());
     }
     notes
 }
@@ -570,6 +603,7 @@ mod tests {
         assert_eq!(category_for_name("Workspace"), Some(ItemCategory::Screens));
         assert_eq!(category_for(&ItemKey::parse("docs/Configuration/Stage").unwrap()), ItemCategory::Stage);
         assert_eq!(category_for(&ItemKey::parse("docs/Configuration/Unknown").unwrap()), ItemCategory::Other);
+        assert_eq!(category_for(&ItemKey::parse("support/UserWorkspaces/Main/Downloads").unwrap()), ItemCategory::Media);
     }
 
     #[test]

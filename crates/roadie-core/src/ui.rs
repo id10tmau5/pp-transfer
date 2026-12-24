@@ -12,20 +12,21 @@
 // =============================================================================
 
 use crate::advisories::{self, Advisory, VersionComparison};
-use crate::archive::Manifest;
+use crate::archive::{Manifest, Purpose};
 use crate::engine::Engine;
-use crate::error::Result;
+use crate::error::{Result, RoadieError};
 use crate::export::{self, ExportPreflight, ExportRequest, ExportResult, PackageFile};
 use crate::external::{self, ExternalMapper, ExternalOptions, ExternalPlacement, ExternalReference};
 use crate::import::{self, ImportPlan, ImportRequest, ImportResult, PlanOptions};
 use crate::model::{CatalogItem, ItemCategory, ItemKey, Locations, Platform, Root, Tier};
 use crate::restore::{self, RestorePointInfo};
 use crate::settings::{ConflictPolicy, ExperimentalFeature, KnownSystem, SystemsStore, ToolSettings, TransferMode};
+use crate::settings::{Profile, ProfileStore};
 use crate::space::SpaceReport;
 use crate::support::{Cancel, Progress, RunLog};
 use crate::system::{self, DestinationInfo, SystemSnapshot};
 use crate::validate::{self, ValidatedArchive};
-use crate::{facts, repair, speed, util};
+use crate::{facts, fleet, fonts, hardware, layout, repair, scan, speed, util};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -40,6 +41,8 @@ pub struct AppInfo {
     homepage: &'static str,
     platform: Platform,
     locations: Locations,
+    /// The drive the home folder is on (compare with a place's `drive_id`).
+    home_drive: String,
     data_folder: PathBuf,
     logs_folder: PathBuf,
     settings: ToolSettings,
@@ -77,6 +80,7 @@ pub fn app_info(e: &Engine) -> AppInfo {
         homepage: crate::HOMEPAGE,
         platform: Platform::current(),
         locations: e.locations.clone(),
+        home_drive: crate::space::drive_id(&e.locations.home),
         data_folder: e.paths.root.clone(),
         logs_folder: e.paths.logs.clone(),
         settings: e.settings.clone(),
@@ -107,13 +111,17 @@ pub fn app_info(e: &Engine) -> AppInfo {
 #[serde(rename_all = "camelCase")]
 pub struct Destination {
     title: String,
+    /// The export folder chosen in Settings.
+    usual: bool,
     info: DestinationInfo,
 }
 
-/// Places an archive could go.
+/// Places an archive could go (only looked at, never written to).
 pub fn destinations(e: &Engine) -> Vec<Destination> {
-    let found = system::discover_destinations(&e.locations.home);
-    found.into_iter().map(|(title, path)| Destination { title, info: system::destination_info(&path) }).collect()
+    let usual = e.settings.default_export_folder.as_ref().map(PathBuf::from).filter(|p| p.is_dir());
+    let found = system::discover_destinations(&e.locations.home).into_iter().filter(|(_, p)| Some(p) != usual.as_ref());
+    let listed = usual.clone().map(|p| ("Your usual folder".to_string(), p)).into_iter().chain(found);
+    listed.map(|(title, path)| Destination { title, usual: Some(&path) == usual.as_ref(), info: system::place_info(&path) }).collect()
 }
 
 /// Free space where imports are written: the drives with ProPresenter's data
@@ -147,6 +155,9 @@ pub struct ExportArgs {
     external_references: Vec<ExternalReference>,
     /// Experimental font transfer: include these font files.
     font_references: Vec<ExternalReference>,
+    /// Guided: what the person said they're trying to do.
+    #[serde(default)]
+    purpose: Option<Purpose>,
 }
 
 fn keys(selection: &[String]) -> Result<Vec<ItemKey>> {
@@ -161,13 +172,14 @@ fn export_request(a: ExportArgs) -> Result<ExportRequest> {
     req.also_zip = a.also_zip;
     req.dry_run = a.dry_run;
     req.mode = a.mode;
+    req.purpose = a.purpose;
     req.external_references = a.external_references;
     req.external_references.extend(a.font_references.into_iter().map(|f| ExternalReference { included: true, ..f }));
     Ok(req)
 }
 
-pub fn export_preflight(e: &Engine, args: ExportArgs) -> Result<ExportPreflight> {
-    let mut pf = export::preflight(e, &export_request(args)?, &RunLog::null())?;
+pub fn export_preflight(e: &Engine, args: ExportArgs, cancel: &Cancel) -> Result<ExportPreflight> {
+    let mut pf = export::preflight(e, &export_request(args)?, &RunLog::null(), cancel)?;
     pf.advisories = advisories::visible(&pf.advisories, &e.settings.suppressed_advisories);
     Ok(pf)
 }
@@ -245,6 +257,42 @@ pub struct OpenedArchive {
     /// How many screens each computer had connected, when that's known.
     screens_there: Option<usize>,
     screens_here: Option<usize>,
+    /// Is any of the show here already?
+    show_here: bool,
+    /// The ProPresenter 22 library each computer has. They can't be mixed.
+    library_here: Option<LibraryFacts>,
+    library_there: Option<LibraryFacts>,
+}
+
+/// Enough about a library to choose between two of them.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LibraryFacts {
+    bytes: u64,
+    /// Last change here (or when the archive was made).
+    date: Option<String>,
+}
+
+/// The library in an archive.
+fn library_in(m: &Manifest) -> Option<LibraryFacts> {
+    let bytes: u64 = m.items.iter().filter(|i| i.category == ItemCategory::Workspace).map(|i| i.bytes).sum();
+    (bytes > 0).then(|| LibraryFacts { bytes, date: Some(m.created_at.clone()) })
+}
+
+/// This computer's own workspace library, if there's one.
+fn library_here(e: &Engine) -> Option<LibraryFacts> {
+    let mut found = (0u64, 0i64);
+    let mut any = false;
+    for i in scan::scan_live(&e.locations).iter().filter(|i| i.category == ItemCategory::Workspace) {
+        let Ok(path) = e.locations.path_for(&i.key) else { continue };
+        for f in scan::walk(&path).files {
+            any = true;
+            found.0 += f.size;
+            let changed = std::fs::metadata(&f.path).and_then(|m| m.modified());
+            found.1 = found.1.max(crate::platform::unix_time(changed).unwrap_or(0));
+        }
+    }
+    any.then(|| LibraryFacts { bytes: found.0, date: (found.1 > 0).then(|| util::rfc3339(found.1)) })
 }
 
 #[derive(Serialize)]
@@ -305,6 +353,9 @@ pub fn open_archive(e: &Engine, path: &Path, p: &Progress, cancel: &Cancel) -> R
         same_computer: !local.hardware_id.is_empty() && m.source.hardware_id == local.hardware_id,
         screens_there: m.extras.as_ref().and_then(|x| x.hardware.as_ref()).and_then(screens),
         screens_here: here.hardware.as_ref().and_then(screens),
+        show_here: scan::scan_live(&e.locations).iter().any(|i| i.category.tier() == Tier::Content && i.file_count > 0),
+        library_here: library_here(e),
+        library_there: library_in(m),
     };
     Ok((out, v))
 }
@@ -416,4 +467,79 @@ pub struct RestoreEntry {
 pub fn restore_list(e: &Engine) -> Vec<RestoreEntry> {
     let store = e.paths.restore_points();
     restore::list(&store).into_iter().map(|info| RestoreEntry { bytes: restore::size(&store, &info.id), info }).collect()
+}
+
+// MARK: - The rest -------------------------------------------------------------------------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FontPreview {
+    used: Vec<fonts::FontUse>,
+    transferable: Vec<ExternalReference>,
+}
+
+/// Fonts the show uses (experimental font transfer shows which can travel).
+pub fn scan_fonts(e: &Engine, p: &Progress, cancel: &Cancel) -> Result<FontPreview> {
+    let installed = fonts::installed(&e.locations.home);
+    let expand = e.settings.is_on(ExperimentalFeature::ReadCompressed);
+    let used = fonts::scan_usage(&e.locations, &installed, expand, p, cancel)?;
+    let transferable = fonts::references(&used, true);
+    Ok(FontPreview { used, transferable })
+}
+
+/// Saves a profile, and a copy of it in `backup_folder` if one is given.
+pub fn profile_save(e: &Engine, profile: Profile, backup_folder: Option<&Path>) -> Result<Option<PathBuf>> {
+    let store = ProfileStore::new(&e.paths);
+    let mut p = profile;
+    if p.id.is_empty() {
+        p = Profile::new(&p.name, p.export.clone(), p.import.clone(), &e.snapshot().computer_name);
+    }
+    if p.name.trim().is_empty() {
+        return Err(RoadieError::Unsupported("Give the profile a name.".into()));
+    }
+    store.save(&p)?;
+    backup_folder.map(|f| store.export_copy(&p, f)).transpose()
+}
+
+pub fn fleet_snapshot(e: &Engine, nickname: Option<String>, folder: Option<PathBuf>) -> Result<PathBuf> {
+    let snap = fleet::FleetSnapshot::new(nickname, e.snapshot().clone(), hardware::capture(), Some(facts::readiness(e, false)));
+    let dir = folder.unwrap_or_else(|| e.paths.fleet());
+    std::fs::create_dir_all(&dir).map_err(RoadieError::from)?;
+    snap.save(&dir)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetView {
+    names: Vec<String>,
+    rows: Vec<fleet::DriftRow>,
+    markdown: String,
+}
+
+pub fn fleet_compare(paths: &[PathBuf]) -> Result<FleetView> {
+    let snaps = paths.iter().map(|p| fleet::FleetSnapshot::load(p)).collect::<Result<Vec<_>>>()?;
+    if snaps.len() < 2 {
+        return Err(RoadieError::Unsupported("Choose at least two .roadiesystem files.".into()));
+    }
+    Ok(FleetView {
+        names: snaps.iter().map(|s| s.display_name()).collect(),
+        rows: fleet::compare(&snaps),
+        markdown: fleet::markdown(&snaps),
+    })
+}
+
+/// Saves a report where the person chose, as text and nowhere near
+/// ProPresenter's or Roadie's own folders.
+pub fn save_text(e: &Engine, path: &Path, text: &str) -> Result<()> {
+    let ext = path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !matches!(ext.as_str(), "md" | "txt") {
+        return Err(RoadieError::Unsupported("Reports can only be saved as .md or .txt files.".into()));
+    }
+    export::check_destination(e, path.parent().unwrap_or(path))?;
+    util::write_atomic(path, text.as_bytes())
+}
+
+pub fn layout_report(e: &Engine, p: &Progress, cancel: &Cancel) -> String {
+    let ext = external::ReferenceScanner::new(&e.locations).scan(p, cancel).ok();
+    layout::generate(&e.locations, e.snapshot(), 3, ext.as_ref(), false)
 }

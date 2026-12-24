@@ -16,6 +16,7 @@
 
 import { api, Advisory, Estimate, ProgressUpdate, SpaceReport } from "./api.js";
 import { finePrint } from "./disclaimer.js";
+import { app, scroller } from "./state.js";
 
 type Child = Node | string | null | undefined | false;
 type Attrs = Record<string, string | number | boolean | EventListener | null | undefined>;
@@ -49,7 +50,7 @@ export function clear(el: Element): void {
 /** Decimal units, like Finder and Explorer. */
 export function bytes(n: number | null | undefined): string {
   if (n === null || n === undefined) return "unknown";
-  if (n < 1000) return `${n} bytes`;
+  if (n < 1000) return plural(n, "byte");
   const units = ["KB", "MB", "GB", "TB"];
   let v = n / 1000;
   let i = 0;
@@ -78,9 +79,10 @@ export function redrawInPlace(view: HTMLElement, render: () => void): void {
     const name = nameOf(at);
     wanted = { name, nth: [...view.querySelectorAll(FOCUSABLE)].filter((e) => nameOf(e) === name).indexOf(at) };
   }
-  const scroll = view.scrollTop;
+  const page = scroller(app.view());
+  const scroll = page.scrollTop;
   render();
-  view.scrollTop = scroll;
+  page.scrollTop = scroll;
   const w = wanted;
   const again = w && ([...view.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((e) => nameOf(e) === w.name)[w.nth] ?? null);
   if (again) {
@@ -91,11 +93,12 @@ export function redrawInPlace(view: HTMLElement, render: () => void): void {
   }
 }
 
-/** A new step: start at the top, with the keyboard at the start too. */
+/** A new step: start at the top, with the keyboard (and screen readers) at
+ * its heading. */
 export function startAtTop(view: HTMLElement): void {
   wanted = null;
-  view.scrollTop = 0;
-  view.focus({ preventScroll: true });
+  scroller(view).scrollTop = 0;
+  (view.querySelector<HTMLElement>(".step-title") ?? view).focus({ preventScroll: true });
 }
 
 export function plural(n: number, one: string, many = `${one}s`): string {
@@ -165,6 +168,11 @@ function questionBox(title: string, help: string | null): HTMLElement {
   return box;
 }
 
+/** Labels after a choice. The space keeps them apart when they're read out. */
+function badges(c: { safe?: boolean; experimental?: boolean }): Child[] {
+  return [...(c.safe ? [" ", h("span", { class: "safe" }, "safe choice")] : []), ...(c.experimental ? [" ", h("span", { class: "exp" }, "experimental")] : [])];
+}
+
 /** One question with radio choices. The "safe" choice is labeled. */
 export function radioQuestion(title: string, help: string | null, choices: Choice[], selected: string | null, onPick: (id: string) => void): HTMLElement {
   const name = `r-${Math.random().toString(36).slice(2)}`;
@@ -172,7 +180,7 @@ export function radioQuestion(title: string, help: string | null, choices: Choic
   for (const c of choices) {
     const input = h("input", { type: "radio", name, checked: c.id === selected });
     const row = h("label", { class: `choice${c.id === selected ? " selected" : ""}` }, input,
-      h("div", {}, h("div", { class: "t" }, c.title, c.safe ? h("span", { class: "safe" }, "safe choice") : null, c.experimental ? h("span", { class: "exp" }, "experimental") : null),
+      h("div", {}, h("div", { class: "t" }, c.title, ...badges(c)),
         c.detail ? h("div", { class: "d" }, c.detail) : null));
     input.addEventListener("change", () => onPick(c.id));
     box.append(row);
@@ -187,7 +195,7 @@ export function checkQuestion(title: string, help: string | null, choices: Choic
     const on = selected.has(c.id);
     const input = h("input", { type: "checkbox", checked: on });
     const row = h("label", { class: `choice${on ? " selected" : ""}` }, input,
-      h("div", {}, h("div", { class: "t" }, c.title, c.safe ? h("span", { class: "safe" }, "safe choice") : null, c.experimental ? h("span", { class: "exp" }, "experimental") : null),
+      h("div", {}, h("div", { class: "t" }, c.title, ...badges(c)),
         c.detail ? h("div", { class: "d" }, c.detail) : null));
     input.addEventListener("change", () => onToggle(c.id, input.checked));
     box.append(row);
@@ -198,7 +206,7 @@ export function checkQuestion(title: string, help: string | null, choices: Choic
 export function toggle(label: string, on: boolean, onChange: (on: boolean) => void, experimental = false): HTMLElement {
   const input = h("input", { type: "checkbox", checked: on });
   input.addEventListener("change", () => onChange(input.checked));
-  return h("label", { class: "switch" }, input, label, experimental ? h("span", { class: "exp" }, "experimental") : null);
+  return h("label", { class: "switch" }, input, h("span", {}, label, ...badges({ experimental })));
 }
 
 // MARK: - Advisories ----------------------------------------------------------------------------
@@ -223,7 +231,11 @@ export function advisoryList(list: Advisory[], acks?: Set<string>, onAck?: () =>
       cb.addEventListener("change", async () => {
         if (cb.checked) {
           await api.suppress(a.id);
+          // Gone from the list too, so a redraw doesn't bring it back.
+          const at = list.indexOf(a);
+          if (at >= 0) list.splice(at, 1);
           el.remove();
+          await app.refresh();
         }
       });
       el.append(h("label", { class: "hide" }, cb, "Don't show this note again on this computer"));
@@ -293,30 +305,49 @@ export function spaceTable(report: SpaceReport): HTMLElement {
 
 // MARK: - Progress ------------------------------------------------------------------------------
 
-/** A small "i" that explains something on hover, focus or click (tap). */
+/** A small "i" that explains something on hover, focus or click (tap).
+ * Escape puts it away, also while the pointer or the keyboard is on it. */
 export function tip(label: string, paragraphs: string[]): HTMLElement {
-  const pop = h("div", { class: "tip-pop", role: "tooltip" }, paragraphs.map((t) => h("p", {}, t)));
+  const id = `tip-${Math.random().toString(36).slice(2)}`;
+  const pop = h("div", { class: "tip-pop", role: "tooltip", id }, paragraphs.map((t) => h("p", {}, t)));
   const wrap = h("span", { class: "tip" });
-  const btn = h("button", { type: "button", class: "tip-btn", "aria-label": label, "aria-expanded": "false", onclick: (e: Event) => {
+  const btn = h("button", { type: "button", class: "tip-btn", "aria-label": label, "aria-describedby": id, onclick: (e: Event) => {
     e.stopPropagation();
     const open = !wrap.classList.contains("open");
-    document.querySelectorAll(".tip.open").forEach((t) => t.classList.remove("open"));
+    closeTips();
+    wrap.classList.remove("shut");
     wrap.classList.toggle("open", open);
-    btn.setAttribute("aria-expanded", String(open));
+    raise();
   } }, "i");
+  /** Its section goes above the next one while the tip shows. */
+  const section = () => wrap.closest("#view > *, .progress-wrap > *");
+  const raise = () => { document.querySelectorAll(".tip-above").forEach((e) => e.classList.remove("tip-above")); section()?.classList.add("tip-above"); };
+  const lower = () => { wrap.classList.remove("shut"); if (!wrap.classList.contains("open")) section()?.classList.remove("tip-above"); };
+  wrap.addEventListener("mouseenter", raise);
+  wrap.addEventListener("focusin", raise);
+  wrap.addEventListener("mouseleave", lower);
+  wrap.addEventListener("focusout", lower);
   wrap.append(btn, pop);
   return wrap;
 }
 
-document.addEventListener("click", () => document.querySelectorAll(".tip.open").forEach((t) => t.classList.remove("open")));
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") document.querySelectorAll(".tip.open").forEach((t) => t.classList.remove("open")); });
+function closeTips(): void {
+  document.querySelectorAll(".tip.open").forEach((t) => t.classList.remove("open"));
+}
+
+document.addEventListener("click", closeTips);
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  closeTips();
+  document.querySelectorAll(".tip:hover, .tip:focus-within").forEach((t) => t.classList.add("shut"));
+});
 
 /** Why the time can look long, and how it improves. */
 export function timeTip(): HTMLElement {
   return tip("Why does it take this long?", [
     "Roadie goes over your show more than once on purpose. Each file is checksummed as it's copied, then read back and checked again. A .zip copy is read and checked once more. Imports also compare against this computer first, save a restore point, and check every file after writing. That's two to four passes, so nothing damaged or half-copied ever reaches ProPresenter.",
     "The first estimate comes from a quick speed test of your drives. After every run, Roadie learns their real speed, so later estimates get closer. Time left also corrects itself as the job runs.",
-    "Not included: Dropbox or other cloud uploading afterwards, and files that first have to download from the cloud.",
+    "Not included: uploading to the cloud afterwards, and files that first have to download from the cloud.",
   ]);
 }
 
@@ -404,6 +435,7 @@ export class ProgressPanel {
   withOutline(items: { key: string; label?: string; note?: string; bytes: number; fileCount: number }[], steps: { phase: string; title: string }[]): this {
     this.outline = new Outline(items, steps);
     this.el.append(this.outline.el);
+    this.el.classList.add("two");
     return this;
   }
 
@@ -553,9 +585,13 @@ class Outline {
 
 // MARK: - Layout --------------------------------------------------------------------------------
 
-export function steps(names: string[], now: number): HTMLElement {
-  return h("ol", { class: "steps", "aria-label": "Steps" },
-    names.map((n, i) => h("li", { class: i < now ? "done" : i === now ? "now" : "", "aria-current": i === now ? "step" : null }, `${i + 1}. ${n}`)));
+/** The top of a step: the screen's title, the step strip, and a heading that
+ * says where we are for people who can't see the strip. */
+export function stepHead(title: string, names: string[], now: number): HTMLElement[] {
+  document.title = `${names[now]} · ${title} · Roadie`;
+  return [h("h1", {}, title), h("h2", { class: "sr-only step-title", tabindex: -1 }, `Step ${now + 1} of ${names.length}: ${names[now]}`),
+    h("ol", { class: "steps", "aria-label": "Steps" },
+      names.map((n, i) => h("li", { class: i < now ? "done" : i === now ? "now" : "", "aria-current": i === now ? "step" : null }, `${i + 1}. ${n}`)))];
 }
 
 export interface FooterButton {
@@ -566,9 +602,19 @@ export interface FooterButton {
   onClick: () => void;
 }
 
+/** How tall the bar is right now: it wraps in narrow windows, and the page
+ * keeps that much room free below what has the keyboard's focus. */
+const barHeight = new ResizeObserver(([e]) => document.documentElement.style.setProperty("--foot", `${Math.ceil(e.borderBoxSize[0].blockSize)}px`));
+
 export function footer(buttons: FooterButton[], note?: string): HTMLElement {
-  return h("div", { class: "footer" }, note ? h("span", { class: "muted small" }, note) : null, h("span", { class: "spacer" }),
-    buttons.map((b) => h("button", { class: `btn${b.primary ? " primary" : ""}${b.danger ? " danger" : ""}`, disabled: !!b.disabled, onclick: b.onClick }, b.label)));
+  const bar = h("div", { class: "footer" }, note ? h("span", { class: "muted small", role: "status" }, note) : null, h("span", { class: "spacer" }),
+    buttons.map((b) => h("button", { class: `btn${b.primary ? " primary" : ""}${b.danger ? " danger" : ""}`, disabled: !!b.disabled, onclick: (e: Event) => {
+      // The second click of a double click would land on the next step.
+      if ((e as MouseEvent).detail < 2) b.onClick();
+    } }, b.label)));
+  barHeight.disconnect();
+  barHeight.observe(bar);
+  return bar;
 }
 
 export function errorBox(title: string, e: unknown): HTMLElement {

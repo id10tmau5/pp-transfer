@@ -26,7 +26,7 @@
 #   - Where linked media lives (root folders only, e.g. <drive D:>)
 #   - Registry *value names* under Renewed Vision keys (values only for
 #     update-related on/off settings; license values are never read)
-#   - Windows Update, File History, OneDrive/Dropbox online-only files,
+#   - Windows Update, File History, online-only cloud files,
 #     long-path support, displays, audio devices and NDI presence
 #   - ProPresenter 22 workspaces: classic or database, local or cloud
 #   - Where the show-folder setting points (a category, never the path)
@@ -599,9 +599,21 @@ $r.Add('- File History configured for this user: ' + $(if (Test-Path (Join-Path 
 
 Write-Step 'Cloud folders'
 Add-Section 'Cloud storage (read-only)'
-foreach ($cloud in @($env:OneDrive, $env:OneDriveCommercial, (Join-Path $env:USERPROFILE 'Dropbox'))) {
-    if ([string]::IsNullOrEmpty($cloud) -or -not (Test-Path -LiteralPath $cloud)) { continue }
-    $provider = (Split-Path $cloud -Leaf) -replace ' - .*$', ''
+# Most services register their folder with Windows. The names there are
+# <service>!<user>!<account>, so only the first part is shown.
+$clouds = [ordered]@{}
+$roots = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager'
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+foreach ($entry in @(Get-ChildItem -LiteralPath $roots -ErrorAction SilentlyContinue)) {
+    $place = Get-RegValue (Join-Path $entry.PSPath 'UserSyncRoots') $me
+    if ($place) { $clouds[[string]$place] = ($entry.PSChildName -split '!')[0] }
+}
+foreach ($place in @($env:OneDrive, $env:OneDriveCommercial, (Join-Path $env:USERPROFILE 'Dropbox'))) {
+    if ($place -and -not $clouds.Contains($place)) { $clouds[$place] = (Split-Path $place -Leaf) -replace ' - .*$', '' }
+}
+foreach ($cloud in $clouds.Keys) {
+    if (-not (Test-Path -LiteralPath $cloud)) { continue }
+    $provider = $clouds[$cloud]
     $r.Add(('- {0}: {1}' -f $provider, (Get-CloudCounts $cloud)))
 }
 

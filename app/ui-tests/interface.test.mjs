@@ -77,7 +77,7 @@ const CHOICES = {
       for (const c of ["Run our service", "The same screens", "Yes, the other computer", "A USB stick"]) await r.choose(c);
     },
     outside: (r) => r.see("Because of your answers"),
-    import: async (r) => { for (const c of ["Running the service", "No, “main” has", "No, something is different", "Yes, at the same times"]) await r.choose(c); },
+    import: async (r) => { for (const c of ["Running the service", "No, “main” has the right", "No, something is different", "Yes, at the same times"]) await r.choose(c); },
   },
   Advanced: {
     export: async (r) => { for (const c of ["Libraries (presentations)", "Workspace library (ProPresenter 22 and later)", "Media", THUMBS]) await r.tick(c); },
@@ -265,7 +265,7 @@ test("double-clicking Import imports once", () => roadie("portable", {}, async (
 }));
 
 test("a slow destination never replaces the one picked after it", () => roadie("main", {}, async (r, page) => {
-  const info = (p, free) => ({ path: p, availableBytes: free, fileSystem: "x", maxFileBytes: null, cloudProvider: null, writable: true, driveId: p });
+  const info = (p, free) => ({ path: p, availableBytes: free, fileSystem: "x", maxFileBytes: null, cloudProvider: null, virtualDrive: false, shown: p, writable: true, blockedByPrivacy: false, driveId: p });
   r.hooks.destinations = async () => ({ ok: [{ title: "Big", info: info("/big", 9e12) }, { title: "Small", info: info("/small", 1e6) }] });
   r.hooks.destination_info = async ({ path }) => { await pause(path === "/big" ? 500 : 20); return { ok: info(path, path === "/big" ? 9e12 : 1e6) }; };
   await startExport(r, "Everything");
@@ -307,7 +307,7 @@ test("a partly picked folder shows it, in both groupings", () => roadie("main", 
 
 test("a saved Guided export opens again with the same choices and size", () => roadie("main", {}, async (r, page) => {
   await startExport(r, "Guided");
-  await answer(r, "Because of your answers", "Share just a few things", "A whole service", "Only some", "Sunday.proplaylist", ["How will you", "Not sure"]);
+  await answer(r, "Because of your answers", "Share just a few things", "A whole service", ["How will you", "Not sure"]);
   for (const part of ["The show library", "Songs, sermons", "The look of the slides", "Videos, backgrounds", "Lower thirds", "One-click"]) await r.choose(part);
   await r.next();
   await toReview(r);
@@ -320,7 +320,7 @@ test("a saved Guided export opens again with the same choices and size", () => r
   await r.press("Export with this");
   await r.see("outside file(s)");
   await r.next();
-  await r.see("Your selection is about 900 bytes.");
+  await r.see("Your selection is about 1.7 KB.");
 }));
 
 test("macros get a neutral reminder about what they can use", () => roadie("main", {}, async (r) => {
@@ -400,7 +400,7 @@ test("a profile counts for one start, says so, and can be dropped", () => roadie
 
 test("Advanced never brings thumbnails that aren't ticked there", () => roadie("portable", {}, async (r, page) => {
   await startImport(r, archives.Everything, "Guided");
-  await answer(r, "Because of your answers", ["What is this", "Not sure"], "No, “main” has", "No, something is different", ["Should this", "No"]);
+  await answer(r, "Because of your answers", ["What are you doing", "Not sure"], "No, “main” has the right", "No, something is different", ["Should this", "No"]);
   await r.choose("Preview pictures");
   assert.match(await r.text(), /The show library[^\n]*4\.0 MB/, "sizes don't include the thumbnails inside");
   await r.press("Back");
@@ -629,7 +629,12 @@ test("outside files with nowhere to go are pointed out, with a way to fix it", (
   assert.match(await page.locator("label.choice.selected").innerText(), /A folder I choose/);
 }));
 
-test("an archive opens once on a double click, and links can be updated later", () => roadie("portable", {}, async (r, page) => {
+test("an archive opens once on a double click, and links can be updated later", async () => {
+  // A computer of its own, so there's really something to import.
+  const own = makeShows();
+  const r = await openRoadie(own.portable, "portable");
+  const page = r.page;
+  try {
   r.hooks.app_info = async (_, real) => { const x = await real(); x.ok.settings.experimental.updateLinks = true; return x; };
   await r.section("home");
   for (const round of [1, 2]) {
@@ -647,7 +652,7 @@ test("an archive opens once on a double click, and links can be updated later", 
     await r.tick(OUTSIDE);
     await r.next();
     await r.choose("A folder I choose");
-    r.picks.push(shows.picked);
+    r.picks.push(own.picked);
     await r.press("Choose folder");
     if (round === 2) await r.choose("Update links");
     await r.next();
@@ -655,19 +660,24 @@ test("an archive opens once on a double click, and links can be updated later", 
     await r.next("Review");
     await r.see("Will write");
     const go = page.locator(".footer button.primary");
-    if (round === 1 && await go.isEnabled()) {
+    if (round === 1) {
       await go.click();
-      await r.see("and verified them.");
+      await r.see(/and verified (it|them)\./);
     }
     if (round === 2) assert.ok(await go.isEnabled(), "nothing to copy, but links to update");
   }
-}));
+    assert.deepEqual(r.errors, []);
+  } finally {
+    await r.close();
+    own.remove();
+  }
+});
 
 test("quick changes don't start a second scan, and the last click in the sidebar wins", () => roadie("main", {}, async (r) => {
   r.hooks.children = async (_, real) => { await pause(700); return real(); };
   r.hooks.scan_external = async (_, real) => { await pause(1200); return real(); };
   await startExport(r, "Guided");
-  await answer(r, "Because of your answers", "Share just a few", "A whole service", "Only some", "All of them", "A USB stick");
+  await answer(r, "Because of your answers", "Share just a few", "A whole service", "Lower thirds", "A USB stick");
   assert.equal(r.calls.filter((c) => c.cmd === "scan_external").length, 1);
   let n = 0;
   r.hooks.app_info = async (_, real) => { await pause(n++ ? 20 : 500); return real(); };
@@ -678,7 +688,7 @@ test("quick changes don't start a second scan, and the last click in the sidebar
 }));
 
 test("a tree someone opened stays open", () => roadie("main", {}, async (r, page) => {
-  r.hooks.not_offered = async () => { await pause(600); return { ok: ["Cloud workspace"] }; };
+  r.hooks.not_offered = async () => { await pause(600); return { ok: [{ kind: "cloudWorkspace", count: 1, text: "1 Cloud workspace" }] }; };
   await startExport(r, "Advanced");
   const media = page.getByLabel("Expand Media", { exact: true }).first();
   await media.click();
@@ -763,7 +773,7 @@ test("Guided picks no answer, but the answers pick the parts and say why", () =>
   assert.ok(await page.locator(".footer button.primary").isDisabled());
   await r.choose("Run our service");
   assert.equal(await page.locator("#view input:checked").count(), 1, "other questions stay open");
-  await answer(r, "Because of your answers", "Different screens", "No, or only", "Dropbox");
+  await answer(r, "Because of your answers", "Different screens", "No, or only", "A cloud folder");
   const taken = await parts(page, "We'll take");
   const left = await parts(page, "Staying behind");
   assert.ok(taken.every((p) => p.on && p.why.length > 10) && left.every((p) => !p.on && p.why.length > 10));
@@ -777,6 +787,7 @@ test("Guided picks no answer, but the answers pick the parts and say why", () =>
   await r.next();
   await r.see("Because of your answers");
   assert.match((await parts(page, "We'll take")).find((p) => p.title === "Stage screen layouts").why, /same screens/);
+  assert.equal(await page.getByText("this list starts fresh").count(), 1, "and says so");
 }));
 
 test("Guided: a safety copy asks less and takes more", () => roadie("main", {}, async (r, page) => {
@@ -808,7 +819,7 @@ test("Guided: a few things bring what they need, and nothing else", () => roadie
 }));
 
 test("Guided: the places offered fit how it travels", () => roadie("main", {}, async (r) => {
-  const info = (p, cloud) => ({ path: p, availableBytes: 9e12, fileSystem: "x", maxFileBytes: null, cloudProvider: cloud, writable: true, driveId: p });
+  const info = (p, cloud) => ({ path: p, availableBytes: 9e12, fileSystem: "x", maxFileBytes: null, cloudProvider: cloud, virtualDrive: false, shown: p, writable: true, blockedByPrivacy: false, driveId: p });
   let stick = false;
   r.hooks.destinations = async () => ({ ok: [{ title: "Dropbox", info: info("/dbx", "Dropbox") }, { title: "Desktop", info: info("/desk", null) }, ...(stick ? [{ title: "Drive: STICK", info: info("/stick", null) }] : [])] });
   await startExport(r, "Guided");
@@ -823,7 +834,7 @@ test("Guided: the places offered fit how it travels", () => roadie("main", {}, a
 
 test("Guided: keeping this computer's songs says what doesn't come in", () => roadie("portable", {}, async (r, page) => {
   await startImport(r, archives.Everything, "Guided");
-  await answer(r, "Because of your answers", ["What is this", "Not sure"], "Yes, keep this", "Yes, the same", ["Should this", "Not sure"]);
+  await answer(r, "Because of your answers", ["What are you doing", "Running the service"], "Yes, keep what", "Yes, the same", ["Should this", "Not sure"]);
   const out = await parts(page, "Staying out");
   assert.match(out.find((p) => p.title === "The schedule").why, /nothing will start by itself/);
   await r.next();
@@ -844,12 +855,549 @@ test("Guided: a few things never offer to clear everything else out", () => road
   assert.ok(await page.locator(".footer button.primary").isDisabled(), "the dropped answer has to be given again");
 }));
 
-test("Guided: putting a computer back skips what its own copy already answers", () => roadie("portable", {}, async (r) => {
-  r.hooks.open_archive = async (_, real) => { const x = await real(); Object.assign(x.ok, { sameComputer: true, screensHere: 2, screensThere: 4 }); return x; };
+/** Opens an archive as if it was made on this very computer. */
+const madeHere = (r, more = {}) => { r.hooks.open_archive = async (_, real) => { const x = await real(); Object.assign(x.ok, { sameComputer: true }, more); return x; }; };
+
+test("Guided: putting a computer back asks only what matters", () => roadie("portable", {}, async (r, page) => {
+  madeHere(r);
   await startImport(r, archives.Everything, "Guided");
   await r.see("This archive was made on this very computer.");
-  await r.choose("Running the service");
-  await r.see("Roadie sees 2 screens connected here now. “main” had 4");
+  assert.equal(await page.locator("fieldset").first().locator("label.choice").count(), 3);
   await answer(r, "Because of your answers", "Putting this computer back", "No, and this computer should match");
   assert.match(await r.text(), /It was made on this computer/);
 }));
+
+// MARK: - Fourth review ---------------------------------------------------------------------------
+
+test("Guided import: every situation is offered where it fits, and touches only what it says", async () => {
+  await roadie("portable", {}, async (r, page) => {
+    r.hooks.open_archive = async (_, real) => { const x = await real(); Object.assign(x.ok, { screensHere: 2, screensThere: 4 }); x.ok.manifest.purpose = "backup"; return x; };
+    await startImport(r, archives.Everything, "Guided");
+    assert.equal(await page.locator("#view input:checked").count(), 0);
+    assert.doesNotMatch(await r.text(), /Putting this computer back/, "it isn't this computer's copy");
+    await r.see("This is a safety copy of “main”, not of this computer.");
+    await r.choose("Running the service");
+    await r.see("Roadie sees 2 screens connected here now. “main” had 4");
+    for (const purpose of ["Getting the latest", "Bringing changes back"]) {
+      await r.choose(purpose);
+      assert.equal(await page.locator("fieldset").count(), 2, "nothing about screens or the schedule");
+      await answer(r, "Because of your answers", "No, “main” has the right");
+      const out = (await parts(page, "Staying out")).filter((p) => !p.on).map((p) => p.title);
+      assert.deepEqual(out, ["The schedule", "Stage screen layouts", "Preview pictures"], purpose);
+      await r.press("Back");
+    }
+  });
+  await roadie("portable", {}, async (r) => {
+    madeHere(r, { showHere: false });
+    await startImport(r, archives.Everything, "Guided");
+    await answer(r, "Because of your answers", "Putting this computer back");
+    assert.match((await r.text()), /We'll bring in/, "nothing here to keep, so it isn't asked");
+  });
+});
+
+/** Two computers that each have a show library, and an archive of one. */
+async function twoLibraries(job) {
+  const own = makeShows();
+  const support = "home/Library/Application Support/RenewedVision/ProPresenter/Workspaces";
+  for (const [name, text] of [["list.json", "mine"], ["88/db.sqlite", "my songs"]]) {
+    fs.mkdirSync(path.dirname(path.join(own.portable, support, name)), { recursive: true });
+    fs.writeFileSync(path.join(own.portable, support, name), text);
+  }
+  const props = path.join(own.portable, "home/Documents/ProPresenter/Configuration/Props");
+  fs.mkdirSync(path.dirname(props), { recursive: true });
+  fs.writeFileSync(props, "my lower thirds");
+  const r = await openRoadie(own.portable, "portable");
+  try {
+    await job(r, r.page, own);
+    assert.deepEqual(r.errors, []);
+  } finally {
+    await r.close();
+    own.remove();
+  }
+}
+
+test("Guided import: “Not sure” keeps this computer's library, and Compare can swap it", () => twoLibraries(async (r, page, own) => {
+  const before = snapshot(own.portable);
+  await startImport(r, archives.Everything, "Guided");
+  await r.choose("Getting the latest");
+  await r.see("They can't be mixed, so only one can be here.");
+  await answer(r, "Because of your answers", ["Has anyone", "Not sure"]);
+  await r.next();
+  await r.see("“main”'s songs and services won't come in");
+  assert.equal(lastCall(r, "import_plan").args.defaultPolicy, "keepExisting");
+  assert.match(await r.text(), /Lower thirds[^\n]*: this computer's set stays/);
+  await r.press("Use “main”'s library instead");
+  await r.see("“main”'s library takes the place of this one");
+  const sent = lastCall(r, "import_plan").args;
+  assert.equal(sent.policies["support/Workspaces"], "replace");
+  assert.equal(sent.defaultPolicy, "keepExisting", "only the library changes");
+  await r.press("Keep this computer's library instead");
+  await r.see("“main”'s songs and services won't come in");
+  await r.next("Review");
+  await r.see("Will write");
+  await r.understandAll();
+  await r.next("Import");
+  await r.see("and verified them.");
+  const after = snapshot(own.portable);
+  for (const f of Object.keys(before)) assert.equal(after[f], before[f], `${f} is untouched`);
+  assert.ok(!Object.keys(after).some((f) => f.includes("Workspaces/1744")), "the other library stays out whole");
+}));
+
+test("Guided import: sets are said to be swapped as sets, in plain words", () => twoLibraries(async (r, page, own) => {
+  const before = snapshot(own.portable);
+  await startImport(r, archives.Everything, "Guided");
+  await answer(r, "Because of your answers", "Bringing changes back", "No, use “main”'s library");
+  assert.match((await parts(page, "We'll bring in")).find((p) => p.title.startsWith("Lower thirds")).why, /Comes as one set\.$/);
+  await r.next();
+  await r.see("restore point is always made first");
+  assert.match(await r.text(), /Lower thirds[^\n]*: “main”'s set takes the place of this computer's/);
+  await r.next("Review");
+  await r.see("Will write");
+  assert.doesNotMatch(await r.text(), /docs\/|support\/|local-only|\b0 (added|replaced)/);
+  await r.understandAll();
+  await r.next("Import");
+  await r.see("and verified them.");
+  assert.doesNotMatch(await r.text(), /docs\/|support\/|local-only|\b0 (added|replaced)/);
+  assert.notDeepEqual(snapshot(own.portable), before);
+  await r.press("Undo this import");
+  await r.see("Undone. That undo is restore point");
+  assert.deepEqual(snapshot(own.portable), before);
+}));
+
+test("Guided export: what's asked for decides what's offered, and never says a usable part isn't needed", () => roadie("main", {}, async (r, page) => {
+  await startExport(r, "Guided");
+  await answer(r, "Because of your answers", "Share just a few", "Songs and lyrics", "A USB stick");
+  const left = await parts(page, "Staying behind");
+  assert.match(left.find((p) => p.title.startsWith("Lower thirds")).why, /may use these.*takes the place of the other computer's set/);
+  assert.match(left.find((p) => p.title.startsWith("One-click")).why, /may use these/);
+  assert.match(left.find((p) => p.title.startsWith("Service orders")).why, /Not needed/);
+  await r.press("Back");
+  assert.equal(await page.getByText("Only some").count(), 0);
+  await r.choose("Songs and lyrics");
+  await r.choose("A whole service");
+  await r.next();
+  await r.see("Because of your answers");
+  assert.ok((await parts(page, "We'll take")).find((p) => p.title.startsWith("Service orders")).on);
+  await r.press("Back");
+  await r.press("Back");
+  await r.next();
+  await r.choose("Send the latest");
+  assert.equal(await page.locator("fieldset").count(), 2, "the other computer keeps its screens and schedule");
+}));
+
+test("Guided export: Cloud songs and Bibles that stay behind are said out loud", () => roadie("main", {}, async (r, page) => {
+  r.hooks.not_offered = async () => ({ ok: [{ kind: "cloudWorkspace", count: 2, text: "x" }, { kind: "bibles", count: 1, text: "y" }] });
+  await startExport(r, "Guided");
+  await answer(r, "Because of your answers", "Send the latest", "A USB stick");
+  assert.ok(await page.getByText("Songs in ProPresenter Cloud aren't in this copy").isVisible());
+  await r.see("This computer has 2 Cloud workspaces.");
+  assert.ok(await page.getByText("Bibles stay behind").isVisible());
+  r.hooks.scan_live = async () => ({ ok: [] });
+  await r.section("export");
+  await r.see("Everything here is in ProPresenter Cloud");
+}));
+
+test("Guided export: a changed answer keeps what still fits and drops the rest", () => roadie("main", {}, async (r, page) => {
+  await startExport(r, "Guided");
+  await answer(r, "Because of your answers", "Run our service", "The same screens", "No, or only", "Upload it");
+  await r.choose("One-click");
+  await page.locator("summary", { hasText: "See the outside files" }).click();
+  await r.choose("/");
+  assert.ok(!(await parts(page, "We'll take")).find((p) => p.title.startsWith("Files kept outside")).on, "nothing of it is left");
+  await r.press("Back");
+  await r.choose("A USB stick");
+  await r.next();
+  await r.see("Because of your answers");
+  assert.ok(!(await parts(page, "We'll take")).find((p) => p.title.startsWith("One-click")).on, "how it travels changes no ticks");
+  await r.press("Back");
+  await r.choose("Upload it");
+  await r.choose("Keep a safety copy");
+  assert.ok(await page.locator(".footer button.primary").isDisabled(), "“one file” isn't an answer here");
+  await r.choose("A USB stick");
+  await r.next();
+  await r.see("this list starts fresh");
+  assert.ok((await parts(page, "We'll take")).every((p) => p.on));
+  assert.doesNotMatch(await r.text(), /other computer already has|To save space/);
+  await r.next();
+  await r.step("Destination");
+  assert.doesNotMatch(await r.text(), /\.zip copy\./);
+}));
+
+test("no place to save is picked for anyone, and one that no longer fits is let go", () => roadie("main", {}, async (r, page) => {
+  const place = (p, title, cloud, usual = false) => ({ title, usual, info: { path: p, availableBytes: 9e12, fileSystem: "x", maxFileBytes: null, cloudProvider: cloud, virtualDrive: false, shown: p, writable: true, blockedByPrivacy: false, driveId: p } });
+  const places = [place("/usual", "Your usual folder", null, true), place("/box", "Box", "Box"), place("/stick", "Drive: STICK", null)];
+  r.hooks.destinations = async () => ({ ok: places });
+  r.hooks.destination_info = async ({ path: p }) => ({ ok: places.find((x) => x.info.path === p).info });
+  await startExport(r, "Guided");
+  await answer(r, "Because of your answers", "Send the latest", "A USB stick");
+  await r.next();
+  await r.see("Your usual folder");
+  assert.equal(await page.locator(".destinations input:checked").count(), 0);
+  assert.ok(await page.locator(".footer button.primary").isDisabled());
+  assert.match(await page.locator(".footer").innerText(), /Choose where the archive should go/);
+  assert.doesNotMatch(await r.text(), /\/box/);
+  await r.choose("Drive: STICK");
+  await r.press("Back");
+  await r.press("Back");
+  await r.choose("A cloud folder");
+  await r.next();
+  await r.see("Because of your answers");
+  await r.next();
+  await r.see("/box");
+  assert.equal(await page.locator(".destinations input:checked").count(), 0);
+}));
+
+test("a full retry replaces the old archive only when the choices are the same", async () => {
+  const own = makeShows();
+  const r = await openRoadie(own.main, "main");
+  const folders = () => fs.readdirSync(own.out).filter((f) => f.endsWith(".roadie")).length;
+  try {
+    r.hooks.export_run = async (_, real) => { const x = await real(); x.ok.guard.openedAnyway = true; return x; };
+    const finish = async () => {
+      await r.see("What's included");
+      await r.understandAll();
+      await r.next("Export");
+      await r.see("Export complete and verified.");
+    };
+    await startExport(r, "Guided");
+    await answer(r, "Because of your answers", "Keep a safety copy", ["Where will", "Not sure"]);
+    await r.next();
+    r.picks.push(own.out);
+    await r.press("Choose another folder");
+    await r.see("Chosen folder");
+    await r.next("Review");
+    await finish();
+    await r.see("Keep this copy somewhere safe.");
+    const retry = async () => {
+      fs.writeFileSync(path.join(own.main, "home/Documents/ProPresenter/Themes/Lower.pro"), `changed ${folders()} ${Math.random()}`);
+      await r.press("Check what changed");
+      await r.choose("Redo the whole export");
+      await r.press("Continue");
+      await r.see("What's included");
+    };
+    await retry();
+    assert.match(await r.page.locator(".earlier").innerText(), /removed once the new one is checked/);
+    await finish();
+    assert.equal(folders(), 1, "the same choices: one archive");
+    await retry();
+    await r.press("Back");
+    await r.press("Back");
+    await r.choose("Videos, backgrounds");
+    await r.next();
+    await r.next("Review");
+    await r.see("What's included");
+    assert.match(await r.page.locator(".earlier").innerText(), /stays. Your choices changed/);
+    await finish();
+    assert.equal(folders(), 2, "other choices: the safety copy stays");
+    assert.equal(r.calls.filter((c) => c.cmd === "export_discard").length, 1);
+    assert.deepEqual(r.errors, []);
+  } finally {
+    await r.close();
+    own.remove();
+  }
+});
+
+test("after an export, the steps fit how it travels", () => roadie("main", {}, async (r) => {
+  await startExport(r, "Guided");
+  await answer(r, "Because of your answers", "Send the latest", "Upload it");
+  await r.next();
+  await toReview(r);
+  await r.next("Review");
+  await r.see("What's included");
+  await r.understandAll();
+  await r.next("Export");
+  await r.see("Send or upload the .zip file.");
+  assert.match(await r.text(), /then Open a \.zip/);
+  r.hooks.reveal = async () => ({ ok: null });
+  await r.press("Show the .zip file");
+  assert.match(lastCall(r, "reveal").path, /\.zip$/);
+}));
+
+test("a saved import profile does exactly the same next time", () => twoLibraries(async (r, page) => {
+  const plan = () => {
+    const a = lastCall(r, "import_plan").args;
+    const policy = Object.fromEntries(a.selection.map((k) => [k, a.policies[k] ?? a.defaultPolicy]));
+    return { policy, placements: a.placements, thumbs: a.includeThumbnails };
+  };
+  let n = 0;
+  for (const answers of [
+    ["Running the service", ["Has anyone", "Not sure"], "Yes, the same", "Yes, at the same times"],
+    ["Taking over", "No, and this computer should match", "No, something is different", ["Should this", "No"]],
+    ["Bringing changes back", "Yes, keep what's here"],
+    ["I only need a few", "Lower thirds", "No, “main” has the right"],
+  ]) {
+    await startImport(r, archives.Everything, "Guided");
+    await answer(r, "Because of your answers", ...answers);
+    await r.next();
+    await r.see("restore point is always made first");
+    if (n === 0) {
+      await r.press("Use “main”'s library instead");
+      await r.see("takes the place of this one");
+    }
+    const before = plan();
+    await r.next("Review");
+    await r.see("Will write");
+    await page.locator("summary", { hasText: "Save these" }).click();
+    await page.getByLabel("Profile name").fill(`P${++n}`);
+    await r.press("Save profile");
+    await r.see(`Saved “P${n}”`);
+    await r.section("profiles");
+    await page.locator(".card", { hasText: `P${n}` }).locator("button", { hasText: "Import with this" }).click();
+    r.picks.push(archives.Everything);
+    await r.press("Open a .roadie folder");
+    await r.step("About");
+    await r.next();
+    await r.step("Choose");
+    await r.next();
+    await r.see(/restore point is always made first|These files lived outside/);
+    if (await page.locator(".steps .now", { hasText: "Outside files" }).count()) await r.next();
+    await r.see("restore point is always made first");
+    assert.deepEqual(plan(), before, answers[0]);
+  }
+  // Another mode has questions of its own, so the profile is put aside.
+  await r.section("profiles");
+  await page.locator(".card", { hasText: "P1" }).locator("button", { hasText: "Import with this" }).click();
+  r.picks.push(archives.Everything);
+  await r.press("Open a .roadie folder");
+  await r.step("About");
+  await r.choose("Guided");
+  await r.see("The profile “P1” isn't used now");
+}));
+
+test("a double click moves one step, and Enter still works", () => roadie("main", {}, async (r, page) => {
+  await r.section("export");
+  await r.step("How");
+  await r.choose("Advanced");
+  await page.locator(".footer button.primary").dblclick();
+  await r.step("Choose");
+  await r.tick("Media");
+  await page.locator(".footer button.primary").focus();
+  await page.keyboard.press("Enter");
+  await r.step("Outside files");
+}));
+
+test("a hidden note stays hidden, whatever is saved after it", () => roadie("main", {}, async (r, page) => {
+  await startExport(r, "Advanced");
+  await r.tick("Macros");
+  await r.next();
+  await r.see("outside file(s)");
+  await r.next();
+  await toReview(r);
+  await r.next("Review");
+  await r.see("Do your macros use anything else?");
+  await page.locator(".adv", { hasText: "Do your macros" }).locator("input").click();
+  await page.getByText("Do your macros use anything else?").waitFor({ state: "detached" });
+  await r.section("readiness");
+  await r.see("Checked ");
+  await page.locator("label.switch", { hasText: "Skip this check" }).first().click();
+  await pause(300);
+  await r.section("settings");
+  await r.see("1 note(s) hidden");
+  await r.press("Show all notes again");
+  await r.see("0 note(s) hidden");
+}));
+
+test("what's picked for an undo can't change while it's being checked", () => roadie("portable", {}, async (r, page) => {
+  await startImport(r, archives.Everything, "Advanced");
+  await r.tick("Themes (slide templates)");
+  await r.tick("Media");
+  await r.next();
+  await r.see("restore point is always made first");
+  await r.next("Review");
+  await r.see("Will write");
+  await r.next("Import");
+  await r.see("verified");
+  await r.section("restore");
+  await r.press("Choose items");
+  await r.see("Choose what to restore");
+  const boxes = page.locator(".change-row input");
+  await boxes.nth(0).check();
+  r.hooks.restore_check = async (_, real) => { await pause(500); return real(); };
+  r.hooks.restore_undo = async () => ({ err: "Stopped by the test." });
+  await r.press("Undo selected");
+  await pause(100);
+  await boxes.nth(1).click({ force: true, timeout: 500 }).catch(() => undefined);
+  await r.see("Stopped by the test.");
+  assert.deepEqual(lastCall(r, "restore_check").seqs, lastCall(r, "restore_undo").seqs);
+}));
+
+test("a restore point with thousands of files stays quick", () => roadie("portable", {}, async (r, page) => {
+  const meta = { size: 10, fileCount: 1, isDir: false, modified: null, created: null, owner: null, drive: "/" };
+  const change = (n) => ({ seq: n, kind: "replaced", relinked: false, path: `p${n}`, key: "docs/Media", item: `docs/Item ${n % 2}`, category: "Media", displayPath: `docs/Media/file ${n}.mov`, fileName: `file ${n}.mov`,
+    extension: "mov", meta, together: `t${n}`, reverted: false, originalAvailable: true });
+  r.hooks.restore_contents = async ({ id }) => ({ ok: { info: { id, title: "Big", createdAt: "2026-01-01T00:00:00Z" }, changes: Array.from({ length: 8000 }, (_, n) => change(n)) } });
+  await r.section("restore");
+  await r.press("Choose items");
+  await r.see("Choose what to restore");
+  assert.equal(await page.locator(".change-row").count(), 0, "closed lists aren't drawn");
+  await page.locator(".group-head button").first().click();
+  assert.equal(await page.locator(".change-row").count(), 500);
+  await r.press("Show more");
+  const took = await page.evaluate(async () => {
+    const start = performance.now();
+    document.querySelector(".group-head input").click();
+    document.querySelectorAll(".change-row input")[3].click();
+    await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+    return performance.now() - start;
+  });
+  assert.ok(took < 1000, `two ticks took ${took} ms`);
+  await r.see("3999 changes selected");
+}));
+
+test("nothing with the keyboard's focus hides behind the bottom bar", () => roadie("main", {}, async (r, page) => {
+  for (const size of [{ width: 900, height: 640 }, { width: 720, height: 480 }]) {
+    await page.setViewportSize(size);
+    await startExport(r, "Guided");
+    assert.match(await page.evaluate(() => document.activeElement.textContent), /^Step 2 of 6: Your situation$/);
+    for (const c of ["Run our service", "The same screens", "No, or only", "A USB stick"]) await r.choose(c);
+    await page.evaluate(() => document.querySelector(".step-title").focus());
+    for (let i = 0; i < 12; i++) {
+      await page.keyboard.press("Tab");
+      const covered = await page.evaluate(() => {
+        const e = document.activeElement;
+        const bar = document.querySelector(".footer");
+        return !bar.contains(e) && e.closest("#view") && e.getBoundingClientRect().bottom > bar.getBoundingClientRect().top;
+      });
+      assert.ok(!covered, `tab ${i} at ${size.width}`);
+    }
+  }
+}));
+
+test("large text: nothing is cut off and nothing needs sideways scrolling", () => roadie("main", {}, async (r, page) => {
+  for (const width of [560, 450, 320]) {
+    await page.setViewportSize({ width, height: 420 });
+    await startExport(r, "Guided");
+    const wide = () => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    assert.equal(await wide(), 0, `situation at ${width}`);
+    await answer(r, "Because of your answers", "Keep a safety copy", "A USB stick");
+    assert.equal(await wide(), 0, `list at ${width}`);
+    await r.next();
+    await r.see("Name and notes");
+    assert.equal(await wide(), 0, `destination at ${width}`);
+    const next = await page.locator(".footer button.primary").boundingBox();
+    assert.ok(next.x >= 0 && next.x + next.width <= width);
+    await r.section("home");
+    await r.see("This computer");
+    assert.equal(await wide(), 0, `home at ${width}`);
+  }
+}));
+
+test("names read out well, tips close with Escape, and edges are easy to see", () => roadie("main", {}, async (r, page) => {
+  await r.section("export");
+  await r.step("How");
+  await r.see("Rough guide");
+  assert.ok(await page.getByRole("radio", { name: /^Guided \(recommended\) safe choice/ }).count());
+  const tip = page.locator(".tip-btn").first();
+  await page.keyboard.press("Tab"); // focus made with the keyboard is shown
+  await tip.focus();
+  const shown = async () => { await pause(100); return page.locator(".tip-pop").first().evaluate((e) => getComputedStyle(e).visibility); };
+  assert.equal(await shown(), "visible");
+  assert.ok(await page.evaluate(() => document.getElementById(document.querySelector(".tip-btn").getAttribute("aria-describedby"))));
+  await page.keyboard.press("Escape");
+  assert.equal(await shown(), "hidden");
+  const ratios = await page.evaluate(() => {
+    const css = getComputedStyle(document.documentElement);
+    const light = (name) => {
+      const [r2, g, b] = css.getPropertyValue(name).trim().match(/\w\w/g).map((x) => parseInt(x, 16) / 255).map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+      return 0.2126 * r2 + 0.7152 * g + 0.0722 * b;
+    };
+    return ["--bg", "--panel", "--panel-2"].map((p) => (light("--control") + 0.05) / (light(p) + 0.05));
+  });
+  assert.ok(ratios.every((x) => x >= 3), ratios.join(", "));
+}));
+
+test("zoom is switched on, with the one permission it needs", () => {
+  const read = (f) => JSON.parse(fs.readFileSync(new URL(`../src-tauri/${f}`, import.meta.url), "utf8"));
+  assert.ok(read("tauri.conf.json").app.windows[0].zoomHotkeysEnabled);
+  assert.ok(read("capabilities/default.json").permissions.includes("core:webview:allow-set-webview-zoom"));
+});
+
+test("the other screens work on the real engine", async () => {
+  const own = makeShows();
+  const r = await openRoadie(own.portable, "portable");
+  const page = r.page;
+  const there = (f) => path.join(own.picked, f);
+  try {
+    r.hooks.reveal = async () => ({ ok: null });
+    // Fleet: two snapshots, compared and saved, and a layout report.
+    await r.section("fleet");
+    for (const name of ["One", "Two"]) {
+      await page.getByLabel("Nickname").fill(name);
+      r.picks.push(own.picked);
+      await r.press("Save snapshot");
+      await r.see("Saved ");
+      await page.locator(".success").first().evaluate((e) => e.remove());
+    }
+    const snaps = fs.readdirSync(own.picked).map(there);
+    assert.equal(snaps.length, 2);
+    r.picks.push(snaps, there("drift.md"));
+    await r.press("Choose snapshots");
+    await r.press("Save as Markdown");
+    r.picks.push(there("layout.md"));
+    await r.press("Create report");
+    await expectFile(there("drift.md"), /One.*Two/);
+    await expectFile(there("layout.md"), /Libraries/);
+    // Systems.
+    await r.section("systems");
+    await page.getByLabel("Notes").first().fill("Rack 2");
+    await r.press("Save");
+    await r.see("Saved.");
+    await r.section("home");
+    await r.section("systems");
+    assert.equal(await page.getByLabel("Notes").first().inputValue(), "Rack 2");
+    // An import, then its restore point: copied out, and deleted.
+    await startImport(r, archives.Everything, "Advanced");
+    await r.tick("Themes (slide templates)");
+    await r.tick(LIBRARIES);
+    await r.next();
+    await r.see("restore point is always made first");
+    await r.choose("No, the restore point");
+    await r.next("Review");
+    await r.see("Will write");
+    await page.locator("summary", { hasText: "Save these" }).click();
+    await page.getByLabel("Profile name").fill("Weekly");
+    r.picks.push(own.out);
+    await r.press("Save profile");
+    await r.see("Saved “Weekly”");
+    await r.understandAll();
+    await r.next("Import");
+    await r.see("and verified them.");
+    await r.section("restore");
+    await r.press("Choose items");
+    await r.see("Choose what to restore");
+    await r.press("Select all shown");
+    await r.press("Check selected");
+    await r.see("nothing selected has changed");
+    r.picks.push(own.out);
+    await r.press("Copy out for inspection");
+    await r.see("Copied 1 original");
+    await r.section("restore");
+    await r.press("Delete");
+    await r.see("No restore points yet.");
+    // Profiles: deleted, and added again from the copy.
+    await r.section("profiles");
+    await r.press("Delete");
+    await r.see("No profiles yet.");
+    r.picks.push(path.join(own.out, fs.readdirSync(own.out).find((f) => f.endsWith(".roadieprofile"))));
+    await r.press("Add a profile file");
+    await r.see("Import with this");
+    // Fonts, and the shortcut to a folder.
+    r.hooks.app_info = async (_, real) => { const x = await real(); x.ok.settings.experimental.fontTransfer = true; return x; };
+    await r.section("settings");
+    await r.press("Show logs");
+    await startExport(r, "Advanced");
+    await r.tick(LIBRARIES);
+    await r.next();
+    await r.see("Fonts the show uses");
+    assert.deepEqual(r.errors, []);
+  } finally {
+    await r.close();
+    own.remove();
+  }
+});
+
+/** Waits for a file with this in it. */
+async function expectFile(file, text) {
+  for (let i = 0; i < 50 && !fs.existsSync(file); i++) await pause(100);
+  assert.match(fs.readFileSync(file, "utf8"), text);
+}

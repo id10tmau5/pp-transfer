@@ -263,9 +263,14 @@ pub fn mapping(old_to_new: &[(String, std::path::PathBuf)], home: &Path) -> Mapp
     out
 }
 
-/// True when the data mentions any old link at all (cheap pre-check).
+/// True when the data mentions any old link at all (cheap pre-check): one
+/// pass over the data, however many files moved.
 pub fn mentions_any(data: &[u8], map: &Mapping) -> bool {
-    map.keys().any(|k| !k.is_empty() && data.windows(k.len()).any(|w| w == k.as_slice()))
+    const START: &[u8] = b"file://";
+    let lengths: std::collections::BTreeSet<usize> = map.keys().map(Vec::len).filter(|n| *n >= START.len()).collect();
+    (0..data.len())
+        .filter(|at| data[*at] == b'f' && data[*at..].starts_with(START))
+        .any(|at| lengths.iter().filter_map(|n| data.get(at..at + n)).any(|link| map.contains_key(link)))
 }
 
 /// Rewrites matching URL messages. Returns the new bytes and the number of

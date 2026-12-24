@@ -65,7 +65,7 @@ export interface ExtractResult { folder: string; originals: number; current: num
 export type Suggestion = "nothingToDo" | "repair" | "fullRetry";
 export interface ExportRepairCheck {
   package: string; changed: string[]; added: string[]; removed: string[]; unchanged: number;
-  redoBytes: number; totalBytes: number; totalFiles: number; quick: boolean; zip: string | null;
+  redoBytes: number; totalBytes: number; totalFiles: number; quick: boolean; zip: string | null; zipOutdated: boolean;
   suggestion: Suggestion; repairEstimate: Estimate; fullEstimate: Estimate;
 }
 export interface ExportRepairResult { package: string; zip: string | null; redone: number; removed: number; verified: number; log: string; guard: GuardReport }
@@ -128,6 +128,8 @@ export interface AppInfo {
   homepage: string;
   platform: Platform;
   locations: { platform: Platform; home: string; docs: string; support: string; prefs: string | null };
+  /** The drive this computer's home folder is on (compare with `driveId`). */
+  homeDrive: string;
   dataFolder: string;
   logsFolder: string;
   settings: Settings;
@@ -153,6 +155,9 @@ export interface ExternalReference {
   referencedBy: string[];
   isProgram: boolean;
   included: boolean;
+  /** How much of it is only in the cloud, and downloads when it's copied. */
+  onlineOnlyFiles?: number;
+  onlineOnlyBytes?: number;
 }
 
 export interface ExternalScanResult { references: ExternalReference[]; scannedFiles: number }
@@ -165,13 +170,22 @@ export interface DestinationInfo {
   fileSystem: string;
   maxFileBytes: number | null;
   cloudProvider: string | null;
+  /** The cloud service's own drive: its free space isn't known. */
+  virtualDrive: boolean;
+  /** The path to show. */
+  shown: string;
   writable: boolean;
+  /** macOS asked whether Roadie may use this folder, and the answer was no. */
+  blockedByPrivacy: boolean;
   /** Same value for folders on the same drive. */
   driveId: string;
 }
 /** Free space where an import writes: [data folder, support folder]. */
 export interface FreeSpace { availableBytes: number | null; driveId: string }
-export interface Destination { title: string; info: DestinationInfo }
+export interface Destination { title: string; usual: boolean; info: DestinationInfo }
+
+/** Something Roadie leaves out on purpose. */
+export interface NotOffered { kind: "cloudWorkspace" | "unreadable" | "program" | "bibles"; count: number; text: string }
 
 export interface DriveSpace { examplePath: string; purposes: string[]; needed: number; neededWithMargin: number; available: number | null; ok: boolean }
 export interface SpaceReport { drives: DriveSpace[] }
@@ -180,12 +194,12 @@ export interface ManifestItem { key: string; category: string; bytes: number; fi
 
 export interface ExportPreflight {
   items: ManifestItem[];
-  files: unknown[];
+  totalFiles: number;
   skipped: string[];
-  /** Left out on purpose (cloud workspaces, thumbnails, private settings). */
-  leftOut: string[];
   destination: DestinationInfo;
   packageName: string;
+  /** Whether a .zip copy will be made: asked for, and it fits the drive. */
+  alsoZip: boolean;
   advisories: Advisory[];
   space: SpaceReport;
   totalBytes: number;
@@ -194,7 +208,7 @@ export interface ExportPreflight {
 }
 
 export interface GuardReport { launchesCancelled: number; openedAnyway: boolean }
-export interface ExportResult { package: string | null; zip: string | null; preflight: ExportPreflight; log: string; dryRun: boolean; guard: GuardReport; changedDuring: string[] }
+export interface ExportResult { package: string | null; zip: string | null; zipProblem: string | null; preflight: ExportPreflight; log: string; dryRun: boolean; guard: GuardReport; changedDuring: string[] }
 
 export interface Manifest {
   formatVersion: number;
@@ -209,7 +223,11 @@ export interface Manifest {
   totalBytes: number;
   totalFiles: number;
   externalReferences: ExternalReference[] | null;
+  purpose?: Purpose | "other" | null;
 }
+
+/** What someone said an archive is for. */
+export type Purpose = "run" | "update" | "replace" | "backup" | "share";
 
 export interface VersionComparison { label: string; sourceText: string; localText: string; difference: string; sourceIsNewer: boolean }
 
@@ -228,6 +246,9 @@ export interface KnownSystem {
 
 export interface ExternalGroupInfo { key: string; title: string; sameLocationAllowed: boolean; networkShare: boolean; files: number; bytes: number }
 
+/** Enough about a ProPresenter 22 library to choose between two. */
+export interface LibraryFacts { bytes: number; date: string | null }
+
 export interface OpenedArchive {
   id: string;
   path: string;
@@ -244,6 +265,10 @@ export interface OpenedArchive {
   /** Connected screens on each computer, when known. */
   screensThere: number | null;
   screensHere: number | null;
+  /** Is any of the show on this computer already? */
+  showHere: boolean;
+  libraryHere: LibraryFacts | null;
+  libraryThere: LibraryFacts | null;
 }
 
 export interface PlannedFile { payloadPath: string; destination: string; size: number; state: "new" | "changed" | "identical" | "blocked" }
@@ -294,7 +319,8 @@ export interface ReadinessReport { items: ReadinessItem[]; capturedAt: string; b
 
 export interface ExportProfile { mode: Mode | null; selection: string[]; categories: string[] | null; destination: string | null; alsoZip: boolean; notes: string | null; includeExternal: boolean;
   /** The outside files picked by hand (null: all of them). */
-  outsideFiles?: string[] | null }
+  outsideFiles?: string[] | null;
+  includeFonts: boolean }
 export interface ImportProfile {
   mode: Mode | null;
   categories: string[];
@@ -335,11 +361,12 @@ export function channel(onUpdate: (u: ProgressUpdate) => void): unknown {
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
+  showAllNotes: () => invoke<void>("show_all_notes"),
   suppress: (id: string) => invoke<void>("suppress_advisory", { id }),
   cancel: () => invoke<void>("cancel_task"),
   reveal: (path: string) => invoke<void>("reveal", { path }),
   scanLive: () => invoke<CatalogItem[]>("scan_live"),
-  notOffered: () => invoke<string[]>("not_offered"),
+  notOffered: () => invoke<NotOffered[]>("not_offered"),
   children: (key: string, archiveId?: string) => invoke<CatalogItem[]>("children", { key, archiveId: archiveId ?? null }),
   scanExternal: (p: (u: ProgressUpdate) => void) => invoke<ExternalScanResult>("scan_external", { onProgress: channel(p) }),
   scanFonts: (p: (u: ProgressUpdate) => void) => invoke<FontPreview>("scan_fonts", { onProgress: channel(p) }),
@@ -397,6 +424,7 @@ export interface ExportArgs {
   mode: Mode;
   externalReferences: ExternalReference[];
   fontReferences: ExternalReference[];
+  purpose: Purpose | null;
 }
 
 export interface PlanArgs {

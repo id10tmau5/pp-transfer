@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 pub enum ChangeKind {
     /// The import replaced it: undo puts the original back.
     Replaced,
-    /// The import removed it (clear & replace): undo puts it back.
+    /// The import removed it (clear out and replace): undo puts it back.
     Removed,
     /// The import added it: undo removes it (into a new restore point).
     Added,
@@ -267,7 +267,9 @@ pub fn check(engine: &Engine, id: &str, seqs: Option<&BTreeSet<u64>>, progress: 
     let wrote = written(&entries);
     let (steps, _) = undo_steps(&entries, &rp.info.reverted_seqs, seqs);
     let chosen: Vec<&JournalEntry> = steps.into_iter().rev().filter(|e| e.op.is_change()).collect();
-    progress.begin(Phase::Verifying, chosen.len() as u64, 0);
+    let size = |e: &&JournalEntry| std::fs::metadata(&e.path).map(|m| if m.is_file() { m.len() } else { 0 }).unwrap_or(0);
+    let total: u64 = chosen.iter().filter(|e| wrote.contains_key(&e.path)).map(size).sum();
+    progress.begin(Phase::Verifying, chosen.len() as u64, total);
     let mut out = Vec::new();
     for e in chosen {
         cancel.check()?;
@@ -288,7 +290,7 @@ pub fn check(engine: &Engine, id: &str, seqs: Option<&BTreeSet<u64>>, progress: 
         match file_kind(&path) {
             FileKind::Missing => out.push(Conflict { seq: e.seq, path: e.path.clone(), problem: ConflictKind::RemovedSinceImport }),
             FileKind::File => {
-                if &support::sha256_file(&path, cancel)? != expected {
+                if &support::sha256_file_progress(&path, progress, cancel)? != expected {
                     out.push(Conflict { seq: e.seq, path: e.path.clone(), problem: ConflictKind::ChangedSinceImport });
                 }
             }
@@ -307,6 +309,15 @@ pub struct ExtractResult {
     pub originals: usize,
     pub current: usize,
     pub bytes: u64,
+}
+
+/// A temporary folder, removed when it's no longer needed.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Copies the chosen changes' saved originals ("before") and, optionally,
@@ -330,9 +341,7 @@ pub fn extract(
     if file_kind(dest) != FileKind::Dir {
         return Err(RoadieError::DestinationNotWritable(dest.display().to_string()));
     }
-    if engine.locations.protected().iter().any(|p| paths::is_inside(dest, p)) {
-        return Err(RoadieError::DestinationInsideProPresenter);
-    }
+    crate::export::check_destination(engine, dest)?;
     let chosen: Vec<&ChangeItem> = contents.changes.iter().filter(|c| seqs.is_none_or(|s| s.contains(&c.seq))).collect();
     if chosen.is_empty() {
         return Err(RoadieError::NothingSelected);
@@ -340,6 +349,7 @@ pub fn extract(
     // (source, relative destination, side)
     let mut jobs: Vec<(PathBuf, String, &'static str)> = Vec::new();
     let mut notes = Vec::new();
+    let scratch = Scratch(engine.paths.work().join(format!("prefs-{}", util::new_id())));
     for c in &chosen {
         let e = &entries[&c.seq];
         match e.op {
@@ -350,7 +360,19 @@ pub fn extract(
                 _ => notes.push(format!("- {}: the saved original is missing.", c.display_path)),
             },
             Op::Prefs => match (&e.saved, e.prefs_existed) {
-                (Some(s), Some(true)) => jobs.push((paths::join_rel(&rp.dir, s), c.display_path.clone(), "before")),
+                (Some(s), Some(true)) => {
+                    // Undo needs the passwords in there; a copy for looking at doesn't.
+                    let copy = scratch.0.join(format!("{}.plist", c.seq));
+                    let made = std::fs::create_dir_all(&scratch.0).is_ok()
+                        && std::fs::copy(paths::join_rel(&rp.dir, s), &copy).is_ok()
+                        && crate::prefs::strip_file(&copy).is_ok();
+                    if made {
+                        jobs.push((copy, c.display_path.clone(), "before"));
+                        notes.push(format!("- {}: passwords and this computer's identity were left out.", c.display_path));
+                    } else {
+                        notes.push(format!("- {}: not copied, because its passwords couldn't be taken out safely.", c.display_path));
+                    }
+                }
                 _ => notes.push(format!("- {}: there were no preferences before the import.", c.display_path)),
             },
             Op::Added => notes.push(format!("- {}: didn't exist before the import.", c.display_path)),

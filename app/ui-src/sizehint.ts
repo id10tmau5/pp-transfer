@@ -13,6 +13,7 @@
 
 import { CatalogItem, CategoryInfo } from "./api.js";
 import { bytes, h, plural } from "./dom.js";
+import { partTitle } from "./guide.js";
 
 /** Every item whose size is known, by key (filled from catalogs and from
  * folders opened in the Advanced tree). */
@@ -142,6 +143,10 @@ export interface SizeOptions {
   rooms?: Room[];
   /** A .zip copy is written next to the archive, so everything counts twice. */
   zip?: boolean;
+  /** Guided: plain names for the parts, and the page to change them on. */
+  guided?: boolean;
+  /** A safety copy needs everything, so nothing is suggested to leave out. */
+  backup?: boolean;
 }
 
 export function sizeSummary(t: Totals, categories: CategoryInfo[], o: SizeOptions): HTMLElement {
@@ -155,14 +160,14 @@ export function sizeSummary(t: Totals, categories: CategoryInfo[], o: SizeOption
     if (fits(size, room.free)) continue;
     const start = o.direction === "import" ? "If none of it is here yet, that's" : "That's";
     box.append(h("div", { class: "size-warn", role: "status" },
-      `${start} more than fits on ${room.label} (${bytes(room.free)} free, with a safety margin). Roadie checks again before writing and won't start if it's short, so you could leave something out below or free up space first.`));
+      `${start} more than fits on ${room.label} (${bytes(room.free)} free, with a safety margin). Roadie checks again before writing and won't start if it's short. ${o.backup ? "A safety copy needs all of this, so pick a bigger drive." : "You could leave something out, or free up space first."}`));
   }
 
-  const savings = [...t.byCategory.entries()].flatMap(([id, size]) => {
+  const savings = o.backup ? [] : [...t.byCategory.entries()].flatMap(([id, size]) => {
     const cat = categories.find((c) => c.id === id);
     const why = OPTIONAL[id] ?? (cat?.tier === "setup" ? SETUP : null);
     // Only parts big enough to matter for space or time (1 MB and up).
-    return why && size >= 1_000_000 ? [{ title: (cat?.title ?? id).replace(/ \(.*\)$/, ""), size, kind: why.kind, reason: why[o.direction] }] : [];
+    return why && size >= 1_000_000 ? [{ title: (o.guided ? partTitle(id) : cat?.title ?? id).replace(/ \(.*\)$/, ""), size, kind: why.kind, reason: why[o.direction] }] : [];
   }).sort((a, b) => b.size - a.size);
   const list = (kind: "fine" | "depends", lead: string) => {
     const rows = savings.filter((s) => s.kind === kind);

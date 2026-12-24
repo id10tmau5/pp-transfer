@@ -24,7 +24,7 @@ use roadie_core::settings::{ConflictPolicy, ToolSettings, TransferMode};
 use roadie_core::space::{self, SpaceNeed};
 use roadie_core::support::{Cancel, Progress, RunLog};
 use roadie_core::system::SystemSnapshot;
-use roadie_core::{relink, util, validate};
+use roadie_core::{relink, repair, util, validate};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -655,8 +655,8 @@ fn propresenter_22_on_a_mac_is_understood() {
         assert!(!k.starts_with("support/Workspaces"), "only cloud workspaces here, so nothing from Workspaces: {k}");
     }
     let notes = roadie_core::scan::not_offered(&fx.engine.locations);
-    assert!(notes.iter().any(|n| n.starts_with("2 ProPresenter Cloud workspace(s)")), "{notes:?}");
-    assert!(notes.iter().any(|n| n.starts_with("Bibles are left out")), "{notes:?}");
+    assert!(notes.iter().any(|n| n.text.starts_with("2 ProPresenter Cloud workspace(s)")), "{notes:?}");
+    assert!(notes.iter().any(|n| n.text.starts_with("Bibles are left out")), "{notes:?}");
 
     // Program files and cloud workspaces are refused even when asked for.
     let out = fx.root.join("out");
@@ -698,7 +698,7 @@ fn propresenter_22_on_windows_round_trips_without_secrets() {
     assert_eq!(a.manifest.items.len(), 1);
     assert_eq!(a.manifest.total_files, 5);
 
-    // Into a computer with its own cloud workspace: Clear & replace leaves
+    // Into a computer with its own cloud workspace: Clear out and replace leaves
     // that alone, and undo puts everything back.
     let dst = fixture("win22-dst");
     let cloud = dst.engine.locations.support.join("Workspaces/mine");
@@ -848,7 +848,7 @@ fn crafted_empty_items_cant_point_at_protected_folders() {
     reseal(&pkg);
     assert!(matches!(open(&fx, &pkg), Err(RoadieError::ArchiveTampered)));
 
-    // And Clear & replace never reaches into a cloud workspace on this
+    // And Clear out and replace never reaches into a cloud workspace on this
     // computer, even when the archive names a folder of the same name.
     fs::write(&m, serde_json::to_vec(&original).unwrap()).unwrap();
     reseal(&pkg);
@@ -1860,4 +1860,512 @@ fn readiness_looks_at_the_cloud_folders_that_are_here() {
     let r = roadie_core::facts::readiness(&fx.engine, false);
     let item = r.items.iter().find(|i| i.title.contains("Cloud folders")).unwrap();
     assert!(!item.summary.contains("No cloud folder"), "{}", item.summary);
+}
+
+// MARK: - Fourth review: undo never takes this computer's own files for newcomers ---
+
+/// Cancels once `n` originals are in restore points.
+fn cancel_after_saving(fx: &Fx, n: usize) -> Cancel {
+    let (c, store) = (Cancel::new(), fx.engine.paths.restore_points());
+    let c2 = c.clone();
+    std::thread::spawn(move || {
+        for _ in 0..100_000 {
+            let points = fs::read_dir(&store).into_iter().flatten().flatten();
+            let saved: usize = points.map(|e| fs::read_dir(e.path().join("originals")).into_iter().flatten().count()).sum();
+            if saved >= n {
+                return c2.cancel();
+            }
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+    });
+    c
+}
+
+fn file_undo(fx: &Fx, id: &str) -> String {
+    revert(&fx.engine, id, &Progress::silent(), &Cancel::new()).unwrap().id
+}
+
+#[test]
+fn cancelling_while_the_old_library_is_saved_puts_all_of_it_back() {
+    let src = fixture("s1-src");
+    write(&src.engine.locations.support.join("Workspaces/registry-v1.sqlite3"), b"theirs");
+    let pkg = export_to(&src, &["support/Workspaces"], &src.root.join("out"), false).package.unwrap();
+    for policy in [ConflictPolicy::Replace, ConflictPolicy::ClearAndReplace] {
+        let fx = fixture("s1-cancel");
+        let ws = fx.engine.locations.support.join("Workspaces");
+        write(&ws.join("registry-v1.sqlite3"), b"MINE");
+        write(&ws.join("registry-v1.sqlite3-wal"), b"MINE wal");
+        for i in 0..400 {
+            write(&ws.join(format!("1744/db/{i:06}.ldb")), format!("MINE {i}").as_bytes());
+        }
+        let before = tree(&ws);
+        let a = open(&fx, &pkg).unwrap();
+        let plan = plan_with(&fx, &a, &["support/Workspaces"], &PlanOptions::new(policy, fx.engine.locations.home.clone())).unwrap();
+        let cancel = cancel_after_saving(&fx, 60);
+        let req = ImportRequest { archive: &a, plan, extra_backup_folder: None, dry_run: false, relink_links: false };
+        import::run(&fx.engine, &req, &Progress::silent(), &cancel).unwrap_err();
+        let after = tree(&ws);
+        assert!(after == before, "{policy:?}: {} files before, {} after", before.len(), after.len());
+    }
+}
+
+/// Undo, redo and undo again: files the import left alone stay where they are.
+#[test]
+fn undo_leaves_alone_what_the_import_left_alone() {
+    let src = fixture("s1-alone-src");
+    let s = &src.engine.locations;
+    write(&s.docs.join("Media/index.db"), b"theirs");
+    write(&s.docs.join("Media/index.db-wal"), b"same wal");
+    write(&s.support.join("Workspaces/1/CURRENT"), b"theirs");
+    let sel = ["docs/Media", "support/Workspaces"];
+    let pkg = export_to(&src, &sel, &src.root.join("out"), false).package.unwrap();
+    let fx = fixture("s1-alone");
+    let l = fx.engine.locations.clone();
+    write(&l.docs.join("Media/index.db"), b"mine");
+    write(&l.docs.join("Media/index.db-wal"), b"same wal");
+    write(&l.support.join("Workspaces/1/CURRENT"), b"mine");
+    let lock = l.support.join("Workspaces/1/session.lock"); // never cleared
+    write(&lock, b"mine");
+    let before = tree(&l.home);
+    let a = open(&fx, &pkg).unwrap();
+    let id = import_all(&fx, &a, &sel, ConflictPolicy::Replace).restore_point.unwrap().id;
+    let imported = tree(&l.home);
+    let undo1 = file_undo(&fx, &id);
+    assert_eq!(tree(&l.home), before, "undo");
+    assert!(lock.exists());
+    file_undo(&fx, &undo1);
+    assert_eq!(tree(&l.home), imported, "redo");
+    assert!(lock.exists());
+    file_undo(&fx, &id);
+    assert_eq!(tree(&l.home), before, "undo after redo");
+    assert!(lock.exists());
+}
+
+/// ProPresenter makes its files again in a folder, and for a database, that
+/// the import only cleared. They must not mix with the originals.
+#[test]
+fn newcomers_beside_what_the_import_only_removed_go_aside() {
+    let src = fixture("s1-new-src");
+    write(&src.engine.locations.docs.join("Media/a.mov"), b"theirs");
+    write(&src.engine.locations.support.join("Workspaces/2/CURRENT"), b"theirs");
+    let sel = ["docs/Media", "support/Workspaces"];
+    let pkg = export_to(&src, &sel, &src.root.join("out"), false).package.unwrap();
+    let fx = fixture("s1-new");
+    let (m, w) = (fx.engine.locations.docs.join("Media"), fx.engine.locations.support.join("Workspaces/1"));
+    write(&m.join("index.db"), b"mine");
+    write(&w.join("CURRENT"), b"mine");
+    let a = open(&fx, &pkg).unwrap();
+    let id = import_all(&fx, &a, &sel, ConflictPolicy::ClearAndReplace).restore_point.unwrap().id;
+    write(&m.join("index.db"), b"new");
+    write(&m.join("index.db-wal"), b"new wal");
+    write(&w.join("CURRENT"), b"new");
+    write(&w.join("000007.log"), b"new log");
+    let redo = file_undo(&fx, &id);
+    assert_eq!(fs::read(m.join("index.db")).unwrap(), b"mine");
+    assert_eq!(fs::read(w.join("CURRENT")).unwrap(), b"mine");
+    assert!(!m.join("index.db-wal").exists() && !w.join("000007.log").exists(), "never beside the originals");
+    file_undo(&fx, &redo);
+    assert_eq!(fs::read(m.join("index.db-wal")).unwrap(), b"new wal", "and not lost");
+    assert_eq!(fs::read(w.join("000007.log")).unwrap(), b"new log");
+}
+
+// ---- Fourth review ----------------------------------------------------------------------
+
+/// A computer with a bit of everything that has rules of its own: a library,
+/// a database with side files, and plain files.
+fn mixed(fx: &Fx, who: &str) {
+    let (d, s) = (&fx.engine.locations.docs, &fx.engine.locations.support);
+    let text = |t: &str| format!("{who} {t}").into_bytes();
+    write(&d.join("Themes/a.pro"), &text("theme"));
+    write(&d.join(format!("Themes/only-{who}.pro")), &text("own"));
+    write(&d.join("Media/index.db"), &text("db"));
+    write(&d.join(format!("Media/index.db-{}", if who == "theirs" { "wal" } else { "journal" })), &text("side"));
+    write(&s.join("Workspaces/registry-v1.sqlite3"), &text("registry"));
+    write(&s.join("Workspaces/registry-v1.sqlite3-wal"), &text("registry side"));
+    for n in 0..4 {
+        write(&s.join(format!("Workspaces/{who}/db/00{n}.ldb")), &text(&n.to_string()));
+    }
+}
+
+const MIXED: [&str; 3] = ["docs/Themes", "docs/Media", "support/Workspaces"];
+
+fn both_trees(fx: &Fx) -> (BTreeMap<String, Vec<u8>>, BTreeMap<String, Vec<u8>>) {
+    (tree(&fx.engine.locations.docs), tree(&fx.engine.locations.support))
+}
+
+#[test]
+fn stopping_anywhere_puts_everything_back() {
+    let src = fixture("theirs");
+    mixed(&src, "theirs");
+    let pkg = export_to(&src, &MIXED, &src.root.join("out"), false).package.unwrap();
+    for policy in [ConflictPolicy::Replace, ConflictPolicy::ClearAndReplace, ConflictPolicy::KeepExisting] {
+        for (stopped, n) in (1u64..).enumerate() {
+            let fx = fixture("mine");
+            mixed(&fx, "mine");
+            let before = both_trees(&fx);
+            let a = open(&fx, &pkg).unwrap();
+            let o = PlanOptions::new(policy, fx.engine.locations.home.clone());
+            let plan = plan_with(&fx, &a, &MIXED, &o).unwrap();
+            let req = ImportRequest { archive: &a, plan, extra_backup_folder: None, dry_run: false, relink_links: false };
+            let r = import::run(&fx.engine, &req, &Progress::silent(), &Cancel::at_check(n));
+            if let Ok(done) = r {
+                assert!(stopped > 5, "{policy:?} could be stopped at {stopped} points");
+                // And a stopped undo can always be finished.
+                let id = done.restore_point.unwrap().id;
+                for m in 1.. {
+                    if restore::revert_selected(&fx.engine, &id, None, &Progress::silent(), &Cancel::at_check(m)).is_ok() {
+                        break;
+                    }
+                    assert!(m < 500, "an undo that never finishes");
+                }
+                assert!(both_trees(&fx) == before, "{policy:?}: undone in pieces");
+                break;
+            }
+            assert_eq!(r.unwrap_err().to_string(), "Cancelled. Everything was put back the way it was.");
+            assert!(both_trees(&fx) == before, "{policy:?}: stopped at check {n}");
+        }
+    }
+}
+
+/// An archive with one database and its side file, and a computer with its
+/// own version of both kinds.
+fn databases(name: &str) -> (Fx, PathBuf, PathBuf) {
+    let src = fixture(&format!("{name}-a"));
+    write(&src.engine.locations.docs.join("Media/index.db"), b"their db");
+    write(&src.engine.locations.docs.join("Media/index.db-wal"), b"their wal");
+    write(&src.engine.locations.docs.join("Media/clip.mov"), b"their clip");
+    let fx = fixture(&format!("{name}-b"));
+    let pkg = export_to(&src, &["docs/Media"], &fx.root.join("out"), false).package.unwrap();
+    let media = fx.engine.locations.docs.join("Media");
+    write(&media.join("index.db"), b"my own db");
+    write(&media.join("clip.mov"), b"my own clip");
+    (fx, pkg, media)
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    tree(dir).into_keys().collect()
+}
+
+#[test]
+fn a_database_is_picked_imported_and_undone_with_its_side_files() {
+    let (fx, pkg, media) = databases("set");
+    let a = open(&fx, &pkg).unwrap();
+    let before = tree(&media);
+    // Picking either file means both.
+    for pick in ["docs/Media/index.db-wal", "docs/Media/index.db"] {
+        let r = import_all(&fx, &a, &[pick], ConflictPolicy::Replace);
+        assert_eq!(r.written, 2, "{pick}");
+        assert_eq!(fs::read(media.join("index.db")).unwrap(), b"their db");
+        assert_eq!(fs::read(media.join("index.db-wal")).unwrap(), b"their wal");
+        // Undoing one of its changes undoes the whole.
+        let id = r.restore_point.unwrap().id;
+        undo(&fx, &id, Some(&[1])).unwrap();
+        assert_eq!(tree(&media), before, "{pick}");
+        assert_eq!(status_of(&fx, &id), RestoreStatus::Reverted);
+    }
+    // "Keep" keeps both of ours, so theirs stay out.
+    let r = import_all(&fx, &a, &["docs/Media/index.db-wal"], ConflictPolicy::KeepExisting);
+    assert_eq!(r.written, 0);
+    assert_eq!(tree(&media), before);
+}
+
+#[test]
+fn a_side_file_that_appears_after_comparing_is_noticed() {
+    for policy in [ConflictPolicy::Replace, ConflictPolicy::KeepExisting] {
+        let (fx, pkg, media) = databases("late");
+        let a = open(&fx, &pkg).unwrap();
+        let o = PlanOptions::new(policy, fx.engine.locations.home.clone());
+        let plan = plan_with(&fx, &a, &["docs/Media"], &o).unwrap();
+        // ProPresenter was open for a moment.
+        write(&media.join("index.db-shm"), b"my shm");
+        write(&media.join("index.db-wal"), b"my wal");
+        let before = tree(&media);
+        let r = run_plan(&fx, &a, plan).unwrap();
+        if policy == ConflictPolicy::Replace {
+            assert_eq!(names(&media), ["clip.mov", "index.db", "index.db-wal"]);
+            assert_eq!(fs::read(media.join("index.db-wal")).unwrap(), b"their wal");
+        } else {
+            assert_eq!(tree(&media), before);
+        }
+        undo(&fx, &r.restore_point.unwrap().id, None).unwrap();
+        assert_eq!(tree(&media), before, "{policy:?}");
+    }
+    // "Keep" with a database that wasn't here when comparing.
+    let (fx, pkg, media) = databases("late-db");
+    fs::remove_file(media.join("index.db")).unwrap();
+    let a = open(&fx, &pkg).unwrap();
+    let o = PlanOptions::new(ConflictPolicy::KeepExisting, fx.engine.locations.home.clone());
+    let plan = plan_with(&fx, &a, &["docs/Media"], &o).unwrap();
+    write(&media.join("index.db"), b"appeared");
+    run_plan(&fx, &a, plan).unwrap();
+    assert_eq!(names(&media), ["clip.mov", "index.db"], "their side file stays out too");
+}
+
+#[test]
+fn a_library_that_appears_after_comparing_is_kept() {
+    let src = fixture("latelib-a");
+    mixed(&src, "theirs");
+    let fx = fixture("latelib-b");
+    let pkg = export_to(&src, &["support/Workspaces"], &fx.root.join("out"), false).package.unwrap();
+    let a = open(&fx, &pkg).unwrap();
+    let o = PlanOptions::new(ConflictPolicy::KeepExisting, fx.engine.locations.home.clone());
+    let plan = plan_with(&fx, &a, &["support/Workspaces"], &o).unwrap();
+    write(&fx.engine.locations.support.join("Workspaces/registry-v1.sqlite3"), b"mine");
+    let before = both_trees(&fx);
+    let r = run_plan(&fx, &a, plan).unwrap();
+    assert_eq!(both_trees(&fx), before);
+    assert!(r.summary.iter().any(|s| s.contains("so it was kept")), "{:?}", r.summary);
+}
+
+#[test]
+fn one_damaged_original_keeps_its_whole_database_as_it_is() {
+    let (fx, pkg, media) = databases("damaged");
+    write(&media.join("index.db-wal"), b"my wal");
+    let a = open(&fx, &pkg).unwrap();
+    let id = import_all(&fx, &a, &["docs/Media"], ConflictPolicy::Replace).restore_point.unwrap().id;
+    let dir = fx.engine.paths.restore_points().join(&id).join("originals");
+    let saved = fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).find(|p| fs::read(p).unwrap() == b"my own db").unwrap();
+    fs::write(&saved, b"damaged").unwrap();
+    let e = undo(&fx, &id, None).unwrap_err().to_string();
+    assert!(e.contains("index.db"), "{e}");
+    assert_eq!(fs::read(media.join("clip.mov")).unwrap(), b"my own clip", "the rest is undone");
+    assert_eq!(fs::read(media.join("index.db")).unwrap(), b"their db");
+    assert_eq!(fs::read(media.join("index.db-wal")).unwrap(), b"their wal", "never mine beside theirs");
+    assert_eq!(status_of(&fx, &id), RestoreStatus::PartlyReverted);
+}
+
+#[test]
+fn repairing_an_import_replaces_a_database_as_a_whole() {
+    let (fx, pkg, media) = databases("repairdb");
+    let a = open(&fx, &pkg).unwrap();
+    let id = import_all(&fx, &a, &["docs/Media"], ConflictPolicy::Replace).restore_point.unwrap().id;
+    write(&media.join("index.db"), b"ProPresenter wrote this");
+    write(&media.join("index.db-shm"), b"and this");
+    let r = repair::repair_import(&fx.engine, &a, &id, &Progress::silent(), &Cancel::new()).unwrap();
+    assert_eq!(names(&media), ["clip.mov", "index.db", "index.db-wal"]);
+    assert_eq!(fs::read(media.join("index.db")).unwrap(), b"their db");
+    undo(&fx, &r.restore_point.id, None).unwrap();
+    assert_eq!(fs::read(media.join("index.db-shm")).unwrap(), b"and this");
+}
+
+#[test]
+fn a_zip_that_isnt_roadies_is_never_touched() {
+    let fx = fixture("zips");
+    show(&fx);
+    let out = fx.root.join("out");
+    write(&out.join("Sunday.zip"), b"someone's own");
+    write(&out.join("Sunday.zip.sha256"), b"and their note");
+    let mut req = ExportRequest::new(vec![key("docs/Themes")], out.clone());
+    req.package_name = Some("Sunday".into());
+    let export = |zip: bool, req: &mut ExportRequest| {
+        req.also_zip = zip;
+        export::run(&fx.engine, req, &Progress::silent(), &Cancel::new()).unwrap()
+    };
+    let plain = export(false, &mut req).package.unwrap();
+    let with_zip = export(true, &mut req);
+    let (pkg2, zip2) = (with_zip.package.unwrap(), with_zip.zip.unwrap());
+    write(&fx.engine.locations.docs.join("Themes/Sermon.pro"), b"sermon-v2");
+    let theirs = || (fs::read(out.join("Sunday.zip")).unwrap(), fs::read(out.join("Sunday.zip.sha256")).unwrap());
+    let before = theirs();
+    let repaired = repair::repair_export(&fx.engine, &plain, &req, None, &Progress::silent(), &Cancel::new()).unwrap();
+    assert_eq!(repaired.zip, None);
+    assert_eq!(theirs(), before);
+    // Its own .zip is found whatever its name is, and follows the repair.
+    let repaired = repair::repair_export(&fx.engine, &pkg2, &req, None, &Progress::silent(), &Cancel::new()).unwrap();
+    assert_eq!(repaired.zip.as_deref(), Some(zip2.as_path()));
+    let inside = open(&fx, &zip2).unwrap();
+    assert_eq!(fs::read(inside.payload_file("docs/Themes/Sermon.pro")).unwrap(), b"sermon-v2");
+    // Removing a replaced archive takes its own .zip along, and only that.
+    export::discard(&fx.engine, &pkg2).unwrap();
+    export::discard(&fx.engine, &plain).unwrap();
+    assert_eq!(theirs(), before);
+    let mut left: Vec<String> = fs::read_dir(&out).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert_eq!(left, ["Sunday.zip", "Sunday.zip.sha256"]);
+}
+
+#[test]
+fn stopping_a_repair_or_a_zip_anywhere_leaves_nothing_half_done() {
+    let fx = fixture("zipstop");
+    show(&fx);
+    let out = fx.root.join("out");
+    let made = export_to(&fx, &["docs/Themes"], &out, true);
+    let (pkg, zip) = (made.package.unwrap(), made.zip.unwrap());
+    write(&fx.engine.locations.docs.join("Themes/Sermon.pro"), b"sermon-v2");
+    let all = || {
+        let mut v: Vec<(String, Vec<u8>)> = tree(&pkg).into_iter().collect();
+        v.push(("zip".into(), fs::read(&zip).unwrap()));
+        v.push(("files".into(), fs::read_dir(&out).unwrap().count().to_string().into_bytes()));
+        v
+    };
+    let before = all();
+    let req = repair::request_from_archive(&fx.engine, &pkg, &Progress::silent(), &Cancel::new()).unwrap();
+    let mut stops = 0;
+    for n in 1.. {
+        if repair::repair_export(&fx.engine, &pkg, &req, None, &Progress::silent(), &Cancel::at_check(n)).is_ok() {
+            break;
+        }
+        stops += 1;
+        assert!(all() == before, "stopped at check {n}");
+    }
+    assert!(stops > 10, "{stops}");
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 3);
+    // An export stopped while its .zip is made: the archive is done, and
+    // says why there's no .zip.
+    let mut saw = false;
+    for n in 1.. {
+        let dest = fx.root.join(format!("out-{n}"));
+        fs::create_dir_all(&dest).unwrap();
+        let mut req = ExportRequest::new(vec![key("docs/Themes")], dest.clone());
+        req.also_zip = true;
+        match export::run(&fx.engine, &req, &Progress::silent(), &Cancel::at_check(n)) {
+            Err(_) => assert_eq!(fs::read_dir(&dest).unwrap().count(), 0, "check {n}"),
+            Ok(r) if r.zip.is_none() => {
+                saw = true;
+                assert!(r.zip_problem.is_some());
+                assert_eq!(fs::read_dir(&dest).unwrap().count(), 1, "check {n}");
+                assert!(open(&fx, &r.package.unwrap()).is_ok());
+            }
+            Ok(_) => break,
+        }
+    }
+    assert!(saw);
+}
+
+#[test]
+fn a_restore_point_thats_still_needed_cant_be_deleted() {
+    let (fx, _, id) = themes_imported("needed", ConflictPolicy::Replace);
+    let store = fx.engine.paths.restore_points();
+    let undone = undo(&fx, &id, None).unwrap().id;
+    // As if the power went out during that undo.
+    let set = |id: &str, from: &str, to: &str| {
+        let info = store.join(id).join("Info.json");
+        fs::write(&info, fs::read_to_string(&info).unwrap().replace(from, to)).unwrap();
+    };
+    set(&undone, "committed", "inProgress");
+    let e = restore::delete(&fx.engine, &id).unwrap_err().to_string();
+    assert!(e.contains("still needs it"), "{e}");
+    assert!(store.join(&id).exists());
+    // Gone anyway (by hand): finishing says so instead of claiming success.
+    fs::remove_dir_all(store.join(&id)).unwrap();
+    let e = undo(&fx, &undone, None).unwrap_err().to_string();
+    assert!(e.contains("can't be finished"), "{e}");
+    assert!(restore::interrupted(&store).is_empty(), "the banner goes away");
+    restore::delete(&fx.engine, &undone).unwrap();
+    assert!(restore::list(&store).is_empty());
+}
+
+#[test]
+fn counts_are_the_same_everywhere() {
+    let (fx, _, id) = themes_imported("counts", ConflictPolicy::ClearAndReplace);
+    let info = restore::list(&fx.engine.paths.restore_points()).into_iter().find(|i| i.id == id).unwrap();
+    let shown = roadie_core::recovery::contents(&fx.engine, &id).unwrap();
+    assert_eq!(info.change_count as usize, shown.changes.len());
+    assert_eq!(shown.left_to_undo(None).len(), shown.changes.len());
+}
+
+#[test]
+fn one_outside_file_without_a_place_doesnt_stop_the_rest() {
+    let fx = fixture("noplace");
+    let blocked = "external/home/Library/Mobile Documents/com~apple~CloudDocs/bg.mov";
+    let pkg = craft(&fx, &[("external/home", "external", vec![(blocked, b"video"), ("external/home/Shows/bg.mov", b"video")])]);
+    let a = open(&fx, &pkg).unwrap();
+    let mut o = PlanOptions::new(ConflictPolicy::Replace, fx.engine.locations.home.clone());
+    o.external.placements.insert("external/home".into(), roadie_core::external::ExternalPlacement::SameLocation);
+    let plan = plan_with(&fx, &a, &["external/home"], &o).unwrap();
+    assert_eq!(plan.write_count(), 1);
+    assert_eq!(plan.skipped_names.len(), 1);
+    assert_eq!(plan.skipped_names[0].0, blocked);
+    let here = roadie_core::advisories::LocalFacts::default();
+    let notes = import::review_advisories(&fx.engine, &a, &plan, &here, None);
+    let note = notes.iter().find(|n| n.id == "import.skippedNames").unwrap();
+    assert!(note.detail.contains("can't go back to the same place"), "{}", note.detail);
+}
+
+#[test]
+fn startup_places_are_refused_on_any_drive() {
+    use roadie_core::external::is_autorun_place as bad;
+    for p in [
+        &["Users", "bob", "Library", "LaunchAgents"][..],
+        &["bob", "Library", "LaunchAgents"],
+        &["Users", "bob", "Library", "Preferences"],
+        &["Users", "bob", "AppData", "Roaming"],
+        &["ProgramData", "Microsoft", "Windows", "Start Menu", "Programs", "Startup"],
+        &["Windows", "System32"],
+        &[".ssh"],
+    ] {
+        assert!(bad(p), "{p:?}");
+    }
+    for p in [&["Library", "Loops"][..], &["Shows", "Library"], &["Media", "Windows"], &["Users", "bob", "Movies"], &[]] {
+        assert!(!bad(p), "{p:?}");
+    }
+}
+
+#[test]
+fn copies_for_inspection_stay_out_of_everyones_folders() {
+    let (fx, _, id) = themes_imported("copyout", ConflictPolicy::Replace);
+    let desk = fx.root.join("desk");
+    fs::create_dir_all(&desk).unwrap();
+    let copy = |to: &Path| roadie_core::recovery::extract(&fx.engine, &id, None, to, false, &Progress::silent(), &Cancel::new());
+    for bad in [desk.join("../home/Documents/ProPresenter/Themes"), fx.engine.paths.restore_points()] {
+        assert!(copy(&bad).is_err(), "{}", bad.display());
+    }
+    copy(&desk).unwrap();
+}
+
+#[test]
+fn a_zip_too_big_for_the_drive_is_left_out_with_a_reason() {
+    let a = roadie_core::advisories::no_room_for_zip(6 << 30);
+    assert!(a.detail.contains("4 GB") && a.severity == roadie_core::advisories::Severity::Caution);
+}
+
+#[test]
+fn a_leftover_from_a_crash_goes_at_the_next_export() {
+    let fx = fixture("leftover");
+    show(&fx);
+    let out = fx.root.join("out");
+    write(&out.join(".Old.roadie.partial-1/payload/x"), b"half");
+    write(&out.join(".Someone.roadie.partial-2/payload/x"), b"not ours");
+    let list = serde_json::json!([{ "partial": out.join(".Old.roadie.partial-1"), "aside": null, "place": null }]);
+    fs::write(fx.engine.paths.root.join("unfinished.json"), list.to_string()).unwrap();
+    export_to(&fx, &["docs/Themes"], &out, false);
+    assert!(!out.join(".Old.roadie.partial-1").exists());
+    assert!(out.join(".Someone.roadie.partial-2").exists());
+    assert!(!fx.engine.paths.root.join("unfinished.json").exists());
+}
+
+#[test]
+fn thousands_of_single_picks_are_checked_quickly() {
+    let fx = fixture("picks");
+    let songs = fx.engine.locations.docs.join("Libraries/Default");
+    fs::create_dir_all(&songs).unwrap();
+    let picks: Vec<ItemKey> = (0..6000)
+        .map(|n| {
+            fs::write(songs.join(format!("{n}.pro")), b"x").unwrap();
+            key(&format!("docs/Libraries/Default/{n}.pro"))
+        })
+        .collect();
+    let out = fx.root.join("out");
+    fs::create_dir_all(&out).unwrap();
+    let req = ExportRequest::new(picks, out);
+    let start = std::time::Instant::now();
+    let pf = export::preflight(&fx.engine, &req, &RunLog::null(), &Cancel::new()).unwrap();
+    assert_eq!(pf.total_files, 6000);
+    assert!(start.elapsed().as_secs_f64() < 5.0, "{:?}", start.elapsed());
+    assert!(export::preflight(&fx.engine, &req, &RunLog::null(), &Cancel::at_check(3)).is_err(), "and can be cancelled");
+}
+
+#[test]
+fn undoing_shows_progress_in_bytes() {
+    let (fx, _, id) = themes_imported("bytes", ConflictPolicy::Replace);
+    let seen = Arc::new(std::sync::Mutex::new((0u64, 0u64)));
+    let s = seen.clone();
+    let p = Progress::new(move |u| {
+        if u.phase == roadie_core::support::Phase::Restoring {
+            *s.lock().unwrap() = (u.bytes_done, u.bytes_total);
+        }
+    });
+    revert(&fx.engine, &id, &p, &Cancel::new()).unwrap();
+    let (done, total) = *seen.lock().unwrap();
+    assert!(total > 0 && done == total, "{done} of {total}");
 }

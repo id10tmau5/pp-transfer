@@ -21,7 +21,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -112,8 +112,27 @@ pub fn copy_hashing(from: &Path, to: &Path, progress: &Progress, cancel: &Cancel
         total += n as u64;
         progress.add_bytes(n as u64);
     }
-    dst.sync_all().ctx("write", to)?;
+    flush_file(&dst).ctx("write", to)?;
     Ok((util::hex(&hasher.finalize()), total))
+}
+
+/// Forces a file's contents to the drive. On a Mac the strongest request
+/// (F_FULLFSYNC) isn't supported by network shares and some other drives:
+/// there the ordinary flush is used, and the server decides when it writes.
+pub fn flush_file(f: &File) -> std::io::Result<()> {
+    match f.sync_all() {
+        #[cfg(target_os = "macos")]
+        Err(e) if [libc::ENOTSUP, libc::ENOTTY, libc::EINVAL].contains(&e.raw_os_error().unwrap_or(0)) => {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the descriptor belongs to `f`, which outlives the call.
+            if unsafe { libc::fsync(f.as_raw_fd()) } == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        }
+        other => other,
+    }
 }
 
 // MARK: - Cancellation ----------------------------------------------------------
@@ -127,6 +146,8 @@ pub struct Cancel(Arc<CancelInner>);
 #[derive(Default)]
 struct CancelInner {
     cancelled: AtomicBool,
+    /// Tests: cancel by itself at this many checks from now (0: never).
+    countdown: AtomicU64,
     paused: Mutex<bool>,
     wake: std::sync::Condvar,
 }
@@ -134,6 +155,14 @@ struct CancelInner {
 impl Cancel {
     pub fn new() -> Self {
         Self::default()
+    }
+    /// For tests: cancels itself at the `n`th check (counted from 1), to stop
+    /// a task at every point it can be stopped.
+    #[doc(hidden)]
+    pub fn at_check(n: u64) -> Self {
+        let c = Cancel::default();
+        c.0.countdown.store(n, Ordering::SeqCst);
+        c
     }
     pub fn cancel(&self) {
         self.0.cancelled.store(true, Ordering::SeqCst);
@@ -153,6 +182,9 @@ impl Cancel {
         *self.0.paused.lock().unwrap_or_else(|p| p.into_inner())
     }
     pub fn check(&self) -> Result<()> {
+        if self.0.countdown.load(Ordering::Relaxed) > 0 && self.0.countdown.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.cancel();
+        }
         let mut paused = self.0.paused.lock().unwrap_or_else(|p| p.into_inner());
         while *paused && !self.is_cancelled() {
             paused = self
@@ -599,11 +631,19 @@ impl RunLog {
 // MARK: - One task at a time ----------------------------------------------------
 
 /// Held for the whole task; released on drop.
+#[derive(Debug)]
 pub struct RunLock {
     _file: File,
 }
 
 impl RunLock {
+    /// The lock if nobody holds it now (no waiting).
+    pub fn try_now(path: &Path) -> Option<RunLock> {
+        let file = OpenOptions::new().create(true).truncate(false).write(true).open(path).ok()?;
+        file.try_lock().ok()?;
+        Some(RunLock { _file: file })
+    }
+
     pub fn acquire(path: &Path) -> Result<RunLock> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).ctx("create folder", parent)?;

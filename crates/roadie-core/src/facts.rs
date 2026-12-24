@@ -26,7 +26,8 @@ use std::time::{Duration, Instant};
 /// Readiness for this computer, following its settings.
 pub fn readiness(engine: &Engine, check_license: bool) -> ReadinessReport {
     let own = engine.settings.default_export_folder.iter().map(PathBuf::from);
-    let cloud_folders = crate::system::cloud_folders(&engine.locations.home).into_iter().map(|(_, p)| p).chain(own).collect();
+    let own = own.filter_map(|p| Some(crate::cloud::CloudPlace { root: p.clone(), ..crate::cloud::place_of(&p)? }));
+    let cloud_folders = crate::cloud::places(&engine.locations.home).into_iter().chain(own).collect();
     let mut options = engine.settings.readiness_options(cloud_folders);
     if check_license {
         options.experimental.insert(readiness::ReadinessCheck::License);

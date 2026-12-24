@@ -102,7 +102,7 @@ impl ReadinessCheck {
                     "Backups (Time Machine)"
                 }
             }
-            Self::CloudFolders => "Cloud folders (Dropbox, OneDrive, iCloud)",
+            Self::CloudFolders => "Cloud folders",
             Self::Ndi => "NDI",
             Self::PlanningCenter => "Planning Center",
             Self::Bibles => "Bibles",
@@ -183,7 +183,7 @@ impl SettingsReader for SystemSettingsReader {
 pub struct ReadinessOptions {
     pub skipped: BTreeSet<ReadinessCheck>,
     pub experimental: BTreeSet<ReadinessCheck>,
-    pub cloud_folders: Vec<PathBuf>,
+    pub cloud_folders: Vec<crate::cloud::CloudPlace>,
 }
 
 fn truthy(v: &Option<String>) -> Option<bool> {
@@ -514,94 +514,89 @@ fn bibles_in(roots: &[PathBuf]) -> Vec<String> {
     out.into_iter().collect()
 }
 
-/// Provider name when a folder is cloud-synced.
-pub fn cloud_provider(path: &Path) -> Option<String> {
-    let p = path.to_string_lossy().replace('\\', "/");
-    if let Some(idx) = p.find("/Library/CloudStorage/") {
-        let rest = &p[idx + "/Library/CloudStorage/".len()..];
-        let name = rest.split('/').next().unwrap_or("Cloud");
-        return Some(name.split('-').next().unwrap_or(name).to_string());
-    }
-    if p.contains("/Library/Mobile Documents/") {
-        return Some("iCloud Drive".into());
-    }
-    for (needle, name) in
-        [("/Dropbox", "Dropbox"), ("/OneDrive", "OneDrive"), ("/iCloudDrive", "iCloud Drive"), ("/Google Drive", "Google Drive")]
-    {
-        if let Some(i) = p.find(needle) {
-            let after = &p[i + needle.len()..];
-            if after.is_empty() || after.starts_with('/') || after.starts_with(" (") || after.starts_with(" - ") {
-                return Some(name.into());
-            }
-        }
-    }
-    None
+/// Files below a folder: how many were looked at, how many are online-only,
+/// and what couldn't be looked at (reads names and attributes only).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CloudScan {
+    pub checked: usize,
+    pub online_only: usize,
+    /// Stopped at the limit.
+    pub cut_short: bool,
+    pub unreadable: usize,
 }
 
-/// Counts online-only files below a folder (reads attributes only).
-pub fn cloud_scan(folder: &Path, limit: usize) -> (usize, usize, bool) {
-    let mut checked = 0;
-    let mut online = 0;
+pub fn cloud_scan(folder: &Path, limit: usize) -> CloudScan {
+    let mut out = CloudScan::default();
     let mut stack = vec![folder.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            out.unreadable += 1;
+            continue;
+        };
         for e in rd.flatten() {
-            if checked >= limit {
-                return (checked, online, true);
+            if out.checked >= limit {
+                out.cut_short = true;
+                return out;
             }
-            let Ok(meta) = std::fs::symlink_metadata(e.path()) else { continue };
+            let Ok(meta) = e.metadata() else { continue };
             if meta.file_type().is_dir() {
                 stack.push(e.path());
             } else if meta.file_type().is_file() {
-                checked += 1;
-                if platform::is_online_only(&meta) {
-                    online += 1;
-                }
+                out.checked += 1;
+                out.online_only += usize::from(platform::is_online_only(&meta));
             }
         }
     }
-    (checked, online, false)
+    out
 }
 
-fn cloud(folders: &[PathBuf]) -> ReadinessItem {
+fn cloud(places: &[crate::cloud::CloudPlace]) -> ReadinessItem {
     let c = ReadinessCheck::CloudFolders;
-    let cloudish: Vec<&PathBuf> = folders.iter().filter(|f| cloud_provider(f).is_some()).collect();
-    if cloudish.is_empty() {
-        return item(
-            c,
-            ReadinessStatus::Info,
-            if folders.is_empty() {
-                "No cloud folder in use for this transfer."
-            } else {
-                "The folders in use aren't cloud-synced folders."
-            },
-            None,
-            None,
-        );
+    if places.is_empty() {
+        return item(c, ReadinessStatus::Info, "No cloud folder on this computer.", None, None);
     }
     let mut lines = Vec::new();
-    let mut any = false;
-    for f in cloudish {
-        let (checked, online, cut) = cloud_scan(f, 50_000);
-        any |= online > 0;
-        lines.push(format!(
-            "{}: {} - {checked} file(s) checked, {online} online-only{}",
-            cloud_provider(f).unwrap_or_default(),
-            f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-            if cut { " (stopped counting early)" } else { "" }
-        ));
+    let mut advice: Vec<String> = Vec::new();
+    let (mut online, mut unsure) = (false, false);
+    for place in places {
+        let f = &place.root;
+        let folder = crate::cloud::shown(f);
+        let mut tell = |line: String| lines.push(format!("{}: {line}\n  {folder}", place.name));
+        let mut advise = || {
+            let a = crate::cloud::offline_advice(&place.service);
+            if !advice.contains(&a) {
+                advice.push(a);
+            }
+        };
+        if place.virtual_drive {
+            unsure = true;
+            tell("Roadie can't tell which of its files are already on this computer".into());
+            advise();
+            continue;
+        }
+        let s = cloud_scan(f, 50_000);
+        if s.checked == 0 && s.unreadable > 0 {
+            unsure = true;
+            tell("Roadie isn't allowed to look in this folder".into());
+            continue;
+        }
+        online |= s.online_only > 0;
+        unsure |= s.unreadable > 0;
+        let cut = if s.cut_short { " (stopped counting early)" } else { "" };
+        let shut = if s.unreadable > 0 { format!(", {} folder(s) couldn't be opened", s.unreadable) } else { String::new() };
+        tell(format!("{} file(s) checked, {} online-only{cut}{shut}", s.checked, s.online_only));
+        advise();
     }
-    let how = Some("Right-click the folder ▸ Make available offline (Dropbox/OneDrive) or Keep Downloaded (iCloud)");
-    if any {
-        item(
-            c,
-            ReadinessStatus::Attention,
-            "Some files are online-only. They need internet to open until they're downloaded.",
-            Some(lines.join("\n")),
-            how,
-        )
+    let how = Some(advice.join("\n")).filter(|a| !a.is_empty());
+    let how = how.as_deref();
+    let lines = Some(lines.join("\n"));
+    if online {
+        let text = "Some files are online-only. They need internet to open until they're downloaded.";
+        item(c, ReadinessStatus::Attention, text, lines, how)
+    } else if unsure {
+        item(c, ReadinessStatus::Info, "Roadie couldn't check everything in the cloud folders.", lines, how)
     } else {
-        item(c, ReadinessStatus::Ok, "Everything checked in the cloud folder is downloaded to this computer.", Some(lines.join("\n")), how)
+        item(c, ReadinessStatus::Ok, "Everything checked in the cloud folder is downloaded to this computer.", lines, how)
     }
 }
 
@@ -666,9 +661,5 @@ mod tests {
         let r = checker.run(&ReadinessOptions::default());
         assert_eq!(r.item(ReadinessCheck::Backups).unwrap().status, ReadinessStatus::Ok);
         assert_eq!(r.item(ReadinessCheck::OsUpdates).unwrap().status, ReadinessStatus::Attention);
-        assert_eq!(cloud_provider(Path::new("/Users/a/Library/CloudStorage/Dropbox-Team/Shows")).as_deref(), Some("Dropbox"));
-        assert_eq!(cloud_provider(Path::new("C:\\Users\\a\\Dropbox\\Shows")).as_deref(), Some("Dropbox"));
-        assert_eq!(cloud_provider(Path::new("D:\\OneDrive - Team\\x")).as_deref(), Some("OneDrive"));
-        assert!(cloud_provider(Path::new("/Users/a/Desktop")).is_none());
     }
 }

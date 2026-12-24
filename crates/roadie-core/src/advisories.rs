@@ -24,7 +24,7 @@ use crate::model::{ItemCategory, ItemKey, Platform, Tier};
 use crate::paths;
 use crate::readiness;
 use crate::settings::KnownSystem;
-use crate::system::{compare_versions, DestinationInfo, SystemSnapshot, VersionDifference};
+use crate::system::{compare_versions, compare_windows, DestinationInfo, SystemSnapshot, VersionDifference};
 use serde::Serialize;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -115,7 +115,10 @@ pub fn version_comparisons(source: &SystemSnapshot, local: &SystemSnapshot) -> V
     };
     let (sv, sb) = source.pro_presenter.as_ref().map(|p| (p.version.as_str(), p.build.as_str())).unwrap_or(("", ""));
     let (lv, lb) = local.pro_presenter.as_ref().map(|p| (p.version.as_str(), p.build.as_str())).unwrap_or(("", ""));
-    let (d, o) = compare_versions(sv, lv, sb, lb);
+    let (mut d, o) = compare_versions(sv, lv, sb, lb);
+    if sv.is_empty() && lv.is_empty() {
+        d = VersionDifference::Same; // not installed on either: nothing to compare
+    }
     let pp_text = |v: &str, b: &str| if v.is_empty() { "not installed".to_string() } else { text(v, b) };
     out.push(VersionComparison {
         label: "ProPresenter".into(),
@@ -125,7 +128,11 @@ pub fn version_comparisons(source: &SystemSnapshot, local: &SystemSnapshot) -> V
         source_is_newer: o == Ordering::Greater,
     });
     if source.platform == local.platform {
-        let (d, o) = compare_versions(&source.os_version, &local.os_version, &source.os_build, &local.os_build);
+        let (d, o) = if local.platform == Platform::Windows {
+            compare_windows(&source.os_build, &local.os_build)
+        } else {
+            compare_versions(&source.os_version, &local.os_version, &source.os_build, &local.os_build)
+        };
         out.push(VersionComparison {
             label: local.os_name.clone(),
             source_text: text(&source.os_version, &source.os_build),
@@ -264,17 +271,17 @@ pub fn windows_names_on_export(problems: &[(String, &'static str)]) -> Vec<Advis
     )]
 }
 
-/// Import-side warning on Windows: these files will be skipped.
-pub fn windows_names_on_import(problems: &[(String, &'static str)]) -> Vec<Advisory> {
+/// Import-side warning: these files have no place here, each with its reason.
+pub fn names_on_import(problems: &[(String, String)]) -> Vec<Advisory> {
     if problems.is_empty() {
         return vec![];
     }
     let list: Vec<String> = problems.iter().map(|(p, why)| format!("{p} ({why})")).collect();
     vec![Advisory::new(
-        "import.windowsNames",
+        "import.skippedNames",
         Severity::Danger,
         format!("{} will be skipped", plural(problems.len(), "file", "files")),
-        format!("Windows can't store these names, so they're left out and listed in the log: {}.", short_list(&list)),
+        format!("They can't be put in place on this computer, so they're left out and listed in the log: {}.", short_list(&list)),
         false,
     )]
 }
@@ -402,8 +409,9 @@ pub fn hardware_differs(source: Option<&HardwareSummary>, local: Option<&Hardwar
 }
 
 pub fn cloud(folder: &Path) -> Vec<Advisory> {
-    let Some(provider) = readiness::cloud_provider(folder) else { return vec![] };
-    let (_, online_only, _) = readiness::cloud_scan(folder, 20_000);
+    let Some(place) = crate::cloud::place_of(folder).filter(|p| !p.virtual_drive) else { return vec![] };
+    let provider = &place.name;
+    let online_only = readiness::cloud_scan(folder, 20_000).online_only;
     if online_only == 0 {
         return vec![];
     }
@@ -411,7 +419,10 @@ pub fn cloud(folder: &Path) -> Vec<Advisory> {
         "cloud.onlineOnly",
         Severity::Info,
         format!("{} here {} online-only in {provider}", plural(online_only, "file", "files"), if online_only == 1 { "is" } else { "are" }),
-        "They download while Roadie reads them, which needs internet and takes longer. Before service day, mark the folder “Available offline” (or “Always keep on this device”).",
+        format!(
+            "They download while Roadie reads them, which needs internet and takes longer. Do this before service day: {}",
+            crate::cloud::offline_advice(&place.service)
+        ),
         true,
     )]
 }
@@ -494,6 +505,37 @@ pub fn program_files(paths: &[String]) -> Vec<Advisory> {
     )]
 }
 
+/// Files that have to come out of the cloud before they can be copied.
+pub fn downloads_first(files: usize, total: u64) -> Vec<Advisory> {
+    if files == 0 {
+        return vec![];
+    }
+    vec![Advisory::new(
+        "export.downloadsFirst",
+        Severity::Info,
+        format!("{} will be downloaded from the cloud first", plural(files, "file", "files")),
+        format!(
+            "About {} isn't on this computer yet. That needs internet and room on this computer, and isn't in the time estimate.",
+            bytes(total)
+        ),
+        false,
+    )]
+}
+
+/// The .zip copy is left out: FAT32 can't hold a file that big.
+pub fn no_room_for_zip(total: u64) -> Advisory {
+    Advisory::new(
+        "destination.zipTooBig",
+        Severity::Caution,
+        "The .zip copy will be left out",
+        format!(
+            "This drive is formatted FAT32, which can't hold a file over 4 GB, and the .zip could be about {}. The archive itself fits.",
+            bytes(total)
+        ),
+        false,
+    )
+}
+
 /// Limits of the place an export is written to. Free space itself is
 /// checked by the space preflight, which covers every drive involved.
 pub fn destination(info: &DestinationInfo, largest_file: u64) -> Vec<Advisory> {
@@ -504,7 +546,7 @@ pub fn destination(info: &DestinationInfo, largest_file: u64) -> Vec<Advisory> {
             Severity::Blocker,
             "This drive can't hold files over 4 GB",
             format!(
-                "The drive is formatted FAT32 and the largest file is {}. Use an exFAT/APFS/NTFS drive or Dropbox.",
+                "The drive is formatted FAT32 and the largest file is {}. Use an exFAT, APFS or NTFS drive, or a cloud folder.",
                 bytes(largest_file)
             ),
             false,
@@ -523,7 +565,14 @@ pub fn destination(info: &DestinationInfo, largest_file: u64) -> Vec<Advisory> {
             "destination.readOnly",
             Severity::Blocker,
             "Can't write here",
-            format!("“{}” is read-only or not allowed.", info.path),
+            if info.blocked_by_privacy {
+                format!(
+                    "macOS didn't let Roadie into “{}”. Allow it in System Settings ▸ Privacy & Security ▸ Files & Folders, then choose the folder again.",
+                    info.shown
+                )
+            } else {
+                format!("“{}” is read-only or not allowed.", info.shown)
+            },
             false,
         ));
     }
@@ -532,7 +581,7 @@ pub fn destination(info: &DestinationInfo, largest_file: u64) -> Vec<Advisory> {
             "destination.cloud",
             Severity::Info,
             format!("Saving to {p}"),
-            "Wait for it to finish uploading (and, on the other computer, downloading) before importing. Half-synced files are caught by the checksum check, so nothing incomplete is imported.",
+            "Before importing, wait until its app says everything is up to date, here and on the other computer. Roadie can't see that, or how much room is left in the cloud account. Half-synced files are caught by the checksum check, so nothing incomplete is imported.",
             true,
         ));
     }

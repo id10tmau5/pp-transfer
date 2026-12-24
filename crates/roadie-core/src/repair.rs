@@ -29,6 +29,7 @@ use crate::restore::{self, ChangeWriter, Op, RestorePoint, RestorePointInfo, Res
 use crate::settings::TransferMode;
 use crate::speed::{self, Estimate};
 use crate::support::{self, Cancel, KeepAwake, Phase, Progress, RunLock};
+use crate::unfinished;
 use crate::util;
 use crate::validate::ValidatedArchive;
 use serde::Serialize;
@@ -105,6 +106,8 @@ pub struct ExportRepairCheck {
     /// false when every file had to be read and checksummed.
     pub quick: bool,
     pub zip: Option<PathBuf>,
+    /// The .zip copy is from before the last repair.
+    pub zip_outdated: bool,
     pub suggestion: Suggestion,
     pub repair_estimate: Estimate,
     pub full_estimate: Estimate,
@@ -187,13 +190,13 @@ pub fn request_from_archive(engine: &Engine, package: &Path, progress: &Progress
         req.external_references = listed;
     }
     req.extras = manifest.extras.clone();
-    req.also_zip = zip_beside(package).is_some();
+    req.also_zip = zip_copy(package).is_some();
     Ok(req)
 }
 
-fn zip_beside(package: &Path) -> Option<PathBuf> {
-    let z = package.with_extension("zip");
-    (file_kind(&z) == FileKind::File).then_some(z)
+/// The archive's own .zip copy, and whether it's up to date.
+fn zip_copy(package: &Path) -> Option<(PathBuf, bool)> {
+    export::own_zips(package).into_iter().next()
 }
 
 fn read_manifest(package: &Path) -> Result<Manifest> {
@@ -232,7 +235,7 @@ fn export_diff(
     req.destination = folder_of(package);
     req.dry_run = true; // preflight only reads
     let log = engine.log("repair-check");
-    let mut pf = export::preflight(engine, &req, &log)?;
+    let mut pf = export::preflight(engine, &req, &log, cancel)?;
     let before: BTreeMap<&str, &PackageFile> = previous.unwrap_or(&[]).iter().map(|f| (f.payload_path.as_str(), f)).collect();
     let quick = previous.is_some();
 
@@ -254,7 +257,8 @@ fn export_diff(
             }
             Some(old_sha) => {
                 let old_size = std::fs::metadata(&old_file).map(|m| m.len()).ok();
-                let same = if quick {
+                // Preferences are a fresh copy each time (no date): their content counts.
+                let same = if quick && f.modified.is_some() {
                     // Same size and date as when the export read it, and the
                     // archive's copy is that size too.
                     before
@@ -281,8 +285,10 @@ fn export_diff(
     }
     progress.finish_phase();
     let removed: Vec<String> = sums.keys().filter(|k| !seen.contains(*k)).map(|k| k[archive::PAYLOAD.len() + 1..].to_string()).collect();
-    let affected = changed.len() + added.len() + removed.len();
-    let zip = zip_beside(package);
+    let own_zip = zip_copy(package);
+    let zip_outdated = own_zip.as_ref().is_some_and(|(_, current)| !current);
+    let affected = changed.len() + added.len() + removed.len() + usize::from(zip_outdated);
+    let zip = own_zip.map(|(p, _)| p);
 
     let store = speed::SpeedStore::load(&engine.paths);
     let src = pf.files.first().map(|f| f.source.clone()).unwrap_or_else(|| engine.locations.docs.clone());
@@ -328,6 +334,7 @@ fn export_diff(
         total_bytes,
         quick,
         zip,
+        zip_outdated,
         suggestion: suggest(affected, redo_bytes, total_bytes),
         repair_estimate,
         full_estimate,
@@ -380,6 +387,7 @@ pub fn repair_export(
         let _lock = RunLock::acquire(&engine.paths.lock_file())?;
         let _awake = KeepAwake::start();
         let guard = engine.guard(TaskKind::Export, cancel, &log);
+        unfinished::clean(&engine.paths);
         progress.begin(Phase::Preflight, 0, 0);
         let (check, pf) = export_diff(engine, package, req, previous, progress, cancel)?;
         if check.suggestion == Suggestion::NothingToDo {
@@ -412,7 +420,8 @@ pub fn repair_export(
             notes,
             external: Some(req.external_references.clone()).filter(|r| !r.is_empty()),
             extras: old.extras.clone(),
-            replace: Some(package),
+            purpose: old.purpose,
+            repaired_from: Some(support::sha256_file(&package.join(archive::SEAL), cancel)?),
         };
         // Same space rule as an export. Linked files take no space; a drive
         // that can't link needs room for all of them.
@@ -422,16 +431,31 @@ pub fn repair_export(
             needs.push(crate::space::SpaceNeed::new("Zip copy of the archive", &folder, check.total_bytes));
         }
         crate::space::require(&needs)?;
-        let (pkg, _) = export::write_package(engine, &pf.files, &pf.items, &pf.skipped, &opts, &log, progress, cancel)?;
-        let zip = match &check.zip {
-            Some(old_zip) => Some(replace_zip(&pkg, &folder, &name, old_zip, progress, cancel)?),
-            None => None,
-        };
+        // The archive and its .zip are both built first, then swapped in
+        // together: an error or Cancel leaves both as they were.
+        let (built, _) = export::build_package(engine, &pf.files, &pf.items, &pf.skipped, &opts, package, &log, progress, cancel)?;
+        let mut swaps = Vec::new();
+        if let Some(old_zip) = &check.zip {
+            let top = package.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let (zip, sum) = export::build_zip(&engine.paths, built.path(), &top, old_zip, progress, cancel)?;
+            let old_sum = export::sum_file(old_zip);
+            let zip_name = old_zip.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            // Someone else's file with that name stays as it is.
+            if file_kind(&old_sum) == FileKind::Missing || export::is_sum_of(&old_sum, &zip_name) {
+                swaps.push((sum, old_sum));
+            }
+            swaps.push((zip, old_zip.clone()));
+        }
+        // The archive first: after a crash in between, the .zip is known to
+        // be the outdated copy.
+        swaps.insert(0, (built, package.to_path_buf()));
+        cancel.check()?;
+        unfinished::swap_all(&engine.paths, swaps)?;
         progress.finish_phase();
         let guard = guard.map(|g| g.report()).unwrap_or_default();
         Ok(ExportRepairResult {
-            package: pkg,
-            zip,
+            package: package.to_path_buf(),
+            zip: check.zip.clone(),
             redone: check.changed.len() + check.added.len(),
             removed: check.removed.len(),
             verified: check.total_files,
@@ -452,18 +476,6 @@ fn can_link(package: &Path, folder: &Path) -> bool {
     let ok = std::fs::hard_link(package.join(archive::MANIFEST), &probe).is_ok();
     let _ = std::fs::remove_file(&probe);
     ok
-}
-
-/// Builds a fresh .zip, then puts it (and its .sha256) where the old one was.
-fn replace_zip(package: &Path, folder: &Path, name: &str, old_zip: &Path, progress: &Progress, cancel: &Cancel) -> Result<PathBuf> {
-    let fresh = export::zip_package(package, folder, &format!("{name}.repair"), progress, cancel)?;
-    let fresh_sum = PathBuf::from(format!("{}.sha256", fresh.display()));
-    let digest = std::fs::read_to_string(&fresh_sum).map_err(RoadieError::from)?.split_whitespace().next().unwrap_or_default().to_string();
-    std::fs::rename(&fresh, old_zip).map_err(RoadieError::from)?;
-    let _ = std::fs::remove_file(&fresh_sum);
-    let zip_name = old_zip.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    util::write_atomic(&PathBuf::from(format!("{}.sha256", old_zip.display())), format!("{digest}  {zip_name}\n").as_bytes())?;
-    Ok(old_zip.to_path_buf())
 }
 
 // MARK: - Import -------------------------------------------------------------------------------------
@@ -504,6 +516,11 @@ fn written(rp: &RestorePoint) -> Result<BTreeMap<String, String>> {
         }
     }
     Ok(m)
+}
+
+/// The archive's file with this content.
+fn archive_copy(archive: &ValidatedArchive, sha: &str) -> Option<PathBuf> {
+    archive.checksums.iter().find(|(_, s)| s.as_str() == sha).map(|(p, _)| archive.file_path(p))
 }
 
 /// Imported path -> (the archive's copy, its checksum).
@@ -554,7 +571,7 @@ fn import_diff(
         &archive.package,
         &[(target.as_path(), redo_bytes)],
         items.len() as u64,
-        0,
+        speed::Originals { bytes: redo_bytes, other_drive: 0 },
         &engine.paths.restore_points(),
         None,
         true,
@@ -635,14 +652,41 @@ pub fn repair_import(
         )?;
         log.info(&format!("Repairing import {id}; restore point {} created", rp.info.id));
         let todo: Vec<(&String, &(PathBuf, String))> = sources.iter().collect();
-        let bytes: u64 = todo.iter().filter_map(|(_, (p, _))| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
+        // The archive's copies, and what's there now (saved first).
+        let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let bytes: u64 = todo.iter().map(|(dest, (from, _))| size(from) + size(Path::new(dest.as_str()))).sum();
         progress.begin(Phase::Applying, todo.len() as u64, bytes);
         let applied = (|| -> Result<()> {
             let mut w = ChangeWriter::new(&mut rp, &log, Some(progress));
+            // A database goes back with its side files, as one: whichever of
+            // them changed, all of what the import wrote is put in again.
+            let wrote = written(&target)?;
+            let mut done: BTreeSet<PathBuf> = BTreeSet::new();
             for (dest, (source, sha)) in &todo {
                 cancel.check()?;
                 let dest = PathBuf::from(dest);
                 progress.set_item(&dest.to_string_lossy());
+                let main = restore::database_main(&dest);
+                let members: Vec<(PathBuf, PathBuf, String)> = std::iter::once(main.clone())
+                    .chain(restore::DATABASE_SIDES.iter().map(|s| restore::with_suffix(&main, s)))
+                    .filter_map(|p| {
+                        let sha = wrote.get(p.to_string_lossy().as_ref())?;
+                        Some((archive_copy(archive, sha)?, p, sha.clone()))
+                    })
+                    .collect();
+                let has_main = members.iter().any(|(_, p, _)| *p == main);
+                if has_main && (members.len() > 1 || !restore::database_sides(&main).is_empty()) {
+                    if done.insert(main.clone()) {
+                        let incoming: Vec<restore::Incoming> = members
+                            .iter()
+                            .map(|(from, to, sha)| restore::Incoming { source: from, destination: to, sha, take: false })
+                            .collect();
+                        w.replace_set(&main, &incoming, &BTreeSet::new(), progress, cancel)?;
+                        log.info(&format!("Put back {} and its side files from the archive", main.display()));
+                    }
+                    progress.advance(1, &dest.to_string_lossy());
+                    continue;
+                }
                 if file_kind(&dest) != FileKind::Missing {
                     w.displace(&dest, Op::Replaced, cancel)?;
                 } else {

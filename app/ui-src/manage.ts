@@ -13,7 +13,7 @@ import { api, KnownSystem, pick, Profile, Settings } from "./api.js";
 import { bytes, clear, errorBox, h, ProgressPanel, toggle, when } from "./dom.js";
 import { aboutSection, beforeChanges, beforeChangesSentence } from "./disclaimer.js";
 import { renderPicker } from "./restorepick.js";
-import { app, Route } from "./state.js";
+import { app, namesTier, Route } from "./state.js";
 
 // MARK: - Home -----------------------------------------------------------------------------------
 
@@ -33,7 +33,7 @@ export function renderHome(view: HTMLElement): void {
   view.append(h("p", { class: "muted small", style: "margin:0" }, "This computer"), h("h1", {}, i.system.computerName),
     h("p", { class: "lead" }, `Move ProPresenter shows between computers with verified archives, restore points and one-click undo. ProPresenter ${i.system.proPresenter ? i.system.proPresenter.version : "wasn't found"} on ${i.system.osName} ${i.system.osVersion}.`));
   view.append(h("div", { class: "grid2" },
-    homeCard("export", "Export a show", "Package what this computer has into a verified archive for Dropbox, a USB drive or any folder."),
+    homeCard("export", "Export a show", "Package what this computer has into a verified archive for a cloud folder, a USB drive or any folder."),
     homeCard("import", "Import a show", "Bring an archive in, see exactly what changes, and undo it any time."),
     homeCard("readiness", "Is this computer ready?", "Updates, backups, cloud folders, Bibles and NDI. Read-only checks."),
     homeCard("restore", "Restore points", "Every import makes one. Undo an import, or undo an undo.")));
@@ -198,7 +198,7 @@ function systemCard(s: KnownSystem): HTMLElement {
 // MARK: - Profiles ---------------------------------------------------------------------------------
 
 export async function renderProfiles(view: HTMLElement): Promise<void> {
-  view.append(h("h1", {}, "Profiles"), h("p", { class: "lead" }, "Saved choices for exports, imports, or an export/import pair. Save them on the Review step of an export or import, and keep a copy in Dropbox to use on another computer."));
+  view.append(h("h1", {}, "Profiles"), h("p", { class: "lead" }, "Saved choices for exports, imports, or an export/import pair. Save them on the Review step of an export or import, and keep a copy in a cloud folder to use on another computer."));
   view.append(h("div", { class: "row" },
     h("button", { class: "btn", onclick: async () => {
       const p = await pick.file("Choose a profile", ["roadieprofile"], "Roadie profile");
@@ -238,7 +238,7 @@ function profileCard(p: Profile): HTMLElement {
     h("button", { class: "btn danger", onclick: async () => { if (await app.confirm(`Delete the profile “${p.name}”?`, "Delete profile", "Delete")) { await api.profileDelete(p); app.go("profiles"); } } }, "Delete")),
     h("p", { class: "muted small" }, `Created ${when(p.createdAt)} on ${p.createdOn}`),
     p.export ? h("p", { class: "small" }, `Export: ${p.export.categories?.join(", ") ?? `${p.export.selection.length} item(s)`}${p.export.alsoZip ? " + zip" : ""}`) : null,
-    p.import ? h("p", { class: "small" }, `Import: ${p.import.categories.join(", ")}${p.import.includeSetup ? " + setup" : ""}${p.import.includePreferences ? " + preferences" : ""}; existing files: ${p.import.defaultPolicy ?? "ask"}`) : null);
+    p.import ? h("p", { class: "small" }, `Import: ${p.import.categories.join(", ")}${p.import.includeSetup && !namesTier(p.import.categories, "setup") ? " + setup" : ""}${p.import.includePreferences && !namesTier(p.import.categories, "preferences") ? " + preferences" : ""}; existing files: ${p.import.defaultPolicy ?? "ask"}`) : null);
 }
 
 // MARK: - Settings ---------------------------------------------------------------------------------
@@ -273,7 +273,9 @@ export function renderSettings(view: HTMLElement): void {
     h("div", { class: "row", style: "margin-top:10px" }, h("button", { class: "btn", onclick: () => api.reveal(app.i.dataFolder) }, "Show Roadie's folder"), h("button", { class: "btn", onclick: () => api.reveal(app.i.logsFolder) }, "Show logs"))));
 
   view.append(h("div", { class: "question" }, h("h3", {}, "Hidden notes"), h("p", { class: "help" }, `${s.suppressedAdvisories.length} note(s) hidden on this computer. Warnings are never hidden.`),
-    h("button", { class: "btn", disabled: !s.suppressedAdvisories.length, onclick: async () => { s.suppressedAdvisories = []; await save(); app.go("settings"); } }, "Show all notes again")));
+    h("button", { class: "btn", disabled: !s.suppressedAdvisories.length, onclick: async () => { await api.showAllNotes(); await app.refresh(); app.go("settings"); } }, "Show all notes again")));
+  view.append(h("div", { class: "question" }, h("h3", {}, "Text size"),
+    h("p", { class: "help" }, app.i.platform === "macos" ? "Too small? Press Command and +. Command and 0 goes back." : "Too small? Press Ctrl and +. Ctrl and 0 goes back.")));
   view.append(aboutSection());
   view.append(h("p", {}, status), h("p", { class: "muted small" }, `${app.i.name} ${app.i.version} · `, h("span", { class: "mono" }, app.i.homepage)));
 }

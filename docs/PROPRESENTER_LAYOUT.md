@@ -28,7 +28,7 @@ Two reports, captured with `tools/roadie-layout-capture.*`:
 
 | Path under the app-data folder¹ | What it is | Seen on | Roadie |
 |---|---|---|---|
-| `UserWorkspaces/<name>/` (`Libraries`, `Playlists`, `Themes`, `Media`, `Presets`, `Configuration`, `Downloads`) | A **classic workspace**: the same folders as older versions' `Documents/ProPresenter` | Mac | Offered folder by folder, with the usual categories; `Configuration` is split into setup and content |
+| `UserWorkspaces/<name>/` (`Libraries`, `Playlists`, `Themes`, `Media`, `Presets`, `Configuration`, `Downloads`) | A **classic workspace**: the same folders as older versions' `Documents/ProPresenter` | Mac | Offered folder by folder, with the usual categories; `Configuration` is split into setup and content, and `Downloads` counts as media |
 | `Workspaces/<id>/` with a `*.cloud` marker | A **ProPresenter Cloud workspace** (`DocumentStore` SQLite, `MediaStore` LevelDB, `Media`, `Thumbnails`) | Mac | **Never copied.** They sync through ProPresenter Cloud; copying by hand could clash with that sync |
 | `Workspaces/<id>/` without a marker | A **local workspace database** (same structure) | Windows (the default local workspace on a fresh 22.1 install) | Offered together with the workspace list as one item, **Workspace library** |
 | `Workspaces/registry-v1.sqlite3` (+ `-wal`, `-shm`, `.bak`, `.migrated`) | The **list of workspaces** | Both | Part of the Workspace library item; only offered when there's a local workspace |
@@ -65,7 +65,7 @@ Elsewhere on Windows: `%ProgramData%\RenewedVision\ProPresenter\Bibles` holds Bi
 
 The capture script decodes them and records the field names, the number of entries and where each path points (a category, never the path). These settings say where *this* computer keeps its show, so each computer keeps its own: they're removed from exported preferences, and on import the receiving Mac keeps its values (Windows: `PathSettings.proPaths` never leaves the PC). Roadie itself uses the usual folders, or the ones given with `--docs-dir`/`--support-dir`.
 
-**Windows preferences** (`Preferences/`, all small, apparently plain text): `AdvancedPreferences`, `AppPreferences`, `Bible`, `CommunicationsPreferences`, `DisplayPreferences`, `EditorPreferences`, `GeneralPreferences`, `ImportPreferences`, `LayoutPreferences`, `MessagesPreferences`, `NetworkPreferences`, `ServicesPreferences`, `Telestrator` (`.proPref`) and `Settings.db` (SQLite). `NetworkPreferences`, `CommunicationsPreferences`, `ServicesPreferences` (likely sign-ins such as Planning Center) and `DisplayPreferences` (screen setup) stay on the source PC, and so does `PathSettings.proPaths` (where this PC keeps its show). **Clear & replace** leaves the receiving PC's copies alone.
+**Windows preferences** (`Preferences/`, all small, apparently plain text): `AdvancedPreferences`, `AppPreferences`, `Bible`, `CommunicationsPreferences`, `DisplayPreferences`, `EditorPreferences`, `GeneralPreferences`, `ImportPreferences`, `LayoutPreferences`, `MessagesPreferences`, `NetworkPreferences`, `ServicesPreferences`, `Telestrator` (`.proPref`) and `Settings.db` (SQLite). `NetworkPreferences`, `CommunicationsPreferences`, `ServicesPreferences` (likely sign-ins such as Planning Center) and `DisplayPreferences` (screen setup) stay on the source PC, and so does `PathSettings.proPaths` (where this PC keeps its show). **Clear out and replace** leaves the receiving PC's copies alone.
 
 **Windows workspace media** lives in `Workspaces/<id>/Media/` with `Assets`, `APlay`, `Downloads`, `Import`, `Imported` and `ProContent` subfolders. Even a fresh install has some thumbnails.
 
@@ -81,7 +81,7 @@ The capture script decodes them and records the field names, the number of entri
 |---|---|---|---|
 | `~/Documents/ProPresenter/` | Main data folder ("Support Files" location, changeable in Settings ▸ Advanced) | High | Renewed Vision support articles |
 | `…/Libraries/<Library>/*.pro` | Presentations (protobuf) | High | Pro7-Media-Sweeper, ProPresenter7-Proto |
-| `…/Playlists/` | Playlist documents (protobuf, extension-less) | High | Pro7-Media-Sweeper |
+| `…/Playlists/` | Playlist documents (protobuf, extension-less). `Library` holds every service order, `Media` and `Audio` the two bins, so each is one set | High | Pro7-Media-Sweeper |
 | `…/Themes/<Theme>/` | Theme protobuf + `Assets/` folder | Medium | propresenter7-php-lib |
 | `…/Media/` | Managed media, when "Manage Media Automatically" is on | High | Pro7-Media-Sweeper |
 | `…/Configuration/Props` | Props | Medium | Pro7-Media-Sweeper |
@@ -181,10 +181,10 @@ Rules the Windows support follows:
 
 - **Never assume `C:`.** The system drive, user profiles, Documents, AppData (Roaming and Local), ProgramData, Program Files, Downloads and Videos can each live on a different partition or drive letter: Group Policy, OneDrive or a folder's *Location* tab can move them. Every location comes from Windows' Known Folders API (`SHGetKnownFolderPath`, via the `dirs` crate), which follows redirection. Nothing is built from a hard-coded path.
 - **Links are matched by known folder, not by drive.** A link into "Videos" on one PC maps to wherever "Videos" lives on the other, even if one PC keeps it on `C:` and the other on `E:`. Known folders are checked before drive letters.
-- **Other drives are matched by label.** A link to a non-system drive (`D:\Media\…`) is recorded with the drive's label and matched to a drive with the same label on the receiving computer; you can also choose a folder instead.
+- **Other drives are matched by label.** A link to a non-system drive (`D:\Media\…`) is recorded with the drive's label and matched to a drive with the same label on the receiving computer. A drive without a label is never matched, because its letter can belong to another drive the next day; you can choose a folder instead.
 - **Cross-OS links.** With the experimental link update, `file:///C:/Users/…` ↔ `file:///Users/…` links are rewritten using ProPresenter's standard-folder roots (Documents, Downloads, Movies/Videos, Music, Pictures, Desktop), so moved media keeps working on the other system.
 - **Windows file-name rules** are checked: no `< > : " | ? *`, no trailing dots or spaces, no reserved names (`CON`, `NUL`, `COM1`…). Exports from a Mac warn about them; imports on Windows skip them and list them in the log. Long paths are handled by Rust's standard library.
-- **Online-only files:** OneDrive and Dropbox placeholders are detected with the recall-on-access and offline file attributes, without downloading anything.
+- **Online-only files:** placeholders of any cloud service are detected with the recall-on-access, recall-on-open and offline file attributes, without downloading anything.
 - **Fonts (experimental):** per-user fonts go to `%LOCALAPPDATA%\Microsoft\Windows\Fonts` and are registered under `HKCU\…\Fonts`. Both steps are journaled, and undo removes them.
 
 ## Contributing a layout report

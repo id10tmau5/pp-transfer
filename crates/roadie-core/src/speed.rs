@@ -17,7 +17,7 @@
 use crate::model::AppPaths;
 use crate::paths::{file_kind, FileKind};
 use crate::scan;
-use crate::support::{Phase, PhaseStat};
+use crate::support::{self, Phase, PhaseStat};
 use crate::util;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -135,7 +135,7 @@ pub fn measure_write(dir: &Path) -> Option<f64> {
         for _ in 0..(TEST_BYTES / chunk.len()) {
             f.write_all(&chunk)?;
         }
-        f.sync_all()
+        support::flush_file(&f)
     })();
     let secs = t.elapsed().as_secs_f64();
     let _ = std::fs::remove_file(&path);
@@ -322,10 +322,19 @@ pub fn estimate_export(
         steps.push(step(Phase::Compressing, total as f64 / dr.min(dw) + total as f64 / dr.min(hash)));
     }
     let mut notes = vec![];
-    if let Some(p) = dest.and_then(crate::readiness::cloud_provider) {
+    if let Some(p) = dest.and_then(crate::cloud::place_of).map(|c| c.service) {
         notes.push(format!("{p} uploads the archive afterwards at your internet speed; that isn't included."));
     }
     finish(steps, s.basis, notes)
+}
+
+/// This computer's files that an import replaces.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Originals {
+    /// All of them: each is read once while it's saved.
+    pub bytes: u64,
+    /// Those that are copied, because the restore point is on another drive.
+    pub other_drive: u64,
 }
 
 /// Import (after the comparison): copy in, keep originals, verify.
@@ -335,7 +344,7 @@ pub fn estimate_import(
     archive: &Path,
     targets: &[(&Path, u64)],
     files: u64,
-    cross_drive_originals: u64,
+    originals: Originals,
     restore_points: &Path,
     backup: Option<(&Path, u64)>,
     verify: bool,
@@ -355,9 +364,12 @@ pub fn estimate_import(
         let w = s.write(p);
         apply += *b as f64 / ar.min(w).min(hash);
     }
-    if cross_drive_originals > 0 {
+    if let (Some((p, _)), true) = (targets.first(), originals.bytes > 0) {
+        apply += originals.bytes as f64 / s.read(p).min(hash);
+    }
+    if originals.other_drive > 0 {
         let w = s.write(restore_points);
-        apply += cross_drive_originals as f64 / ASSUMED_READ.min(w) * 2.0;
+        apply += originals.other_drive as f64 / ASSUMED_READ.min(w) * 2.0;
     }
     steps.push(step(Phase::Applying, apply));
     if verify {
@@ -369,7 +381,7 @@ pub fn estimate_import(
     }
     steps.push(step(Phase::Finalizing, 1.0));
     let mut notes = vec![];
-    if crate::readiness::cloud_provider(archive).is_some() {
+    if crate::cloud::place_of(archive).is_some() {
         notes.push("Online-only files in the cloud folder download first, at your internet speed; that isn't included.".into());
     }
     finish(steps, s.basis, notes)
@@ -384,6 +396,11 @@ pub fn estimate_verify(store: &SpeedStore, archive: &Path, bytes: u64, files: u6
 
 // MARK: - Learning ---------------------------------------------------------------
 
+/// Only big files say something about a drive's own speed.
+fn big_files(bytes: u64, files: u64) -> bool {
+    bytes / files.max(1) >= 4 << 20
+}
+
 /// After an export: copy speed is limited by the slower of source and
 /// destination; verify speed is the destination's read speed.
 pub fn learn_export(paths: &AppPaths, source: &Path, dest: &Path, stats: &[PhaseStat], files: u64) {
@@ -393,6 +410,19 @@ pub fn learn_export(paths: &AppPaths, source: &Path, dest: &Path, stats: &[Phase
     let dst = drive_key(dest);
     for st in stats.iter().filter(|s| s.bytes >= 16 << 20 && s.secs > 0.2) {
         let rate = st.bytes as f64 / st.secs;
+        if !big_files(st.bytes, files) {
+            // Many small files: opening them takes the time, not the drives.
+            // What's left after the known speeds is what each file costs.
+            if st.phase == Phase::Copying {
+                let known = |k: &str, f: fn(&DriveSpeed) -> Option<f64>| store.drives.get(k).and_then(f).unwrap_or(f64::INFINITY);
+                let speed = known(&src, |d| d.read).min(known(&dst, |d| d.write)).min(hash);
+                if speed.is_finite() {
+                    let extra = (st.secs - st.bytes as f64 / speed) / files as f64;
+                    SpeedStore::learn(&mut store.per_file, extra.max(0.0005));
+                }
+            }
+            continue;
+        }
         if rate >= hash * 0.9 {
             continue; // checksumming was the limit, not a drive
         }
@@ -408,11 +438,6 @@ pub fn learn_export(paths: &AppPaths, source: &Path, dest: &Path, stats: &[Phase
                 }
                 e.runs += 1;
                 e.updated = util::now_rfc3339();
-                if files > 0 {
-                    let ideal = st.bytes as f64 / rate.max(1.0);
-                    let extra = ((st.secs - ideal) / files as f64).max(0.0);
-                    SpeedStore::learn(&mut store.per_file, extra.max(0.0005));
-                }
             }
             Phase::Verifying => {
                 let e = store.drives.entry(dst.clone()).or_default();
@@ -427,8 +452,9 @@ pub fn learn_export(paths: &AppPaths, source: &Path, dest: &Path, stats: &[Phase
 }
 
 /// After an import: verify speed teaches the archive drive's read speed;
-/// applying teaches the target drive's write speed.
-pub fn learn_import(paths: &AppPaths, archive: &Path, target: &Path, stats: &[PhaseStat]) {
+/// applying teaches the target drive's write speed (unless this computer's
+/// originals were read in between: `only_new`).
+pub fn learn_import(paths: &AppPaths, archive: &Path, target: &Path, stats: &[PhaseStat], files: u64, only_new: bool) {
     let mut store = SpeedStore::load(paths);
     let hash = store.hash.unwrap_or(f64::INFINITY);
     for st in stats.iter().filter(|s| s.bytes >= 16 << 20 && s.secs > 0.2) {
@@ -437,8 +463,9 @@ pub fn learn_import(paths: &AppPaths, archive: &Path, target: &Path, stats: &[Ph
             continue;
         }
         let (key, write) = match st.phase {
+            _ if !big_files(st.bytes, files) => continue,
             Phase::Validating => (drive_key(archive), false),
-            Phase::Applying => (drive_key(target), true),
+            Phase::Applying if only_new => (drive_key(target), true),
             _ => continue,
         };
         let e = store.drives.entry(key).or_default();
@@ -499,6 +526,30 @@ mod tests {
         assert_eq!(range_text(30.0, 50.0), "about 30–50 sec");
         assert_eq!(range_text(480.0, 840.0), "about 8–14 min");
         assert_eq!(range_text(120.0, 120.0), "about 2 min");
+    }
+
+    #[test]
+    fn small_files_dont_make_the_drives_look_slow() {
+        let root = std::env::temp_dir().join(format!("roadie-learn-{}", util::new_id()));
+        let paths = AppPaths::new(root.clone(), root.join("logs"));
+        std::fs::create_dir_all(&root).unwrap();
+        let here = drive_key(&root);
+        let mut store = SpeedStore { hash: Some(1500.0 * MB), ..Default::default() };
+        store.drives.insert(here.clone(), DriveSpeed { read: Some(1000.0 * MB), write: Some(1000.0 * MB), ..Default::default() });
+        store.save(&paths);
+        let stat = |phase, bytes, secs| PhaseStat { phase, bytes, secs, files: 0 };
+        let small = [stat(Phase::Copying, 24 << 20, 15.0), stat(Phase::Verifying, 24 << 20, 6.0)];
+        for _ in 0..4 {
+            learn_export(&paths, &root, &root, &small, 15_000);
+        }
+        let after = SpeedStore::load(&paths);
+        assert_eq!(after.drives[&here].read, Some(1000.0 * MB), "the drive is as fast as before");
+        let per_file = after.per_file.unwrap();
+        assert!((0.0009..0.0011).contains(&per_file), "about 1 ms for each file, got {per_file}");
+        learn_export(&paths, &root, &root, &[stat(Phase::Copying, 4 << 30, 40.0)], 10);
+        let d = SpeedStore::load(&paths).drives[&here].clone();
+        assert!([d.read, d.write].iter().flatten().any(|s| *s < 700.0 * MB), "big files do teach it");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

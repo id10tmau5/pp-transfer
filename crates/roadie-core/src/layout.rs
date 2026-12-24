@@ -176,7 +176,7 @@ pub fn generate(loc: &Locations, snap: &SystemSnapshot, max_depth: usize, extern
     if !notes.is_empty() {
         out.push("## Left out on purpose".into());
         out.push(String::new());
-        out.extend(notes.iter().map(|n| format!("- {n}")));
+        out.extend(notes.iter().map(|n| format!("- {}", n.text)));
         out.push(String::new());
     }
     out.push("## Preference files".into());

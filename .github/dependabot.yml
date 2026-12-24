@@ -2,7 +2,7 @@
 # File        : dependabot.yml
 # Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 # Description : Monthly update proposals for the pinned GitHub Actions, the
-#               Rust crates and the npm build tools. Nothing merges by itself.
+#               Rust version, the Rust crates and the npm build tools. Nothing merges by itself.
 # Author      : Rocky Cooper (id10tmau5)
 # Version     : 1.0.0
 # Created     : 2026-12-23
@@ -16,6 +16,9 @@ updates:
     schedule: { interval: monthly }
     groups:
       actions: { patterns: ["*"] }
+  - package-ecosystem: rust-toolchain
+    directory: /
+    schedule: { interval: monthly }
   - package-ecosystem: cargo
     directory: /
     schedule: { interval: monthly }

@@ -149,7 +149,7 @@ pub fn snapshot(loc: &Locations, include_hardware_id: bool, include_fonts: bool)
                 std::env::var("COMPUTERNAME").unwrap_or_default(),
                 model,
                 reg_query(r"HKLM\SOFTWARE\Microsoft\Cryptography", "MachineGuid").unwrap_or_default(),
-                reg_query(cv, "ProductName").unwrap_or_else(|| "Windows".into()),
+                windows_name(&reg_query(cv, "ProductName").unwrap_or_else(|| "Windows".into()), &build),
                 reg_query(cv, "DisplayVersion").unwrap_or_default(),
                 if ubr.is_empty() { build } else { format!("{build}.{ubr}") },
             )
@@ -189,6 +189,16 @@ pub fn snapshot(loc: &Locations, include_hardware_id: bool, include_fonts: bool)
     }
 }
 
+/// Windows 11 still calls itself "Windows 10 Pro" where this name is kept.
+/// (Windows Server has high build numbers too, and its own right name.)
+fn windows_name(product: &str, build: &str) -> String {
+    if build.parse::<u32>().is_ok_and(|b| b >= 22_000) {
+        product.replace("Windows 10", "Windows 11")
+    } else {
+        product.to_string()
+    }
+}
+
 // MARK: - Versions --------------------------------------------------------------
 
 /// How far apart two versions are.
@@ -201,6 +211,22 @@ pub enum VersionDifference {
     Minor,
     Major,
     Unknown,
+}
+
+/// Compares two Windows computers by build ("26200.1234"): versions like
+/// "25H2" can't be ordered. Another build number is another release.
+pub fn compare_windows(build_a: &str, build_b: &str) -> (VersionDifference, std::cmp::Ordering) {
+    let split = |b: &str| {
+        let (build, update) = b.trim().split_once('.').unwrap_or((b.trim(), "0"));
+        Some((build.parse::<u64>().ok()?, update.parse::<u64>().ok()?))
+    };
+    match (split(build_a), split(build_b)) {
+        (Some(a), Some(b)) if a == b => (VersionDifference::Same, std::cmp::Ordering::Equal),
+        (Some(a), Some(b)) if a.0 == b.0 => (VersionDifference::Build, a.cmp(&b)),
+        (Some(a), Some(b)) => (VersionDifference::Minor, a.cmp(&b)),
+        _ if !build_a.is_empty() && build_a == build_b => (VersionDifference::Same, std::cmp::Ordering::Equal),
+        _ => (VersionDifference::Unknown, std::cmp::Ordering::Equal),
+    }
 }
 
 /// Compares dotted versions ("7.16.2", "21.3.1") and builds.
@@ -229,7 +255,11 @@ pub fn compare_versions(a: &str, b: &str, build_a: &str, build_b: &str) -> (Vers
         }
     }
     if build_a != build_b && !build_a.is_empty() && !build_b.is_empty() {
-        return (VersionDifference::Build, build_a.cmp(build_b));
+        let order = match (parts(build_a), parts(build_b)) {
+            (Some(a), Some(b)) => a.cmp(&b),
+            _ => build_a.cmp(build_b),
+        };
+        return (VersionDifference::Build, order);
     }
     (VersionDifference::Same, std::cmp::Ordering::Equal)
 }
@@ -245,31 +275,51 @@ pub struct DestinationInfo {
     pub file_system: String,
     /// FAT32 can't hold files of 4 GiB or more.
     pub max_file_bytes: Option<u64>,
+    /// The cloud service this folder belongs to.
     pub cloud_provider: Option<String>,
+    /// That service's own drive: its free space says nothing about the cloud.
+    pub virtual_drive: bool,
+    /// The path to show (without the e-mail address a cloud folder can have).
+    pub shown: String,
     pub writable: bool,
+    /// Not writable because macOS asks first, and the answer was no.
+    pub blocked_by_privacy: bool,
     /// Same value for folders on the same drive.
     pub drive_id: String,
 }
 
-/// Free space and file system type for a folder.
-pub fn destination_info(dir: &Path) -> DestinationInfo {
+/// Free space and file system type for a folder, without writing anything:
+/// for lists of places nobody has chosen yet.
+pub fn place_info(dir: &Path) -> DestinationInfo {
     let (available, fs_name) = volume_facts(dir);
-    let is_fat = fs_name.eq_ignore_ascii_case("msdos")
-        || fs_name.eq_ignore_ascii_case("fat32")
-        || fs_name.eq_ignore_ascii_case("vfat")
-        || fs_name.eq_ignore_ascii_case("fat");
-    let probe = dir.join(format!(".roadie-write-test-{}", util::new_id()));
-    let writable = std::fs::write(&probe, b"x").is_ok();
-    let _ = std::fs::remove_file(&probe);
+    let is_fat = ["msdos", "fat32", "vfat", "fat"].iter().any(|n| fs_name.eq_ignore_ascii_case(n));
+    let cloud = crate::cloud::place_of(dir);
+    let virtual_drive = cloud.as_ref().is_some_and(|c| c.virtual_drive);
     DestinationInfo {
         path: dir.to_string_lossy().into_owned(),
-        available_bytes: available,
+        available_bytes: available.filter(|_| !virtual_drive),
         file_system: fs_name,
-        max_file_bytes: if is_fat { Some((4u64 << 30) - 1) } else { None },
-        cloud_provider: crate::readiness::cloud_provider(dir),
-        writable,
+        max_file_bytes: if is_fat && !virtual_drive { Some((4u64 << 30) - 1) } else { None },
+        cloud_provider: cloud.map(|c| c.name),
+        virtual_drive,
+        shown: crate::cloud::shown(dir),
+        writable: true,
+        blocked_by_privacy: false,
         drive_id: crate::space::drive_id(dir),
     }
+}
+
+/// The same for a folder someone chose, and whether Roadie can write there
+/// (a tiny test file, removed at once).
+pub fn destination_info(dir: &Path) -> DestinationInfo {
+    let probe = dir.join(format!(".roadie-write-test-{}", util::new_id()));
+    let written = std::fs::write(&probe, b"x");
+    let _ = std::fs::remove_file(&probe);
+    let mut info = place_info(dir);
+    info.writable = written.is_ok();
+    // EPERM is macOS' privacy protection; EACCES would be ordinary permissions.
+    info.blocked_by_privacy = cfg!(target_os = "macos") && written.is_err_and(|e| e.raw_os_error() == Some(1));
+    info
 }
 
 /// Where a folder's drive stands, without writing anything: for places
@@ -347,54 +397,28 @@ pub fn volume_facts(dir: &Path) -> (Option<u64>, String) {
     }
 }
 
-/// Folders of cloud storage apps on this computer.
-pub fn cloud_folders(home: &Path) -> Vec<(String, PathBuf)> {
-    let mut out = Vec::new();
-    let cloud_root = home.join("Library/CloudStorage");
-    if let Ok(rd) = std::fs::read_dir(&cloud_root) {
-        for e in rd.flatten() {
-            let n = e.file_name().to_string_lossy().into_owned();
-            if n.starts_with("Dropbox") || n.starts_with("OneDrive") || n.starts_with("GoogleDrive") {
-                out.push((n.split('-').next().unwrap_or(&n).to_string(), e.path()));
-            }
-        }
-    }
-    for name in ["Dropbox", "OneDrive"] {
-        let p = home.join(name);
-        if p.is_dir() {
-            out.push((name.to_string(), p));
-        }
-    }
-    if let Ok(od) = std::env::var("OneDrive") {
-        let p = PathBuf::from(od);
-        if p.is_dir() && !out.iter().any(|(_, q)| q == &p) {
-            out.push(("OneDrive".into(), p));
-        }
-    }
-    out
-}
-
 /// Suggested destinations: cloud folders, removable/other drives, Desktop.
+/// Only looks; nothing is written.
 pub fn discover_destinations(home: &Path) -> Vec<(String, PathBuf)> {
-    let mut out = cloud_folders(home);
+    let cloud = crate::cloud::places(home);
+    let is_cloud = |p: &Path| cloud.iter().any(|c| c.root == p);
+    let mut out: Vec<(String, PathBuf)> = cloud.iter().map(|c| (c.name.clone(), c.root.clone())).collect();
     match Platform::current() {
         Platform::Macos => {
             if let Ok(rd) = std::fs::read_dir("/Volumes") {
                 for e in rd.flatten() {
                     let p = e.path();
-                    if p.read_link().is_err() && p.is_dir() {
+                    if p.read_link().is_err() && p.is_dir() && !is_cloud(&p) {
                         out.push((format!("Drive: {}", e.file_name().to_string_lossy()), p));
                     }
                 }
             }
         }
         Platform::Windows => {
-            let system_drive = std::env::var("SystemDrive").unwrap_or_default().to_ascii_uppercase();
-            for letter in b'D'..=b'Z' {
-                let root = format!("{}:\\", letter as char);
-                if Path::new(&root).is_dir() && !root.to_ascii_uppercase().starts_with(&system_drive) {
-                    out.push((format!("Drive {}:", letter as char), PathBuf::from(root)));
-                }
+            for root in crate::platform::other_drives().into_iter().filter(|r| !is_cloud(r)) {
+                let letter = root.to_string_lossy().chars().take(2).collect::<String>();
+                let label = crate::platform::volume_label(&root).filter(|l| !l.trim().is_empty());
+                out.push((label.map_or(format!("Drive {letter}"), |l| format!("Drive {letter} ({l})")), root));
             }
         }
         Platform::Other => {}
@@ -419,6 +443,18 @@ mod tests {
         assert_eq!(compare_versions("21.3.1", "7.16", "", ""), (VersionDifference::Major, Greater));
         assert_eq!(compare_versions("7.16.2.1", "7.16.2", "", "").0, VersionDifference::Patch);
         assert_eq!(compare_versions("beta", "7", "", "").0, VersionDifference::Unknown);
+        assert_eq!(compare_versions("7", "7", "1000", "999"), (VersionDifference::Build, Greater), "builds are numbers");
+    }
+
+    #[test]
+    fn windows_versions_compare_by_build() {
+        assert_eq!(compare_windows("26200.1", "26200.1").0, VersionDifference::Same);
+        assert_eq!(compare_windows("26200.1000", "26200.999"), (VersionDifference::Build, Greater));
+        assert_eq!(compare_windows("26100.1", "26200.1"), (VersionDifference::Minor, Less));
+        assert_eq!(compare_windows("", "26200.1").0, VersionDifference::Unknown);
+        assert_eq!(windows_name("Windows 10 Pro", "26200"), "Windows 11 Pro");
+        assert_eq!(windows_name("Windows 10 Pro", "19045"), "Windows 10 Pro");
+        assert_eq!(windows_name("Windows Server 2025 Datacenter", "26100"), "Windows Server 2025 Datacenter");
     }
 
     #[test]

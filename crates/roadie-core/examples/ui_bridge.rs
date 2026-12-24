@@ -20,7 +20,7 @@ use roadie_core::model::{AppPaths, ItemKey, Locations, Platform};
 use roadie_core::settings::{Profile, ProfileStore, SystemsStore, ToolSettings};
 use roadie_core::support::{Cancel, Progress};
 use roadie_core::validate::ValidatedArchive;
-use roadie_core::{disclaimer, facts, recovery, repair, restore, scan, system, ui, util};
+use roadie_core::{disclaimer, export, facts, recovery, repair, restore, scan, system, ui, util};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -94,6 +94,13 @@ fn call(s: &mut S, cmd: &str, v: &Value, p: &Progress, c: &Cancel) -> Res<Value>
             let mut n: ToolSettings = a(v, "settings")?;
             n.disclaimer_version = s.e.settings.disclaimer_version;
             n.disclaimer_accepted_at = s.e.settings.disclaimer_accepted_at.clone();
+            n.suppressed_advisories = s.e.settings.suppressed_advisories.clone();
+            reload(s, n)?;
+            Ok(Value::Null)
+        }
+        "show_all_notes" => {
+            let mut n = s.e.settings.clone();
+            n.suppressed_advisories.clear();
             reload(s, n)?;
             Ok(Value::Null)
         }
@@ -130,7 +137,7 @@ fn call(s: &mut S, cmd: &str, v: &Value, p: &Progress, c: &Cancel) -> Res<Value>
         "import_rooms" => j(ui::import_rooms(&s.e)),
         "destination_info" => j(system::destination_info(Path::new(&a::<String>(v, "path")?))),
         "rough_export_estimate" => j(ui::rough_export_estimate(&s.e, a(v, "docsBytes")?, a(v, "supportBytes")?, a(v, "files")?)),
-        "export_preflight" => j(ui::export_preflight(&s.e, a(v, "args")?).map_err(err)?),
+        "export_preflight" => j(ui::export_preflight(&s.e, a(v, "args")?, c).map_err(err)?),
         "export_run" => {
             let (result, made) = ui::export_run(&s.e, a(v, "args")?, p, c).map_err(err)?;
             if let Some(package) = &result.package {
@@ -195,13 +202,28 @@ fn call(s: &mut S, cmd: &str, v: &Value, p: &Progress, c: &Cancel) -> Res<Value>
         }
         "profiles_list" => j(ProfileStore::new(&paths).list()),
         "profile_save" => {
-            let mut x: Profile = a(v, "profile")?;
-            if x.id.is_empty() {
-                x = Profile::new(&x.name, x.export.clone(), x.import.clone(), "t");
-            }
-            ProfileStore::new(&paths).save(&x).map_err(err)?;
-            Ok(Value::Null)
+            let to: Option<PathBuf> = a(v, "backupFolder")?;
+            j(ui::profile_save(&s.e, a(v, "profile")?, to.as_deref()).map_err(err)?)
         }
+        "profile_delete" => j(ProfileStore::new(&paths).delete(&a::<Profile>(v, "profile")?).map_err(err)?),
+        "profile_import" => j(ProfileStore::new(&paths).import_copy(&a::<PathBuf>(v, "path")?).map_err(err)?),
+        "export_discard" => {
+            let package: PathBuf = a(v, "package")?;
+            s.exports.remove(&package);
+            j(export::discard(&s.e, &package).map_err(err)?)
+        }
+        "restore_copy" => {
+            let q: Option<BTreeSet<u64>> = a(v, "seqs")?;
+            let (id, folder): (String, PathBuf) = (a(v, "id")?, a(v, "folder")?);
+            j(recovery::extract(&s.e, &id, q.as_ref(), &folder, a(v, "includeCurrent")?, p, c).map_err(err)?)
+        }
+        "restore_delete" => j(restore::delete(&s.e, &a::<String>(v, "id")?).map_err(err)?),
+        "scan_fonts" => j(ui::scan_fonts(&s.e, p, c).map_err(err)?),
+        "system_update" => j(SystemsStore::new(&paths).update(&a(v, "system")?).map_err(err)?),
+        "fleet_snapshot" => j(ui::fleet_snapshot(&s.e, a(v, "nickname")?, a(v, "folder")?).map_err(err)?),
+        "fleet_compare" => j(ui::fleet_compare(&a::<Vec<PathBuf>>(v, "paths")?).map_err(err)?),
+        "save_text" => j(ui::save_text(&s.e, &a::<PathBuf>(v, "path")?, &a::<String>(v, "text")?).map_err(err)?),
+        "layout_report" => j(ui::layout_report(&s.e, p, c)),
         "systems_list" => j(SystemsStore::new(&paths).list()),
         "reveal" => Ok(Value::Null),
         _ => Err(format!("Command {cmd} not found")),

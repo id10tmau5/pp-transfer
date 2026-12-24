@@ -60,9 +60,14 @@ pub enum FileState {
 #[serde(rename_all = "camelCase")]
 pub struct PlannedFile {
     pub payload_path: String,
+    // Only the path and the state go to the window (there can be many).
+    #[serde(skip)]
     pub source: PathBuf,
+    #[serde(skip)]
     pub destination: PathBuf,
+    #[serde(skip)]
     pub size: u64,
+    #[serde(skip)]
     pub sha256: String,
     pub state: FileState,
 }
@@ -208,7 +213,7 @@ pub struct ImportPlan {
     pub thumbnails_left_out: u64,
     /// Incoming Windows preference files this computer keeps its own copy of.
     pub kept_private: Vec<String>,
-    /// Items set to Clear & replace that would have written nothing: left
+    /// Items set to Clear out and replace that would have written nothing: left
     /// alone, so what's here isn't emptied.
     pub clear_refused: Vec<String>,
     /// Outside files that have nowhere to go: the chosen drive, share or
@@ -284,23 +289,53 @@ const PROTECTED_PLACE: &str = "would land inside ProPresenter's or Roadie's own 
 struct PlaceCheck {
     own: Vec<PathBuf>,
     support: PathBuf,
-    seen: HashMap<(Root, PathBuf), Option<String>>,
+    /// Settings folders of this user ("same place" never goes there), and
+    /// folders whose contents the system starts by itself (nothing does).
+    private: Vec<PathBuf>,
+    startup: Vec<PathBuf>,
+    /// Exceptions Roadie places files in itself: fonts and ProPresenter's.
+    fine: Vec<PathBuf>,
+    seen: HashMap<(Root, bool, PathBuf), Option<String>>,
 }
 
 impl PlaceCheck {
     fn new(engine: &Engine) -> Self {
         let mut own: Vec<PathBuf> = engine.locations.protected().iter().map(|p| paths::real_path(p)).collect();
         own.push(paths::real_path(&engine.paths.root));
-        PlaceCheck { own, support: paths::real_path(&engine.locations.support), seen: HashMap::new() }
+        let home = paths::real_path(&engine.locations.home);
+        let real = |p: PathBuf| paths::real_path(&p);
+        let mut private = vec![home.join("Library"), home.join("AppData")];
+        private.extend(crate::platform::settings_folders().into_iter().map(real));
+        let fine = [
+            crate::platform::user_font_dir(&engine.locations.home),
+            engine.locations.support.parent().unwrap_or(&home).join("RenewedVision"),
+        ];
+        PlaceCheck {
+            own,
+            support: paths::real_path(&engine.locations.support),
+            private,
+            startup: crate::platform::startup_folders(&home).into_iter().map(real).collect(),
+            fine: fine.into_iter().map(real).collect(),
+            seen: HashMap::new(),
+        }
     }
 
     /// Why nothing may be written at `dest`, if so.
-    fn problem(&mut self, engine: &Engine, root: Root, dest: &Path) -> Option<String> {
+    /// `same_place`: an outside file going back to where it was, rather than
+    /// into a folder someone chose.
+    fn problem(&mut self, engine: &Engine, root: Root, same_place: bool, dest: &Path) -> Option<String> {
         let parent = dest.parent().unwrap_or(dest).to_path_buf();
-        let folder = self.seen.entry((root, parent.clone())).or_insert_with(|| {
+        let folder = self.seen.entry((root, same_place, parent.clone())).or_insert_with(|| {
             let real = paths::real_path(&parent);
             if root == Root::External {
-                return self.own.iter().any(|p| paths::is_inside(&real, p)).then(|| PROTECTED_PLACE.to_string());
+                let within = |list: &[PathBuf]| list.iter().any(|p| paths::is_inside(&real, p));
+                if within(&self.startup) {
+                    return Some("would land where the system starts things by itself".into());
+                }
+                if same_place && within(&self.private) && !within(&self.fine) {
+                    return Some("would land among this computer's settings. Choose a folder instead".into());
+                }
+                return within(&self.own).then(|| PROTECTED_PLACE.to_string());
             }
             let base = engine.locations.root_dir(root)?;
             if scan::is_cloud_workspace(&parent) || in_cloud_workspace(&parent, base) {
@@ -358,6 +393,47 @@ fn file_state(dest: &Path, size: u64, hash: &str, stop: &Path, progress: &Progre
     }
 }
 
+/// A database and its side files only work together, so choosing any of them
+/// means all of them. Returns the choices with each such file replaced by
+/// its database, the archive's side files for each database, and the option
+/// that was picked for it.
+#[allow(clippy::type_complexity)]
+fn whole_databases(
+    archive: &ValidatedArchive,
+    selection: &[ItemKey],
+    policies: &HashMap<String, ConflictPolicy>,
+) -> (Vec<ItemKey>, BTreeMap<ItemKey, Vec<ItemKey>>, HashMap<String, ConflictPolicy>) {
+    let has = |k: &str| archive.checksums.contains_key(&format!("{}/{k}", crate::archive::PAYLOAD));
+    let mut policies = policies.clone();
+    let mut sides: BTreeMap<ItemKey, Vec<ItemKey>> = BTreeMap::new();
+    let mut keys = Vec::new();
+    for key in selection {
+        let text = key.to_string();
+        let main = database_of(&text).filter(|m| has(m)).map(str::to_string).unwrap_or_else(|| text.clone());
+        let beside: Vec<ItemKey> = if has(&main) {
+            restore::DATABASE_SIDES
+                .iter()
+                .map(|s| format!("{main}{s}"))
+                .filter(|k| has(k))
+                .filter_map(|k| ItemKey::parse(&k).ok())
+                .collect()
+        } else {
+            vec![]
+        };
+        match ItemKey::parse(&main) {
+            Ok(m) if !beside.is_empty() => {
+                if let Some(p) = policies.get(&text).copied() {
+                    policies.entry(main).or_insert(p);
+                }
+                sides.insert(m.clone(), beside);
+                keys.push(m);
+            }
+            _ => keys.push(key.clone()),
+        }
+    }
+    (keys, sides, policies)
+}
+
 /// Compares the chosen archive items with this computer. Read-only.
 pub fn plan(
     engine: &Engine,
@@ -367,6 +443,8 @@ pub fn plan(
     progress: &Progress,
     cancel: &Cancel,
 ) -> Result<ImportPlan> {
+    let (selection, sides, policies) = whole_databases(archive, selection, &o.policies);
+    let selection = &selection[..];
     let keys = ItemKey::normalize(selection);
     if keys.is_empty() {
         return Err(RoadieError::NothingSelected);
@@ -389,7 +467,14 @@ pub fn plan(
     let (mut unplaced, mut in_the_way, mut library_incomplete) = (Vec::new(), Vec::new(), Vec::new());
     let mut place = PlaceCheck::new(engine);
     let mut groups = Vec::new();
-    let incoming_files: Vec<Vec<(String, String)>> = keys.iter().map(|k| archive.files_under(k)).collect();
+    let incoming_files: Vec<Vec<(String, String)>> = keys
+        .iter()
+        .map(|k| {
+            let mut files = archive.files_under(k);
+            files.extend(sides.get(k).into_iter().flatten().flat_map(|side| archive.files_under(side)));
+            files
+        })
+        .collect();
     let total: usize = incoming_files.iter().map(Vec::len).sum();
     let total_bytes: u64 =
         incoming_files.iter().flatten().map(|(p, _)| std::fs::metadata(archive.payload_file(p)).map(|m| m.len()).unwrap_or(0)).sum();
@@ -412,7 +497,7 @@ pub fn plan(
         }
         let library = scan::is_library_key(key);
         scan::check_library_choice(key, &archive.payload_file(&key.to_string()))?;
-        let mut policy = o.policies.get(&key.to_string()).copied().unwrap_or(o.default_policy);
+        let mut policy = policies.get(&key.to_string()).copied().unwrap_or(o.default_policy);
         if key.root == Root::Prefs && Platform::current() != Platform::Macos {
             return Err(RoadieError::Unsupported("Preferences can only be imported on a Mac.".into()));
         }
@@ -462,7 +547,7 @@ pub fn plan(
                     "{key} is a ProPresenter Cloud workspace on this computer, which Roadie never changes"
                 )));
             }
-            if let Some(why) = place.problem(engine, key.root, &base) {
+            if let Some(why) = place.problem(engine, key.root, false, &base) {
                 return Err(RoadieError::UnsafePath(format!("{key} {why}")));
             }
         }
@@ -496,14 +581,22 @@ pub fn plan(
             }
             let file_key = ItemKey::parse(&path)?;
             let dest = match placement {
-                Some(p) => mapper.destination(&file_key, p)?,
+                // One file with nowhere to go doesn't stop the rest.
+                Some(p) => match mapper.destination(&file_key, p) {
+                    Ok(d) => d,
+                    Err(e @ (RoadieError::Unsupported(_) | RoadieError::UnsafePath(_) | RoadieError::InvalidPath(_))) => {
+                        skipped_names.push((path, e.to_string()));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                },
                 None => engine.locations.safe_path_for(&file_key, &names)?,
             };
             if file_kind(&dest) == FileKind::Dir {
                 in_the_way.push(path);
                 continue;
             }
-            if let Some(why) = place.problem(engine, key.root, &dest) {
+            if let Some(why) = place.problem(engine, key.root, placement == Some(ExternalPlacement::SameLocation), &dest) {
                 if key.root == Root::External {
                     skipped_names.push((path, why));
                     continue;
@@ -518,22 +611,63 @@ pub fn plan(
             planned.push(PlannedFile { payload_path: path, source, destination: dest, size, sha256: hash, state });
         }
         // SQLite keeps recent changes in side files next to the database.
-        // One computer's side file must never meet the other's database.
-        let mut stale = Vec::new();
-        let here: Vec<(PathBuf, FileState)> = planned.iter().map(|f: &PlannedFile| (f.destination.clone(), f.state)).collect();
-        if policy == ConflictPolicy::KeepExisting {
-            for f in planned.iter_mut().filter(|f| f.state == FileState::New) {
-                let name = f.destination.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                if database_of(&name).is_some_and(|b| file_kind(&f.destination.with_file_name(b)) == FileKind::File) {
-                    f.state = FileState::Changed; // stays out with its database
+        // One computer's side file must never meet the other's database, so
+        // a database and its side files are kept or replaced as one. That
+        // includes a side file left behind with no database: SQLite would
+        // replay it into the new one.
+        let mut stale: Vec<PathBuf> = Vec::new();
+        let mut sets: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
+        for (i, f) in planned.iter().enumerate() {
+            sets.entry(restore::database_main(&f.destination)).or_default().push(i);
+        }
+        let mut orphans = BTreeSet::new();
+        for (main, members) in sets {
+            let left: Vec<PathBuf> =
+                restore::database_sides(&main).into_iter().filter(|p| !incoming.contains(&paths::name_key(&p.to_string_lossy()))).collect();
+            let brings_main = members.iter().any(|i| planned[*i].destination == main);
+            let main_here = file_kind(&main) == FileKind::File;
+            if !brings_main {
+                // The archive has a side file without its database.
+                if main_here && !library {
+                    orphans.extend(members);
                 }
+                continue;
+            }
+            if members.len() == 1 && left.is_empty() {
+                continue;
+            }
+            let states: Vec<FileState> = members.iter().map(|i| planned[*i].state).collect();
+            if policy == ConflictPolicy::KeepExisting {
+                for i in members {
+                    if main_here {
+                        planned[i].state = FileState::Changed; // stays out with its database
+                    } else if planned[i].state == FileState::Changed || planned[i].state == FileState::Identical {
+                        stale.push(planned[i].destination.clone());
+                        planned[i].state = FileState::New;
+                    }
+                }
+                if !main_here {
+                    stale.extend(left);
+                }
+            } else if !left.is_empty() || states.iter().any(|s| *s != FileState::Identical) {
+                for i in members {
+                    if planned[i].state == FileState::Identical {
+                        planned[i].state = FileState::Changed;
+                    }
+                }
+                stale.extend(left);
             }
         }
-        // That includes one left behind with no database: SQLite would replay
-        // it into the new one. With "keep", only new files' leftovers go.
-        let taken = |state: FileState| state != FileState::Blocked && (policy != ConflictPolicy::KeepExisting || state == FileState::New);
-        for (dest, _) in here.iter().filter(|(_, s)| taken(*s)) {
-            stale.extend(restore::database_sides(dest).into_iter().filter(|p| !incoming.contains(&paths::name_key(&p.to_string_lossy()))));
+        if !orphans.is_empty() {
+            let mut i = 0;
+            planned.retain(|f| {
+                let out = orphans.contains(&i);
+                i += 1;
+                if out {
+                    skipped_names.push((f.payload_path.clone(), "belongs to a database that isn't in the archive".into()));
+                }
+                !out
+            });
         }
         let mut existing_only = Vec::new();
         let mut existing_only_bytes = 0;
@@ -667,7 +801,7 @@ pub fn estimate(
         &archive.package,
         &refs,
         files,
-        cross,
+        speed::Originals { bytes: displaced, other_drive: cross },
         &rp_store,
         extra_backup.filter(|_| displaced > 0).map(|b| (b, displaced)),
         engine.settings.engine.verify_after_write,
@@ -820,7 +954,8 @@ fn run_inner(engine: &Engine, req: &ImportRequest, log: &RunLog, progress: &Prog
     match applied {
         Ok(()) => {
             if let Some(f) = plan.groups.iter().flat_map(|g| g.files_to_write()).next() {
-                speed::learn_import(&engine.paths, &req.archive.package, &f.destination, &progress.stats());
+                let files = plan.write_count() as u64;
+                speed::learn_import(&engine.paths, &req.archive.package, &f.destination, &progress.stats(), files, counts.1 == 0);
             }
             progress.begin(Phase::Finalizing, 0, 0);
             log.info(&format!("Imported {} file(s); {} original(s) kept in restore point {}", counts.0, counts.1, rp.info.id));
@@ -892,31 +1027,58 @@ fn apply(
     let mut new_fonts: Vec<PathBuf> = Vec::new();
     {
         let mut w = ChangeWriter::new(&mut *rp, log, Some(progress));
-        progress.begin(Phase::Applying, plan.write_count() as u64, plan.write_bytes());
+        // Originals are read once more while they're saved.
+        let saved: u64 = plan.groups.iter().map(|g| g.displaced_bytes()).sum();
+        progress.begin(Phase::Applying, plan.write_count() as u64, plan.write_bytes() + saved);
         for g in plan.groups.iter().filter(|g| g.effective() != ConflictPolicy::Skip) {
             let policy = g.effective();
             w.unit = g.library.then(|| "library".to_string());
-            // Databases with side files go first, together with those files: at
-            // no moment is one computer's side file next to the other's database.
-            let writing = g.files_to_write();
-            let incoming: std::collections::HashSet<&Path> = g.files.iter().map(|f| f.destination.as_path()).collect();
-            let in_a_set = |f: &&&PlannedFile| {
-                let name = f.destination.file_name().unwrap_or_default().to_string_lossy();
-                database_of(&name).is_some_and(|db| incoming.contains(f.destination.with_file_name(db).as_path()))
-                    || restore::DATABASE_SIDES.iter().any(|s| incoming.contains(restore::with_suffix(&f.destination, s).as_path()))
-            };
-            let sets = writing.iter().filter(in_a_set).filter(|_| policy != ConflictPolicy::KeepExisting).map(|f| &f.destination);
-            for p in g.stale.iter().chain(sets).filter(|p| file_kind(p) == FileKind::File) {
-                w.displace(p, Op::Removed, cancel)?;
-                counts.1 += 1;
+            // The library appeared since planning: "keep" means it stays.
+            if g.library && policy == ConflictPolicy::KeepExisting && !scan::walk(&g.destination).files.is_empty() {
+                log.warn(&format!("{} appeared on this computer after comparing, so it's kept and the archive's isn't used", g.key));
+                summary.push(format!("{}: this computer got its own workspace library in the meantime, so it was kept.", g.key));
+                counts.2 += g.files.len();
+                continue;
             }
             // Only ProPresenter's own item folders can ever be cleared.
             if policy == ConflictPolicy::ClearAndReplace && matches!(g.key.root, Root::Docs | Root::Support) {
                 counts.1 += w.clear_folder(&g.destination, cancel)?;
             }
+            // Databases go first, each together with its side files, and with
+            // the side files that are here now (not just when planning).
+            let mut sets: BTreeMap<PathBuf, Vec<&PlannedFile>> = BTreeMap::new();
+            for f in g.files.iter().filter(|_| g.key.root != Root::Prefs) {
+                sets.entry(restore::database_main(&f.destination)).or_default().push(f);
+            }
+            sets.retain(|main, m| m.iter().any(|f| f.destination == *main) && (m.len() > 1 || !restore::database_sides(main).is_empty()));
+            for (main, members) in &sets {
+                cancel.check()?;
+                let acts = policy != ConflictPolicy::Replace
+                    || members.iter().any(|f| f.state != FileState::Identical)
+                    || !restore::database_sides(main).is_empty() && g.stale.iter().any(|p| restore::database_main(p) == *main);
+                if !acts || policy == ConflictPolicy::KeepExisting && file_kind(main) != FileKind::Missing {
+                    counts.2 += members.len();
+                    continue;
+                }
+                let incoming: Vec<restore::Incoming> = members
+                    .iter()
+                    .map(|f| restore::Incoming { source: &f.source, destination: &f.destination, sha: &f.sha256, take: false })
+                    .collect();
+                let done = w.replace_set(main, &incoming, &BTreeSet::new(), progress, cancel)?;
+                counts.0 += done.written;
+                counts.1 += done.displaced;
+                for f in members.iter().filter(|_| done.written > 0) {
+                    labels.insert(f.destination.clone(), f.payload_path.clone());
+                    placed.push((f.destination.clone(), f.sha256.clone()));
+                    progress.advance(1, &f.payload_path);
+                }
+            }
             let is_fonts = g.key.path == "fonts" || g.key.path.starts_with("fonts/");
             for f in g.files_to_write() {
                 cancel.check()?;
+                if sets.contains_key(&restore::database_main(&f.destination)) {
+                    continue; // done above
+                }
                 if g.key.root == Root::Prefs {
                     let domain = g.key.name().trim_end_matches(".plist").to_string();
                     w.apply_preferences(&domain, &f.source)?;
@@ -937,7 +1099,7 @@ fn apply(
                         return Err(RoadieError::UnsafePath(f.destination.display().to_string()));
                     }
                     let same_size = std::fs::metadata(&f.destination).is_ok_and(|m| m.len() == f.size);
-                    let sha = if same_size { Some(support::sha256_file(&f.destination, cancel)?) } else { None };
+                    let sha = if same_size { Some(w.checksum(&f.destination, cancel)?) } else { None };
                     if sha.as_deref() == Some(f.sha256.as_str()) {
                         continue; // became identical since planning
                     }
@@ -1021,7 +1183,8 @@ pub fn moved_paths(plan: &ImportPlan, refs: &[ExternalReference]) -> Vec<(String
                     None
                 };
                 if let Some(old) = old {
-                    if Path::new(&old) != f.destination {
+                    // (The user's own folder can be a link to where it went.)
+                    if Path::new(&old) != f.destination && paths::real_path(Path::new(&old)) != f.destination {
                         out.push((old, f.destination.clone()));
                     }
                     break;
@@ -1064,6 +1227,7 @@ fn relink_moved_files(
     }
     progress.begin(Phase::Relinking, targets.len() as u64, 0);
     let work = engine.paths.work().join(format!("relink-{}", util::new_id()));
+    let lock = crate::unfinished::hold(&work)?;
     std::fs::create_dir_all(&work).map_err(RoadieError::from)?;
     let result = (|| -> Result<()> {
         for path in &targets {
@@ -1098,7 +1262,7 @@ fn relink_moved_files(
         }
         Ok(())
     })();
-    let _ = std::fs::remove_dir_all(&work);
+    crate::unfinished::release(&work, Some(lock));
     result?;
     progress.finish_phase();
     Ok((s, placed))
@@ -1196,7 +1360,8 @@ fn make_extra_backup(
         notes: Some("Files on this computer that an import was about to replace.".into()),
         external: None,
         extras: None,
-        replace: None,
+        purpose: None,
+        repaired_from: None,
     };
     let (path, _) = export::write_package(engine, &files, &items, &[], &opts, log, progress, cancel)?;
     // A backup nobody can open is worse than none: open it once, before
@@ -1232,12 +1397,8 @@ pub fn review_advisories(
     v.extend(advisories::show_extras(m, here));
     v.extend(advisories::source(m, local, known));
     v.extend(advisories::program_files(&archive.program_files));
-    let names: Vec<(String, &'static str)> = plan
-        .skipped_names
-        .iter()
-        .map(|(p, _)| (p.clone(), p.split('/').find_map(paths::windows_name_problem).unwrap_or(PROTECTED_PLACE)))
-        .collect();
-    v.extend(advisories::windows_names_on_import(&names));
+    let names: Vec<(String, String)> = plan.skipped_names.iter().map(|(p, why)| (p.clone(), why.clone())).collect();
+    v.extend(advisories::names_on_import(&names));
     let mut left_out = |id: &str, title: &str, why: &str, what: &[String]| {
         if !what.is_empty() {
             let detail = format!("{why}: {}", crate::error::short_list(what));

@@ -119,7 +119,8 @@ export const app = {
     });
     const view = this.view();
     view.textContent = "";
-    view.scrollTop = 0;
+    scroller(view).scrollTop = 0;
+    document.title = "Roadie for ProPresenter";
     const r = renderers.get(route);
     if (r) await r(view);
     if (!here()) return;
@@ -128,3 +129,18 @@ export const app = {
     view.focus();
   },
 };
+
+/** "content", "setup" or "preferences": what kind of part this is. */
+export function tierOf(cat: string): string {
+  return app.i.categories.find((c) => c.id === cat)?.tier ?? "content";
+}
+
+/** Does a list of categories name one of this kind? */
+export function namesTier(cats: string[], tier: string): boolean {
+  return cats.some((c) => tierOf(c) === tier);
+}
+
+/** What scrolls: the screen, or in a narrow window the whole page. */
+export function scroller(view: HTMLElement): Element {
+  return getComputedStyle(view).overflowY === "auto" ? view : document.scrollingElement ?? view;
+}

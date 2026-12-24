@@ -19,7 +19,7 @@ edition = "2021"
 license = "MIT"
 authors = ["Rocky Cooper (id10tmau5)"]
 repository = "https://github.com/id10tmau5/roadie-pp"
-rust-version = "1.89"
+rust-version = "1.97"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
