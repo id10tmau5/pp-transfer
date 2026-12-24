@@ -382,15 +382,6 @@ pub fn estimate_verify(store: &SpeedStore, archive: &Path, bytes: u64, files: u6
     finish(vec![step(Phase::Validating, secs)], s.basis, vec![])
 }
 
-/// Minutes a person usually spends making choices, by mode.
-pub fn choice_minutes(mode: crate::settings::TransferMode) -> (f64, f64) {
-    match mode {
-        crate::settings::TransferMode::Everything => (1.0, 2.0),
-        crate::settings::TransferMode::Basic => (2.0, 4.0),
-        crate::settings::TransferMode::Advanced => (5.0, 15.0),
-    }
-}
-
 // MARK: - Learning ---------------------------------------------------------------
 
 /// After an export: copy speed is limited by the slower of source and

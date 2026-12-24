@@ -1,0 +1,39 @@
+<!doctype html>
+<!--
+  File        : THIRD-PARTY-LICENSES.html (made from about.hbs by cargo-about)
+  Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
+  Description : Licenses of the open-source libraries built into Roadie.
+  Author      : Rocky Cooper (id10tmau5)
+  Version     : 1.0.0
+  Created     : 2026-12-23
+  License     : MIT
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Roadie for ProPresenter: third-party licenses</title>
+    <style>
+      body { font: 16px/1.5 system-ui, sans-serif; max-width: 60rem; margin: 2rem auto; padding: 0 1rem; }
+      pre { white-space: pre-wrap; background: #f4f6f7; color: #111; padding: 1rem; border-radius: 8px; font-size: .85rem; }
+    </style>
+  </head>
+  <body>
+    <h1>Third-party licenses</h1>
+    <p>Roadie for ProPresenter is built with these open-source libraries. Thank you to everyone who works on them.</p>
+    <ul>
+      {{#each overview}}
+      <li><a href="#{{id}}">{{name}}</a> ({{count}})</li>
+      {{/each}}
+    </ul>
+    {{#each licenses}}
+    <h2 id="{{id}}">{{name}}</h2>
+    <p>Used by:</p>
+    <ul>
+      {{#each used_by}}
+      <li><a href="{{#if crate.repository}}{{crate.repository}}{{else}}https://crates.io/crates/{{crate.name}}{{/if}}">{{crate.name}} {{crate.version}}</a></li>
+      {{/each}}
+    </ul>
+    <pre>{{text}}</pre>
+    {{/each}}
+  </body>
+</html>

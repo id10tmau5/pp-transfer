@@ -30,6 +30,8 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 flate2 = "1"
 skrifa = "0.50"
 dirs = "6"
+ctrlc = { version = "3", features = ["termination"] }
+unicode-normalization = "0.1"
 
 [profile.release]
 lto = true

@@ -6,6 +6,9 @@
 //               paths, separators or control characters, no links anywhere
 //               on the way to a destination, and Windows' extra rules
 //               (reserved names, forbidden characters) are reported.
+//               Folders are compared by where they really are (links, "..",
+//               Windows short names resolved), and accented names match
+//               however they were typed (composed or decomposed Unicode).
 // Author      : Rocky Cooper (id10tmau5)
 // Version     : 1.0.0
 // Created     : 2026-12-21
@@ -15,6 +18,7 @@
 use crate::error::{Result, RoadieError};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use unicode_normalization::UnicodeNormalization;
 
 /// Longest name (bytes) and deepest path accepted from an archive.
 pub const MAX_COMPONENT_BYTES: usize = 255;
@@ -100,6 +104,23 @@ pub fn windows_name_problem(name: &str) -> Option<&'static str> {
     None
 }
 
+/// One standard spelling for a name. "é" can be stored as one character or
+/// as "e" plus an accent; Macs, Windows PCs and USB sticks differ, so names
+/// are compared in this form.
+pub fn nfc(s: &str) -> String {
+    if s.is_ascii() {
+        s.to_string()
+    } else {
+        s.nfc().collect()
+    }
+}
+
+/// The name in `dir` that is `name` spelled with the other Unicode form.
+fn equivalent_name(dir: &Path, name: &str) -> Option<String> {
+    let want = nfc(name);
+    fs::read_dir(dir).ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).find(|n| !n.is_ascii() && nfc(n) == want)
+}
+
 /// `base` joined with `relative`, refusing any link (symlink, junction)
 /// on the way. Parts that don't exist yet are fine; they'll be created.
 pub fn safe_destination(base: &Path, relative: &str) -> Result<PathBuf> {
@@ -117,7 +138,15 @@ pub fn safe_destination(base: &Path, relative: &str) -> Result<PathBuf> {
         if !plain {
             return Err(RoadieError::UnsafePath(format!("{} ({part:?} isn't a plain name here)", base.display())));
         }
+        let parent = current.clone();
         current.push(&part);
+        // Already here under the other Unicode spelling: use that file or
+        // folder rather than adding a lookalike beside it.
+        if !part.is_ascii() && file_kind(&current) == FileKind::Missing {
+            if let Some(n) = equivalent_name(&parent, &part) {
+                current = parent.join(n);
+            }
+        }
         match file_kind(&current) {
             FileKind::Link | FileKind::Other => return Err(RoadieError::UnsafePath(current.display().to_string())),
             _ => {}
@@ -146,6 +175,38 @@ pub fn is_inside(child: &Path, parent: &Path) -> bool {
     let c = norm(child);
     let p = norm(parent);
     c.len() >= p.len() && c[..p.len()] == p[..]
+}
+
+/// Where a path really is: its nearest existing folder with links, "..",
+/// and Windows short names resolved, plus whatever doesn't exist yet.
+pub fn real_path(path: &Path) -> PathBuf {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut skip = 0;
+    let mut p = path.to_path_buf();
+    loop {
+        let here = if p.as_os_str().is_empty() { Path::new(".") } else { p.as_path() };
+        if let Ok(mut real) = here.canonicalize() {
+            for t in tail.iter().rev() {
+                real.push(t);
+            }
+            return real;
+        }
+        match p.components().next_back() {
+            Some(Component::ParentDir) => skip += 1,
+            Some(Component::Normal(n)) if skip == 0 => tail.push(n.to_os_string()),
+            Some(Component::Normal(_)) => skip -= 1,
+            _ => {}
+        }
+        if !p.pop() {
+            return path.to_path_buf();
+        }
+    }
+}
+
+/// Like `is_inside`, but also compares where both really are, so ".",
+/// "..", links and short names can't hide it.
+pub fn is_really_inside(child: &Path, parent: &Path) -> bool {
+    is_inside(child, parent) || is_inside(&real_path(child), &real_path(parent))
 }
 
 /// "a/b" (forward slashes) for `path` under `base`, if it is inside.
@@ -179,6 +240,29 @@ mod tests {
             assert!(safe_destination(&base, "docs/D:Users/evil.txt").is_err(), "a drive prefix can't escape");
             assert!(safe_destination(&base, "C:").is_err());
         }
+    }
+
+    #[test]
+    fn real_locations_see_through_dots() {
+        let dir = std::env::temp_dir().join(format!("roadie-real-{}", crate::util::new_id()));
+        fs::create_dir_all(dir.join("show/Media")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+        assert!(!is_inside(&dir.join("out/../show/Media"), &dir.join("show")), "the plain comparison can't tell");
+        assert!(is_really_inside(&dir.join("out/../show/Media"), &dir.join("show")));
+        assert!(is_really_inside(&dir.join("show/new/deeper"), &dir.join("show")), "folders that don't exist yet count too");
+        assert!(!is_really_inside(&dir.join("out"), &dir.join("show")));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn accented_names_match_either_spelling() {
+        let dir = std::env::temp_dir().join(format!("roadie-nfc-{}", crate::util::new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Cafe\u{301}.pro"), b"x").unwrap();
+        let found = safe_destination(&dir, "Caf\u{e9}.pro").unwrap();
+        assert_eq!(file_kind(&found), FileKind::File, "the existing file is used, not a lookalike");
+        assert_eq!(nfc("Cafe\u{301}"), "Caf\u{e9}");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

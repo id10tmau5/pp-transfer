@@ -60,6 +60,44 @@ export function bytes(n: number | null | undefined): string {
   return `${v.toFixed(1)} ${units[i]}`;
 }
 
+/** What an element is called on screen, to find it again after a redraw. */
+function nameOf(el: Element): string {
+  const label = el.getAttribute("aria-label") ?? el.closest("label")?.textContent ?? el.getAttribute("placeholder") ?? el.textContent ?? "";
+  return `${el.tagName}|${el.getAttribute("type") ?? ""}|${label}`;
+}
+
+const FOCUSABLE = "button, input, select, textarea, summary";
+let wanted: { name: string; nth: number } | null = null;
+
+/** Redraws a screen without losing the keyboard's place or the scroll
+ * position. If the element is briefly gone (a progress panel), the next
+ * redraw tries again. */
+export function redrawInPlace(view: HTMLElement, render: () => void): void {
+  const at = document.activeElement;
+  if (at && at !== view && view.contains(at)) {
+    const name = nameOf(at);
+    wanted = { name, nth: [...view.querySelectorAll(FOCUSABLE)].filter((e) => nameOf(e) === name).indexOf(at) };
+  }
+  const scroll = view.scrollTop;
+  render();
+  view.scrollTop = scroll;
+  const w = wanted;
+  const again = w && ([...view.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((e) => nameOf(e) === w.name)[w.nth] ?? null);
+  if (again) {
+    wanted = null;
+    again.focus({ preventScroll: true });
+  } else if (w) {
+    view.focus({ preventScroll: true });
+  }
+}
+
+/** A new step: start at the top, with the keyboard at the start too. */
+export function startAtTop(view: HTMLElement): void {
+  wanted = null;
+  view.scrollTop = 0;
+  view.focus({ preventScroll: true });
+}
+
 export function plural(n: number, one: string, many = `${one}s`): string {
   return `${n} ${n === 1 ? one : many}`;
 }
@@ -83,12 +121,18 @@ export interface Choice {
   experimental?: boolean;
 }
 
+/** The card around one question, named after it for screen readers. */
+function questionBox(title: string, help: string | null): HTMLElement {
+  const id = `q-${Math.random().toString(36).slice(2)}`;
+  const box = h("fieldset", { class: "question", "aria-labelledby": id, "aria-describedby": help ? `${id}-help` : null }, h("h3", { id }, title));
+  if (help) box.append(h("p", { class: "help", id: `${id}-help` }, help));
+  return box;
+}
+
 /** One question with radio choices. The "safe" choice is labeled. */
 export function radioQuestion(title: string, help: string | null, choices: Choice[], selected: string | null, onPick: (id: string) => void): HTMLElement {
-  const name = `q-${Math.random().toString(36).slice(2)}`;
-  const box = h("fieldset", { class: "question" });
-  box.append(h("h3", {}, title));
-  if (help) box.append(h("p", { class: "help" }, help));
+  const name = `r-${Math.random().toString(36).slice(2)}`;
+  const box = questionBox(title, help);
   for (const c of choices) {
     const input = h("input", { type: "radio", name, checked: c.id === selected });
     const row = h("label", { class: `choice${c.id === selected ? " selected" : ""}` }, input,
@@ -102,9 +146,7 @@ export function radioQuestion(title: string, help: string | null, choices: Choic
 
 /** One question with checkboxes. */
 export function checkQuestion(title: string, help: string | null, choices: Choice[], selected: Set<string>, onToggle: (id: string, on: boolean) => void): HTMLElement {
-  const box = h("fieldset", { class: "question" });
-  box.append(h("h3", {}, title));
-  if (help) box.append(h("p", { class: "help" }, help));
+  const box = questionBox(title, help);
   for (const c of choices) {
     const on = selected.has(c.id);
     const input = h("input", { type: "checkbox", checked: on });

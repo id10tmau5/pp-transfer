@@ -179,7 +179,7 @@ impl ItemCategory {
             Preferences => "ProPresenter preferences",
             Workspace => "Workspace library (ProPresenter 22 and later)",
             Presets => "Effect & transition presets",
-            Thumbnails => "Thumbnail previews (ProPresenter rebuilds these)",
+            Thumbnails => "Thumbnail previews (optional)",
             External => "Files outside ProPresenter's folders",
             Other => "Other ProPresenter files",
         }
@@ -234,7 +234,7 @@ impl ItemCategory {
             Preferences => "ProPresenter's app settings for this computer. Passwords and this computer's identity are never included.",
             Workspace => "ProPresenter 22's library database: presentations, playlists, media and themes, plus the list of workspaces. Cloud workspaces are never included.",
             Presets => "Saved effect and transition presets.",
-            Thumbnails => "Preview images ProPresenter makes from your slides and media. Safe to leave out: ProPresenter makes them again.",
+            Thumbnails => "Preview images ProPresenter makes from your slides and media. Usually fine to leave out: ProPresenter can normally make them again.",
             External => {
                 "Media and other files your show uses that live outside ProPresenter's folders (Dropbox, Desktop, Downloads, other drives)."
             }

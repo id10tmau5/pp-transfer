@@ -4,8 +4,8 @@
     "module": "ES2022",
     "moduleResolution": "bundler",
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
-    "rootDir": "src",
-    "outDir": "js",
+    "rootDir": ".",
+    "outDir": "../ui/js",
     "strict": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
@@ -14,5 +14,5 @@
     "removeComments": false,
     "sourceMap": false
   },
-  "include": ["src/**/*.ts"]
+  "include": ["*.ts"]
 }

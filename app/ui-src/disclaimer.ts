@@ -24,10 +24,6 @@ export async function loadDisclaimer(): Promise<DisclaimerText> {
   return text;
 }
 
-export function disclaimerText(): DisclaimerText | null {
-  return text;
-}
-
 /** The paragraphs, with "the MIT License" as a link to the license itself. */
 function body(t: DisclaimerText): HTMLElement[] {
   return t.paragraphs.map((p) => {
@@ -48,7 +44,7 @@ export function showLicense(): void {
   const box = h("div", { class: "modal disclaimer", role: "dialog", "aria-modal": "true", "aria-labelledby": "lv-title" },
     h("h2", { id: "lv-title" }, "MIT License"),
     // Re-flow the file's hard-wrapped lines so it reads well at any width.
-    h("pre", { class: "license-text" }, t.licenseText.replace(/([^\n])\n(?!\n)/g, "$1 ")),
+    h("pre", { class: "license-text" }, t.licenseText.replace(/\r/g, "").replace(/([^\n])\n(?!\n)/g, "$1 ")),
     h("div", { class: "row", style: "margin-top:12px;justify-content:space-between" },
       h("button", { class: "btn", onclick: () => void api.openLicenseOnline() }, "View on GitHub"),
       h("button", { class: "btn primary", onclick: close }, "Close")));

@@ -21,29 +21,30 @@ Renewed Vision does not publish ProPresenter's internal file layout. Everything 
 
 Two reports, captured with `tools/roadie-layout-capture.*`:
 
-- **macOS 27.2.1** (Apple silicon), ProPresenter **22.0.1** (build 369099010), a church's production Mac with years of history and two ProPresenter Cloud workspaces.
-- **Windows 10 22H2**, ProPresenter **22.1** (build 369164326), a fresh trial install opened once.
+- **macOS** (Apple silicon), ProPresenter **22.0**: a production Mac with years of history, a classic workspace and ProPresenter Cloud workspaces.
+- **Windows 10**, ProPresenter **22.1**: a fresh install opened once.
 
 **The big finding:** ProPresenter 22 keeps the show in its app-data folder, not in `Documents/ProPresenter`. On the Mac, `~/Documents/ProPresenter` held nothing but a `.DS_Store`; on Windows it didn't exist.
 
 | Path under the app-data folder¹ | What it is | Seen on | Roadie |
 |---|---|---|---|
-| `UserWorkspaces/<name>/` (`Libraries`, `Playlists`, `Themes`, `Media`, `Presets`, `Configuration`, `Downloads`) | A **classic workspace**: the same folders as older versions' `Documents/ProPresenter` | Mac (the church's show, 25 presentations, 18.7 GB media) | Offered folder by folder, with the usual categories; `Configuration` is split into setup and content |
-| `Workspaces/<id>/` with a `*.cloud` marker | A **ProPresenter Cloud workspace** (`DocumentStore` SQLite, `MediaStore` LevelDB, `Media`, `Thumbnails`) | Mac (two, 43 GB and 21 GB) | **Never copied.** They sync through ProPresenter Cloud; copying by hand could clash with that sync |
+| `UserWorkspaces/<name>/` (`Libraries`, `Playlists`, `Themes`, `Media`, `Presets`, `Configuration`, `Downloads`) | A **classic workspace**: the same folders as older versions' `Documents/ProPresenter` | Mac | Offered folder by folder, with the usual categories; `Configuration` is split into setup and content |
+| `Workspaces/<id>/` with a `*.cloud` marker | A **ProPresenter Cloud workspace** (`DocumentStore` SQLite, `MediaStore` LevelDB, `Media`, `Thumbnails`) | Mac | **Never copied.** They sync through ProPresenter Cloud; copying by hand could clash with that sync |
 | `Workspaces/<id>/` without a marker | A **local workspace database** (same structure) | Windows (the default local workspace on a fresh 22.1 install) | Offered together with the workspace list as one item, **Workspace library** |
 | `Workspaces/registry-v1.sqlite3` (+ `-wal`, `-shm`, `.bak`, `.migrated`) | The **list of workspaces** | Both | Part of the Workspace library item; only offered when there's a local workspace |
-| `Workspaces/<id>/Thumbnails`, `…/Thumbnails` | Preview images (5.5 GB on the Mac) | Both | Left out unless chosen; ProPresenter rebuilds them |
+| `Workspaces/<id>/Thumbnails`, `…/Thumbnails` | Preview images (can reach several GB) | Both | Left out unless chosen. ProPresenter should make them again, but Renewed Vision doesn't document it |
 | `Helpers/` | ProPresenter's own program files (helper apps, libraries, shaders, NDI) | Mac | **Never offered** |
 | `ResiStreamingEngine/Cache` | Streaming cache | Mac | **Never offered** |
 | `RVBibles/v2` | Bibles (Mac) | Mac (empty) | **Never offered**: Bibles are licensed per computer (Readiness lists them) |
 | `Preferences/*.proPref`, `Settings.db`, `PathSettings.proPaths` | App preferences (Windows) | Windows | **ProPresenter preferences** tier (opt-in, Windows to Windows only). `NetworkPreferences`, `CommunicationsPreferences`, `ServicesPreferences`, `DisplayPreferences` and `PathSettings.proPaths` stay behind |
-| `settings.toml`, `media-manager.toml`, `CCLIData.json` | Small settings files | Both | Other ProPresenter files |
+| `CCLIData.json` | CCLI details | Both | Groups, labels & shortcuts |
+| `settings.toml`, `media-manager.toml` | Small settings files | Both | Other ProPresenter files |
 
 ¹ macOS: `~/Library/Application Support/RenewedVision/ProPresenter`. Windows: `RenewedVision\ProPresenter` under Roaming AppData.
 
 Elsewhere on Windows: `%ProgramData%\RenewedVision\ProPresenter\Bibles` holds Bibles (listed by Readiness, never copied), next to `Registration` (the license: never offered, opened or written). Roadie doesn't copy anything from ProgramData. `%LOCALAPPDATA%\RenewedVision\ProPresenter` only holds logs, analytics and crash data (never captured).
 
-**Classic workspace `Configuration` (14 files, all extensionless).** Names and how Roadie treats them, from the church Mac's second report (format: first bytes look like protobuf, except `CommunicationDevices`, which is text/JSON):
+**Classic workspace `Configuration` (14 files, all extensionless).** Names and how Roadie treats them, from the production Mac (format: first bytes look like protobuf, except `CommunicationDevices`, which is text/JSON):
 
 | File | What it holds | Roadie category | Tier |
 |---|---|---|---|
@@ -57,20 +58,22 @@ Elsewhere on Windows: `%ProgramData%\RenewedVision\ProPresenter\Bibles` holds Bi
 
 **Secrets and computer-specific settings in the Mac preferences.** `com.renewedvision.propresenter.plist` (about 140 keys) holds `proRemotePassword` and `stagePassword` (the ProPresenter Remote and Stage passwords), `CRDTPeerIdentifier` (this Mac's identity for cloud collaboration; two Macs sharing one could clash) and Sparkle updater state (`SU…`). It also holds settings that describe that one Mac: `networkName`, `BugsnagUserName` (crash reports), `userHasAcceptedSLA`, `MultiTracksSubscriptionState`, `windowPreviewScreenID`, `hasUnfinishedCapture` and version/first-launch markers. Roadie removes all of these before preferences go into an archive, and on import the receiving Mac keeps its own values. If that can't be done safely, the preferences are left out (export) or left unchanged (import). The separate `com.renewedvision.features.CORE.plist` (feature flags) is never offered.
 
-**Show-folder settings.** On the church Mac, `applicationShowDirectory` is a `~/` path to `~/Library/Application Support/RenewedVision/ProPresenter/UserWorkspaces/ProPresenter`, the classic workspace Roadie offers. `userWorkspaces` and `searchPaths` are JSON stored as data:
+**Show-folder settings.** On the production Mac, `applicationShowDirectory` is a `~/` path to `~/Library/Application Support/RenewedVision/ProPresenter/UserWorkspaces/ProPresenter`, the classic workspace Roadie offers. `userWorkspaces` and `searchPaths` are JSON stored as data:
 
-- `userWorkspaces`: one entry per classic workspace, `{"isActive", "name", "url", "minimumRequiredProPresenterVersion"}`. On the church Mac it's one active workspace, `ProPresenter`, whose `url` is a `file://` URL to `UserWorkspaces/ProPresenter/` in the usual place, needing ProPresenter 22.0.0 or later (older versions can't open it; Roadie warns about any ProPresenter version difference).
+- `userWorkspaces`: one entry per classic workspace, `{"isActive", "name", "url", "minimumRequiredProPresenterVersion"}`. There it's one active workspace, `ProPresenter`, whose `url` is a `file://` URL to `UserWorkspaces/ProPresenter/` in the usual place, needing ProPresenter 22.0.0 or later (older versions can't open it; Roadie warns about any ProPresenter version difference).
 - `searchPaths`: no paths, only 12 `{"typeID", "isEnabled"}` switches (apparently which kinds of sources ProPresenter's search covers).
 
 The capture script decodes them and records the field names, the number of entries and where each path points (a category, never the path). These settings say where *this* computer keeps its show, so each computer keeps its own: they're removed from exported preferences, and on import the receiving Mac keeps its values (Windows: `PathSettings.proPaths` never leaves the PC). Roadie itself uses the usual folders, or the ones given with `--docs-dir`/`--support-dir`.
 
 **Windows preferences** (`Preferences/`, all small, apparently plain text): `AdvancedPreferences`, `AppPreferences`, `Bible`, `CommunicationsPreferences`, `DisplayPreferences`, `EditorPreferences`, `GeneralPreferences`, `ImportPreferences`, `LayoutPreferences`, `MessagesPreferences`, `NetworkPreferences`, `ServicesPreferences`, `Telestrator` (`.proPref`) and `Settings.db` (SQLite). `NetworkPreferences`, `CommunicationsPreferences`, `ServicesPreferences` (likely sign-ins such as Planning Center) and `DisplayPreferences` (screen setup) stay on the source PC, and so does `PathSettings.proPaths` (where this PC keeps its show). **Clear & replace** leaves the receiving PC's copies alone.
 
-**Windows workspace media** lives in `Workspaces/<id>/Media/` with `Assets`, `APlay`, `Downloads`, `Import`, `Imported` and `ProContent` subfolders. Even a fresh install has 102 thumbnails (15 MB).
+**Windows workspace media** lives in `Workspaces/<id>/Media/` with `Assets`, `APlay`, `Downloads`, `Import`, `Imported` and `ProContent` subfolders. Even a fresh install has some thumbnails.
 
 **Classic vs database workspaces.** A classic workspace from one computer, imported onto a computer whose show lives in a workspace database (or the other way round), may not appear in ProPresenter. Roadie warns about it on the review screen. Whether ProPresenter converts one into the other is still unknown; test first.
 
-**Links.** On the church Mac, 227 of 303 linked files point into another user's home folder and exist nowhere on the Mac: they were left over from an older computer. Roadie lists them as "already missing on the source", which is worth checking before a service. (The capture script's link count is approximate: it cuts a path at a plain space, which can also undercount the "exist" column. Roadie's own link reader isn't affected.) Even a fresh Windows install has 7 links to Mac-style `/Users/...` paths, from Renewed Vision's sample content.
+**ProPresenter 22 changes that matter here.** Local Sync is gone (Cloud sync replaces it). Version 22.2, a beta in December 2026, adds Automatic Media Cleanup, which can remove media that nothing uses.
+
+**Links.** A show that has moved between computers over the years can hold many links into another user's home folder that no longer exist, left over from an older computer. Roadie lists them as "already missing on the source", which is worth checking before a service. (The capture script's link count is approximate: it cuts a path at a plain space, which can also undercount the "exist" column. Roadie's own link reader isn't affected.) Even a fresh Windows install has a few links to Mac-style `/Users/...` paths, from Renewed Vision's sample content.
 
 ## Older and publicly documented locations
 
@@ -147,8 +150,8 @@ Unit tests check the Rust implementation byte-for-byte against a reference imple
 
 | Priority | Item | Status |
 |---|---|---|
-| 1 | Collect layout reports from current ProPresenter builds (Macs and Windows PCs) | **Two in (22.0.1 Mac, 22.1 Windows); more welcome**, especially a Mac with a local workspace database and a Windows PC with a real show |
-| 2 | Confirm the `Configuration/*` file names and formats per build, and tune `RULES` in `scan.rs` | **Done for 22.0.1 (Mac)**: all 14 files are mapped; other builds welcome |
+| 1 | Collect layout reports from current ProPresenter builds (Macs and Windows PCs) | **Two in (22.0 Mac, 22.1 Windows); more welcome**, especially a Mac with a local workspace database and a Windows PC with a real show |
+| 2 | Confirm the `Configuration/*` file names and formats per build, and tune `RULES` in `scan.rs` | **Done for 22.0 (Mac)**: all 14 files are mapped; other builds welcome |
 | 2a | Learn whether ProPresenter converts a classic workspace into a workspace database (or back) when one is imported | Open: Roadie warns for now |
 | 2b | Follow ProPresenter's show-folder settings (`applicationShowDirectory`, `userWorkspaces`, `PathSettings.proPaths`) when they point somewhere unusual | Each computer keeps its own (never transferred); the capture scripts record *where* they point, and `--docs-dir`/`--support-dir` cover unusual folders |
 | 3 | Use the protobuf walker for *finding* links too (not only rewriting), reading the root enum directly | Planned |
@@ -187,8 +190,8 @@ Rules the Windows support follows:
 ## Contributing a layout report
 
 1. Quit ProPresenter.
-2. Open Roadie ▸ **Fleet ▸ Create report…**, or run `roadie-pp layout --out layout.md`. On Windows, run `powershell -ExecutionPolicy Bypass -File .\tools\roadie-layout-capture.ps1`. The bypass applies to that one run only. No app installed on a Mac? Run `bash tools/roadie-layout-capture.sh`: it's read-only, anonymizes user-named folders (add `--names` to keep them), and also records format fingerprints, update settings and preference key names (never values).
-3. Check the report. It contains folder names, counts, file types and sizes. It contains **no** file contents and no individual file names. Remove anything you'd rather not share.
+2. Open Roadie ▸ **Fleet ▸ Create report…**, or run `roadie-pp layout --out layout.md`. On Windows, run `powershell -ExecutionPolicy Bypass -File .\tools\roadie-layout-capture.ps1`. The bypass applies to that one run only. No app installed on a Mac? Run `bash tools/roadie-layout-capture.sh`: it's read-only, replaces user-chosen names the same way (add `--names` to keep them), and also records format fingerprints, update settings and preference key names (never values).
+3. Check the report. It contains ProPresenter's own folder names, counts, file types and sizes. Names people chose are replaced with short codes, and there are **no** file contents. Remove anything you'd rather not share.
 4. Open an issue titled `Layout report: ProPresenter <version> (build <n>)` and attach it.
 
 ## Sources

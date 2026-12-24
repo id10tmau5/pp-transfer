@@ -3,10 +3,12 @@
 # Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 # Description : For every push and pull request: format, lint and test the
 #               engine on Apple Silicon and Intel Macs, Windows and Linux;
-#               check dependencies (cargo-deny); type-check the UI; run the
-#               read-only layout capture scripts on macOS and Windows; build
-#               the desktop apps and the CLI. Tags v* publish a GitHub
-#               Release with SHA256SUMS.txt.
+#               check dependencies (cargo-deny); type-check the UI and run
+#               the interface tests (Linux); run the read-only layout capture
+#               scripts on macOS and Windows; build the desktop apps and the
+#               CLI; collect third-party licenses. Tags v* make a draft
+#               GitHub Release with SHA256SUMS.txt and build attestations.
+#               Actions are pinned to exact commits; Dependabot updates them.
 # Author      : Rocky Cooper (id10tmau5)
 # Version     : 1.0.0
 # Created     : 2026-12-21
@@ -43,19 +45,21 @@ jobs:
       matrix:
         include:
           - { name: macOS Apple Silicon, os: macos-15 }
+          - { name: macOS 26, os: macos-26 }
           - { name: macOS Intel, os: macos-15-intel }
           - { name: Windows, os: windows-latest }
           - { name: Linux, os: ubuntu-24.04 }
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
         with:
+          toolchain: stable
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Linux app libraries
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -72,6 +76,13 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --locked
+      - name: Interface tests (headless Chromium on the real engine)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build -p roadie-core --example ui_bridge --locked
+          cd app
+          npx playwright install --with-deps chromium
+          npm run test:ui
       - name: CLI smoke test
         shell: bash
         run: |
@@ -92,8 +103,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
 
@@ -108,7 +119,7 @@ jobs:
           - { name: macOS, os: macos-15 }
           - { name: Windows, os: windows-latest }
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Run (macOS, Bash 3.2, ProPresenter 22 layout)
         if: runner.os == 'macOS'
         env:
@@ -126,6 +137,7 @@ jobs:
           # A user-named library and presentation: never in the report by default.
           mkdir -p "$PP/UserWorkspaces/ProPresenter/Libraries/Smith Family Funeral"
           printf 'x' > "$PP/UserWorkspaces/ProPresenter/Libraries/Smith Family Funeral/Eulogy.pro"
+          printf 'x' > "$PP/UserWorkspaces/ProPresenter/Libraries/Smith Family Funeral/Dr. Eulogy Smith"
           printf 'c' > "$PP/Workspaces/e8a6/workspace.cloud"
           printf 'SQLite format 3\0' > "$PP/Workspaces/e8a6/DocumentStore/db.sqlite3"
           printf '\317\372\355\376' > "$PP/Helpers/Workspaces/helper"
@@ -133,7 +145,7 @@ jobs:
           # string and JSON kept as data.
           D=com.renewedvision.propresenter
           defaults write $D applicationShowDirectory -string '~/Library/Application Support/RenewedVision/ProPresenter/UserWorkspaces/ProPresenter'
-          # Same shape as the church Mac's (paths changed).
+          # Same shape as on a real Mac (made-up paths).
           J='[{"isActive":true,"name":"ProPresenter","url":"file:///Volumes/Show%20Drive/PP/","minimumRequiredProPresenterVersion":"22.0.0"}]'
           defaults write $D userWorkspaces -data "$(printf '%s' "$J" | xxd -p | tr -d '\n')"
           S='[{"typeID":3,"isEnabled":true},{"typeID":-1,"isEnabled":true}]'
@@ -155,7 +167,7 @@ jobs:
           grep -q '  - a path on another drive, not found' "$R" || { echo "path inside JSON not classified"; exit 1; }
           grep -q 'searchPaths → JSON data, 2 entries, fields: isEnabled typeID' "$R" || { echo "searchPaths not decoded"; exit 1; }
           if grep -q 'No such file' */capture-errors.txt 2>/dev/null; then echo "missing-file errors"; exit 1; fi
-          if grep -Eq 'Smith|Eulogy' "$R"; then echo "user-named folders or files leaked"; grep -nE 'Smith|Eulogy' "$R"; exit 1; fi
+          if grep -Eiq 'Smith|Eulogy' "$R"; then echo "user-named folders or files leaked"; grep -niE 'Smith|Eulogy' "$R"; exit 1; fi
           echo "Report checks passed."
       - name: Analyze and run (Windows PowerShell 5.1 and PowerShell 7, ProPresenter 22 layout)
         if: runner.os == 'Windows'
@@ -179,6 +191,7 @@ jobs:
           $lib = Join-Path $env:APPDATA 'RenewedVision\ProPresenter\UserWorkspaces\ProPresenter\Libraries\Smith Family Funeral'
           New-Item -ItemType Directory -Force $lib | Out-Null
           Set-Content -LiteralPath (Join-Path $lib 'Eulogy.pro') -Value 'x'
+          Set-Content -LiteralPath (Join-Path $lib 'Dr. Eulogy Smith') -Value 'x'
           $n = 0
           foreach ($shell in @('powershell', 'pwsh')) {
             $n += 1
@@ -207,11 +220,35 @@ jobs:
             Write-Host "$shell report checks passed."
           }
 
+  licenses:
+    name: Third-party licenses
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      - name: Collect
+        run: |
+          cargo install --locked cargo-about --version 0.9.3 --features cli
+          cargo about generate --workspace --locked --fail -o THIRD-PARTY-LICENSES.html about.hbs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: roadie-licenses
+          path: THIRD-PARTY-LICENSES.html
+          if-no-files-found: error
+
   build:
     name: Build (${{ matrix.name }})
     needs: [test]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      # The oldest macOS the command-line tool runs on (the app's is in tauri.conf.json).
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
     strategy:
       fail-fast: false
       matrix:
@@ -227,12 +264,15 @@ jobs:
             tauri: --bundles nsis,msi
             cli: x86_64-pc-windows-msvc
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.targets }}
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v5
+      # Releases are always built from scratch.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -240,7 +280,17 @@ jobs:
       - name: Version
         shell: bash
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then echo "V=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"; else echo "V=1.0.0-ci.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"; fi
+          CARGO=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          TAURI=$(node -p "require('./app/src-tauri/tauri.conf.json').version")
+          NPM=$(node -p "require('./app/package.json').version")
+          echo "Cargo.toml $CARGO, tauri.conf.json $TAURI, package.json $NPM"
+          [[ -n "$CARGO" && "$CARGO" == "$TAURI" && "$CARGO" == "$NPM" ]] || { echo "::error::The version numbers don't match."; exit 1; }
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            [[ "${GITHUB_REF_NAME#v}" == "$CARGO" ]] || { echo "::error::The tag is $GITHUB_REF_NAME, but the app is version $CARGO."; exit 1; }
+            echo "V=$CARGO" >> "$GITHUB_ENV"
+          else
+            echo "V=$CARGO-ci.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+          fi
       - name: Build the app
         working-directory: app
         run: |
@@ -250,39 +300,61 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
+          cp LICENSE dist/
           for t in ${{ matrix.cli }}; do
             cargo build --release --locked -p roadie-cli --target "$t"
           done
           if [[ "$RUNNER_OS" == "macOS" ]]; then
             lipo -create -output dist/roadie-pp target/aarch64-apple-darwin/release/roadie-pp target/x86_64-apple-darwin/release/roadie-pp
-            (cd dist && zip -q "roadie-pp-$V-macos-universal.zip" roadie-pp && rm roadie-pp)
+            # Joining the two halves drops their signatures; Apple Silicon only runs signed programs.
+            codesign --force -s - dist/roadie-pp
+            codesign --verify --strict --verbose=2 dist/roadie-pp
+            dist/roadie-pp version
+            (cd dist && zip -q "roadie-pp-$V-macos-universal.zip" roadie-pp LICENSE && rm roadie-pp LICENSE)
           else
             cp target/x86_64-pc-windows-msvc/release/roadie-pp.exe dist/
-            (cd dist && 7z a -bd "roadie-pp-$V-windows-x64.zip" roadie-pp.exe > /dev/null && rm roadie-pp.exe)
+            (cd dist && 7z a -bd "roadie-pp-$V-windows-x64.zip" roadie-pp.exe LICENSE > /dev/null && rm roadie-pp.exe LICENSE)
           fi
       - name: Collect installers
         shell: bash
         run: |
           B=target/universal-apple-darwin/release/bundle
           [[ -d "$B" ]] || B=target/release/bundle
-          find "$B" -maxdepth 2 \( -name '*.dmg' -o -name '*-setup.exe' -o -name '*.msi' \) -exec cp {} dist/ \;
-          if [[ -d "$B/macos" ]]; then (cd "$B/macos" && ditto -c -k --keepParent "Roadie for ProPresenter.app" "$GITHUB_WORKSPACE/dist/Roadie-for-ProPresenter-$V-macos-universal.app.zip"); fi
+          # Names without spaces: GitHub changes spaces in release files, and
+          # then SHA256SUMS.txt wouldn't match them.
+          N="Roadie-for-ProPresenter-$V"
+          one() { [[ $# -eq 1 && -f "$1" ]] || { echo "::error::Expected one file, found: $*"; exit 1; }; cp "$1" "$OUT"; }
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            APP="$B/macos/Roadie for ProPresenter.app"
+            codesign --verify --deep --strict --verbose=2 "$APP"
+            MIN=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist")
+            [[ "$MIN" == 14.0 ]] || { echo "::error::The app says it needs macOS $MIN"; exit 1; }
+            OUT="dist/$N-macos-universal.dmg" one "$B"/dmg/*.dmg
+            ditto -c -k --keepParent "$APP" "dist/$N-macos-universal.app.zip"
+          else
+            OUT="dist/$N-windows-x64-setup.exe" one "$B"/nsis/*-setup.exe
+            OUT="dist/$N-windows-x64.msi" one "$B"/msi/*.msi
+          fi
           ls -la dist
-      - uses: actions/upload-artifact@v5
+          if ls dist | grep -q ' '; then echo "::error::A file name has a space in it."; exit 1; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: roadie-${{ runner.os }}
           path: dist/*
           if-no-files-found: error
 
   release:
-    name: Publish release
+    name: Draft release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, deny, scripts]
+    needs: [build, deny, scripts, licenses]
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
@@ -291,13 +363,21 @@ jobs:
           cd dist
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - uses: softprops/action-gh-release@v2
+      - name: Attest that these files came from this workflow
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           files: dist/*
+          fail_on_unmatched_files: true
+          # A draft: someone looks it over and presses Publish.
+          draft: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: false
           body: |
             See [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/CHANGELOG.md) for what's in this release.
 
-            The builds aren't code-signed yet: see the README for opening them the first time. Check downloads with `SHA256SUMS.txt`.
+            The builds aren't signed with a developer certificate yet: see the README for opening them the first time. Check downloads with `SHA256SUMS.txt`, or with `gh attestation verify <file> -R ${{ github.repository }}`.
 
             Provided as is, without warranty: keep your own backups. See the Disclaimer in the README. ProPresenter is a registered trademark of Renewed Vision, LLC; this project isn't affiliated with Renewed Vision.

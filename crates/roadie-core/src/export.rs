@@ -107,12 +107,6 @@ pub struct ExportPreflight {
     pub estimate: speed::Estimate,
 }
 
-impl ExportPreflight {
-    pub fn is_blocked(&self) -> bool {
-        advisories::blocker(&self.advisories).is_some() || !self.space.ok()
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportResult {
@@ -194,6 +188,16 @@ pub fn clean_preference_copies(work: &Path) {
     }
 }
 
+/// Archives and backups never go inside ProPresenter's or Roadie's own
+/// folders, however the path is written ("..", links, short names).
+pub fn check_destination(engine: &Engine, dest: &Path) -> Result<()> {
+    let own = engine.locations.protected();
+    if own.iter().chain(std::iter::once(&engine.paths.root)).any(|p| paths::is_really_inside(dest, p)) {
+        return Err(RoadieError::DestinationInsideProPresenter);
+    }
+    Ok(())
+}
+
 /// Everything that can be checked without writing anything.
 pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<ExportPreflight> {
     let loc: &Locations = &engine.locations;
@@ -219,7 +223,9 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
     let mut skipped = Vec::new();
     let mut left_out: Vec<String> = Vec::new();
     let mut packed: BTreeSet<String> = BTreeSet::new();
+    let mut unreadable: Vec<String> = Vec::new();
     for key in &selection {
+        scan::check_library_choice(key, &loc.path_for(key)?)?;
         if scan::is_never_offered(key.root, key.components()[0]) {
             return Err(RoadieError::UnsafePath(format!("{key} is ProPresenter's own program or license data, which Roadie never copies")));
         }
@@ -251,9 +257,16 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
             items.push(ManifestItem { key: key.clone(), category: ItemCategory::Preferences, bytes: size, file_count: 1 });
             continue;
         }
+        if scan::is_cloud_marker(key.name()) && file_kind(&path) == FileKind::File {
+            left_out.push(format!("{key} (ProPresenter Cloud marker)"));
+            continue;
+        }
         let w = scan::walk(&path);
+        unreadable.extend(w.unreadable);
         skipped.extend(w.skipped.iter().map(|s| format!("{key}: {s}")));
-        left_out.extend(w.left_out.iter().map(|s| format!("{key}/{s}")));
+        // Thumbnails chosen on their own aren't left out.
+        let chosen_too = |s: &str| selection.iter().any(|k| *k != *key && s.starts_with(&format!("{k} (")));
+        left_out.extend(w.left_out.iter().map(|s| format!("{key}/{s}")).filter(|s| !chosen_too(s)));
         let category = scan::category_for(key);
         let (mut b, mut n) = (0u64, 0u64);
         for f in &w.files {
@@ -294,6 +307,7 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
             continue;
         };
         let w = scan::walk(Path::new(&r.original_path));
+        unreadable.extend(w.unreadable);
         skipped.extend(w.skipped.iter().map(|s| format!("{}: {s}", r.original_path)));
         for f in &w.files {
             let payload = if f.relative.is_empty() { key.to_string() } else { format!("{key}/{}", f.relative) };
@@ -309,8 +323,25 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
     for (group, (b, n)) in groups {
         items.push(ManifestItem { key: ItemKey::parse(&group)?, category: ItemCategory::External, bytes: b, file_count: n });
     }
+    if !unreadable.is_empty() {
+        return Err(RoadieError::Io(format!(
+            "Couldn't open {}. Exporting now would leave them out without anyone noticing, so nothing was exported. Check their permissions (or leave them out of the selection), then try again.",
+            crate::error::short_list(&unreadable)
+        )));
+    }
     if files.is_empty() {
         return Err(RoadieError::ArchiveInvalid("The selected items contain no files.".into()));
+    }
+    // Two names that differ only in how an accent is stored would collide
+    // on a Mac, and on many USB sticks.
+    let mut forms: BTreeMap<String, &str> = BTreeMap::new();
+    for f in &files {
+        if let Some(twin) = forms.insert(paths::nfc(&f.payload_path), &f.payload_path) {
+            return Err(RoadieError::Unsupported(format!(
+                "Two files have names that look the same (their accents are stored differently): {twin} and {}. Rename one, then try again.",
+                f.payload_path
+            )));
+        }
     }
 
     // Destination
@@ -318,9 +349,7 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
     if file_kind(dest) != FileKind::Dir {
         return Err(RoadieError::DestinationNotWritable(dest.display().to_string()));
     }
-    if loc.protected().iter().any(|p| paths::is_inside(dest, p)) || paths::is_inside(dest, &engine.paths.root) {
-        return Err(RoadieError::DestinationInsideProPresenter);
-    }
+    check_destination(engine, dest)?;
     let info = system::destination_info(dest);
     let total: u64 = files.iter().map(|f| f.size).sum();
     let largest = files.iter().map(|f| f.size).max().unwrap_or(0);
@@ -334,6 +363,7 @@ pub fn preflight(engine: &Engine, req: &ExportRequest, log: &RunLog) -> Result<E
     }
     let cats: BTreeSet<ItemCategory> = items.iter().map(|i| i.category).collect();
     adv.extend(advisories::categories(&cats, false));
+    adv.extend(advisories::macro_targets(&cats, &scan::present_categories(loc), false));
     if Platform::current() != Platform::Windows {
         let problems = advisories::windows_name_problems(files.iter().map(|f| f.payload_path.as_str()));
         adv.extend(advisories::windows_names_on_export(&problems));

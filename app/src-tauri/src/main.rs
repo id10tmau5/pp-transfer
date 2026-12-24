@@ -330,13 +330,13 @@ async fn not_offered(state: State<'_, AppState>) -> Res<Vec<String>> {
 #[tauri::command]
 async fn children(state: State<'_, AppState>, key: String, archive_id: Option<String>) -> Res<Vec<CatalogItem>> {
     let e = state.engine();
-    let payload = match archive_id {
-        Some(id) => Some(state.archive(&id)?.payload()),
-        None => None,
-    };
+    let archive = archive_id.map(|id| state.archive(&id)).transpose()?;
     blocking(move || {
         let k = ItemKey::parse(&key).map_err(err)?;
-        Ok(scan::children(&e.locations, &k, payload.as_deref()))
+        Ok(match archive {
+            Some(a) => a.children(&k),
+            None => scan::children(&e.locations, &k),
+        })
     })
     .await
 }
@@ -491,12 +491,17 @@ async fn export_run(
 
 /// The request and file list for an export made this session, or one
 /// rebuilt from the archive (then every file is checksummed to compare).
-fn export_for_repair(state: &AppState, package: &Path) -> Res<(ExportRequest, Option<Vec<PackageFile>>)> {
-    if let Some((req, files)) = state.exports.lock().unwrap_or_else(|p| p.into_inner()).get(package) {
-        return Ok((req.clone(), Some(files.clone())));
+fn export_for_repair(
+    made: Option<(ExportRequest, Vec<PackageFile>)>,
+    e: &Engine,
+    package: &Path,
+    p: &Progress,
+    cancel: &Cancel,
+) -> Res<(ExportRequest, Option<Vec<PackageFile>>)> {
+    if let Some((req, files)) = made {
+        return Ok((req, Some(files)));
     }
-    let manifest: Manifest = util::load_json(&package.join(roadie_core::archive::MANIFEST), 8 << 20).map_err(err)?;
-    Ok((repair::request_from_archive(package, &manifest).map_err(err)?, None))
+    Ok((repair::request_from_archive(e, package, p, cancel).map_err(err)?, None))
 }
 
 /// What changed in ProPresenter's folders since an export. Read-only.
@@ -509,8 +514,13 @@ async fn export_repair_check(
     let e = state.engine();
     let cancel = state.new_cancel();
     let package = PathBuf::from(package);
-    let (req, files) = export_for_repair(&state, &package)?;
-    blocking(move || repair::check_export(&e, &package, &req, files.as_deref(), &progress(on_progress, None), &cancel).map_err(err)).await
+    let made = state.exports.lock().unwrap_or_else(|p| p.into_inner()).get(&package).cloned();
+    blocking(move || {
+        let p = progress(on_progress, None);
+        let (req, files) = export_for_repair(made, &e, &package, &p, &cancel)?;
+        repair::check_export(&e, &package, &req, files.as_deref(), &p, &cancel).map_err(err)
+    })
+    .await
 }
 
 /// Redoes only the changed files of an export, then verifies all of it.
@@ -524,10 +534,12 @@ async fn export_repair(
     let e = state.engine();
     let cancel = state.new_cancel();
     let package = PathBuf::from(package);
-    let (req, files) = export_for_repair(&state, &package)?;
+    let made = state.exports.lock().unwrap_or_else(|p| p.into_inner()).get(&package).cloned();
     let w = window.clone();
     let r = blocking(move || {
-        repair::repair_export(&e, &package, &req, files.as_deref(), &progress(on_progress, Some(w)), &cancel).map_err(err)
+        let p = progress(on_progress, Some(w));
+        let (req, files) = export_for_repair(made, &e, &package, &p, &cancel)?;
+        repair::repair_export(&e, &package, &req, files.as_deref(), &p, &cancel).map_err(err)
     })
     .await;
     clear_bar(&window);
@@ -605,6 +617,8 @@ struct OpenedArchive {
     known_source: Option<KnownSystem>,
     /// Outside-file groups: can they go back to "the same place" here?
     external_groups: Vec<ExternalGroupInfo>,
+    /// Thumbnail folders that travel inside another item.
+    nested_thumbnails: Vec<CatalogItem>,
 }
 
 #[derive(Serialize)]
@@ -613,6 +627,8 @@ struct ExternalGroupInfo {
     key: String,
     title: String,
     same_location_allowed: bool,
+    /// From a network share: only contacted if someone chooses it.
+    network_share: bool,
     files: u64,
     bytes: u64,
 }
@@ -644,6 +660,7 @@ async fn open_archive(state: State<'_, AppState>, path: String, on_progress: Cha
                 key: i.key.to_string(),
                 title: group_title(&i.key),
                 same_location_allowed: mapper.same_location_allowed(&i.key.to_string()),
+                network_share: ExternalMapper::is_network_group(&i.key.to_string()),
                 files: i.file_count,
                 bytes: i.bytes,
             })
@@ -653,6 +670,7 @@ async fn open_archive(state: State<'_, AppState>, path: String, on_progress: Cha
             advisories: advisories::visible(&adv, &e.settings.suppressed_advisories),
             known,
             external_groups,
+            nested_thumbnails: v.nested_thumbnail_items(),
         };
         Ok((v, parts))
     })
@@ -668,6 +686,7 @@ async fn open_archive(state: State<'_, AppState>, path: String, on_progress: Cha
         program_files: v.program_files.clone(),
         known_source: parts.known,
         external_groups: parts.external_groups,
+        nested_thumbnails: parts.nested_thumbnails,
     };
     state.archives.lock().unwrap_or_else(|p| p.into_inner()).insert(id, Arc::new(v));
     Ok(out)
@@ -678,6 +697,7 @@ struct OpenedArchiveParts {
     advisories: Vec<Advisory>,
     known: Option<KnownSystem>,
     external_groups: Vec<ExternalGroupInfo>,
+    nested_thumbnails: Vec<CatalogItem>,
 }
 
 fn group_title(key: &ItemKey) -> String {
@@ -991,7 +1011,7 @@ async fn layout_report(state: State<'_, AppState>, on_progress: Channel<Progress
     let cancel = state.new_cancel();
     blocking(move || {
         let ext = ReferenceScanner::new(&e.locations).scan(&progress(on_progress, None), &cancel).ok();
-        Ok(layout::generate(&e.locations, e.snapshot(), 3, ext.as_ref()))
+        Ok(layout::generate(&e.locations, e.snapshot(), 3, ext.as_ref(), false))
     })
     .await
 }

@@ -254,7 +254,11 @@ function Write-Fingerprints($Files, [string]$Prefix) {
         $userNamed = ($f.Rel -match '(^|\\)(UserWorkspaces|Workspaces)\\') -and
             ($f.Rel -notmatch '\\UserWorkspaces\\[^\\]+\\Configuration\\|\\Workspaces\\[^\\]+\\(DocumentStore|MediaStore)\\|\\Workspaces\\registry')
         if ($Names -or ((-not $userNamed) -and $name -match '^[A-Za-z0-9._-]{1,40}$')) { $shown = $name }
-        else { $shown = 'file-' + (Get-ShortHash $f.Rel) + [System.IO.Path]::GetExtension($name) }
+        else {
+            # Only a real-looking file type is kept ("Dr. Eulogy Jones" has none).
+            $e = Get-ExtLabel $name
+            $shown = 'file-' + (Get-ShortHash $f.Rel) + $(if ($e.StartsWith('(')) { '' } else { '.' + $e })
+        }
         $lines.Add(('| {0} | {1} | {2} |' -f $shown, $f.Size, (Get-Magic $f.Full)))
     }
     if ($n -eq 0) { $lines.Add('| _(none)_ | | |') }

@@ -13,24 +13,30 @@ import { api, KnownSystem, pick, Profile, Settings } from "./api.js";
 import { bytes, clear, errorBox, h, ProgressPanel, toggle, when } from "./dom.js";
 import { aboutSection, beforeChanges, beforeChangesSentence } from "./disclaimer.js";
 import { renderPicker } from "./restorepick.js";
-import { app } from "./state.js";
+import { app, Route } from "./state.js";
 
 // MARK: - Home -----------------------------------------------------------------------------------
+
+function homeCard(route: Route, title: string, text: string): HTMLElement {
+  return h("button", { class: "card big", onclick: () => app.go(route) }, h("strong", {}, title), h("span", { class: "muted" }, text));
+}
 
 export function renderHome(view: HTMLElement): void {
   const i = app.i;
   if (i.interrupted.length) {
-    view.append(h("div", { class: "banner", role: "alert" }, h("strong", {}, "An import was interrupted"),
-      h("p", {}, "The computer may have restarted or lost power during an import. Undo it to put everything back exactly as it was."),
+    const undo = i.interrupted.every((r) => r.reason !== "import");
+    view.append(h("div", { class: "banner", role: "alert" }, h("strong", {}, undo ? "An undo was interrupted" : "An import was interrupted"),
+      h("p", {}, undo ? "The computer may have restarted or lost power during an undo. Finish it to put the rest of the originals back."
+        : "The computer may have restarted or lost power during an import. Undo it to put everything back exactly as it was."),
       h("button", { class: "btn primary", onclick: () => app.go("restore") }, "Open restore points")));
   }
   view.append(h("p", { class: "muted small", style: "margin:0" }, "This computer"), h("h1", {}, i.system.computerName),
     h("p", { class: "lead" }, `Move ProPresenter shows between computers with verified archives, restore points and one-click undo. ProPresenter ${i.system.proPresenter ? i.system.proPresenter.version : "wasn't found"} on ${i.system.osName} ${i.system.osVersion}.`));
   view.append(h("div", { class: "grid2" },
-    h("div", { class: "card big", role: "button", tabindex: "0", onclick: () => app.go("export") }, h("h3", {}, "Export a show"), h("p", { class: "muted" }, "Package what this computer has into a verified archive for Dropbox, a USB drive or any folder.")),
-    h("div", { class: "card big", role: "button", tabindex: "0", onclick: () => app.go("import") }, h("h3", {}, "Import a show"), h("p", { class: "muted" }, "Bring an archive in, see exactly what changes, and undo it any time.")),
-    h("div", { class: "card big", role: "button", tabindex: "0", onclick: () => app.go("readiness") }, h("h3", {}, "Is this computer ready?"), h("p", { class: "muted" }, "Updates, backups, cloud folders, Bibles and NDI. Read-only checks.")),
-    h("div", { class: "card big", role: "button", tabindex: "0", onclick: () => app.go("restore") }, h("h3", {}, "Restore points"), h("p", { class: "muted" }, "Every import makes one. Undo an import, or undo an undo."))));
+    homeCard("export", "Export a show", "Package what this computer has into a verified archive for Dropbox, a USB drive or any folder."),
+    homeCard("import", "Import a show", "Bring an archive in, see exactly what changes, and undo it any time."),
+    homeCard("readiness", "Is this computer ready?", "Updates, backups, cloud folders, Bibles and NDI. Read-only checks."),
+    homeCard("restore", "Restore points", "Every import makes one. Undo an import, or undo an undo.")));
   view.append(h("h2", {}, "ProPresenter folders on this computer"), h("div", { class: "kv card" },
     h("div", {}, "Data folder"), h("div", { class: "mono" }, i.locations.docs),
     h("div", {}, "Support folder"), h("div", { class: "mono" }, i.locations.support),
@@ -41,7 +47,9 @@ export function renderHome(view: HTMLElement): void {
 
 export async function renderRestore(view: HTMLElement): Promise<void> {
   view.append(h("h1", {}, "Restore points"), h("p", { class: "lead" }, "Each import saves what it replaced before changing anything. Undo puts it all back, and the undo gets its own restore point so it can be undone too. Restore points are never deleted automatically."), beforeChanges());
+  const here = app.screen();
   const list = await api.restoreList();
+  if (!here()) return;
   if (!list.length) {
     view.append(h("p", { class: "muted" }, "No restore points yet."));
     return;
@@ -51,6 +59,7 @@ export async function renderRestore(view: HTMLElement): Promise<void> {
   const body = h("tbody", {});
   for (const { info, bytes: size } of list) {
     const [label, cls] = status(info.status);
+    const finish = info.status === "inProgress" && info.reason !== "import";
     const undoable = info.status === "committed" || info.status === "inProgress" || info.status === "partlyReverted";
     body.append(h("tr", {},
       h("td", {}, when(info.createdAt)),
@@ -59,17 +68,19 @@ export async function renderRestore(view: HTMLElement): Promise<void> {
       h("td", {}, h("span", { class: `tag ${cls}` }, label)),
       h("td", {}, h("div", { class: "row" },
         undoable ? h("button", { class: "btn primary", onclick: async () => {
-          if (!(await pick.ask(`Undo “${info.title}”? Everything it changed goes back to how it was.${beforeChangesSentence()}`, "Undo", "Undo"))) return;
+          const question = finish ? `Finish “${info.title}”? It was interrupted, so some originals aren't back yet.` : `Undo “${info.title}”? Everything it changed goes back to how it was.`;
+          if (!(await app.confirm(`${question}${beforeChangesSentence()}`, finish ? "Finish the undo" : "Undo", finish ? "Finish" : "Undo"))) return;
           const panel = new ProgressPanel("Undoing", "Putting the originals back.", false);
           view.prepend(panel.el);
           app.busy = true;
-          try { await api.restoreUndo(info.id, (u) => panel.update(u)); } catch (e) { view.prepend(errorBox("Undo didn't finish", e)); } finally { app.busy = false; }
+          let failed: HTMLElement | undefined;
+          try { await api.restoreUndo(info.id, (u) => panel.update(u)); } catch (e) { failed = errorBox("Undo didn't finish", e); } finally { app.busy = false; }
           await app.refresh();
-          app.go("restore");
-        } }, info.status === "inProgress" ? "Roll back" : info.status === "partlyReverted" ? "Undo the rest" : "Undo all") : null,
+          void app.go("restore", failed);
+        } }, finish ? "Finish the undo" : info.status === "inProgress" ? "Roll back" : info.status === "partlyReverted" ? "Undo the rest" : "Undo all") : null,
         info.status !== "inProgress" ? h("button", { class: "btn", onclick: () => { clear(view); void renderPicker(view, info.id); } }, undoable ? "Choose items…" : "Browse / copy out…") : null,
         info.status !== "inProgress" ? h("button", { class: "btn danger", onclick: async () => {
-          if (!(await pick.ask(`Permanently delete restore point ${info.id}? You won't be able to undo “${info.title}” afterwards.`, "Delete restore point", "Delete"))) return;
+          if (!(await app.confirm(`Permanently delete restore point ${info.id}? You won't be able to undo “${info.title}” afterwards.`, "Delete restore point", "Delete"))) return;
           try { await api.restoreDelete(info.id); } catch (e) { view.prepend(errorBox("Couldn't delete", e)); return; }
           app.go("restore");
         } }, "Delete") : null))));
@@ -88,7 +99,9 @@ export async function renderReadiness(view: HTMLElement): Promise<void> {
   view.append(busy);
   const cloud: string[] = [];
   if (app.i.settings.defaultExportFolder) cloud.push(app.i.settings.defaultExportFolder);
+  const here = app.screen();
   const r = await api.readiness(cloud);
+  if (!here()) return;
   busy.remove();
   const tag = (s: string) => ({ attention: "bad", unknown: "warn", info: "", ok: "ok", skipped: "" } as Record<string, string>)[s] ?? "";
   const word = (s: string) => ({ attention: "Needs attention", unknown: "Couldn't tell", info: "FYI", ok: "OK", skipped: "Skipped" } as Record<string, string>)[s] ?? s;
@@ -114,7 +127,7 @@ export async function renderReadiness(view: HTMLElement): Promise<void> {
 
 export function renderFleet(view: HTMLElement): void {
   view.append(h("h1", {}, "Fleet"), h("p", { class: "lead" }, "Save a snapshot on each computer that runs the show (Mac or Windows), then line them up to spot differences in versions, fonts, Bibles, screens, audio and update settings."));
-  const nick = h("input", { placeholder: "Nickname, e.g. “Portable rig”" });
+  const nick = h("input", { "aria-label": "Nickname", placeholder: "Nickname, e.g. “Portable rig”" });
   const out = h("div", {});
   view.append(h("div", { class: "question" }, h("h3", {}, "Snapshot this computer"), h("div", { class: "row" }, nick,
     h("button", { class: "btn primary", onclick: async () => {
@@ -137,7 +150,7 @@ export function renderFleet(view: HTMLElement): void {
           h("p", {}, h("button", { class: "btn", onclick: async () => { const p = await pick.save("Save comparison", "fleet-drift.md", ["md"]); if (p) await api.saveText(p, v.markdown); } }, "Save as Markdown…")));
       } catch (e) { table.replaceChildren(errorBox("Couldn't compare", e)); }
     } }, "Choose snapshots…"), table));
-  view.append(h("div", { class: "question" }, h("h3", {}, "Folder layout report"), h("p", { class: "help" }, "Folder names, counts, file types and sizes only (no file contents). Useful for support."),
+  view.append(h("div", { class: "question" }, h("h3", {}, "Folder layout report"), h("p", { class: "help" }, "Counts, file types and sizes only. Names you or your team chose are replaced with short codes, and file contents are never included, so it's fine to share for support."),
     h("button", { class: "btn", onclick: async () => {
       const panel = new ProgressPanel("Building report", "Reading only.");
       view.append(panel.el);
@@ -154,26 +167,28 @@ export function renderFleet(view: HTMLElement): void {
 
 export async function renderSystems(view: HTMLElement): Promise<void> {
   view.append(h("h1", {}, "Systems"), h("p", { class: "lead" }, "Computers Roadie has seen: this one, and the sources of archives you've opened. “Trusted” only hides the unfamiliar-source note; every safety check still runs."));
+  const here = app.screen();
   const list = await api.systems();
+  if (!here()) return;
   if (!list.length) view.append(h("p", { class: "muted" }, "None yet."));
   for (const s of list) view.append(systemCard(s));
 }
 
 function systemCard(s: KnownSystem): HTMLElement {
   const edit: KnownSystem = structuredClone(s);
-  const nick = h("input", { value: edit.nickname });
+  const nick = h("input", { value: edit.nickname, "aria-label": "Nickname" });
   nick.addEventListener("input", () => { edit.nickname = nick.value; });
-  const role = h("select", {}, ["main", "secondary", "portable", "backup", "other"].map((r) => h("option", { value: r }, r[0].toUpperCase() + r.slice(1))));
+  const role = h("select", { "aria-label": "Role" }, ["main", "secondary", "portable", "backup", "other"].map((r) => h("option", { value: r }, r[0].toUpperCase() + r.slice(1))));
   role.value = edit.role;
   role.addEventListener("change", () => { edit.role = role.value as KnownSystem["role"]; });
-  const notes = h("textarea", {}, edit.notes);
+  const notes = h("textarea", { "aria-label": "Notes", placeholder: "Notes" }, edit.notes);
   notes.addEventListener("input", () => { edit.notes = notes.value; });
   const saved = h("span", { class: "muted small" });
   const snap = edit.snapshot;
   return h("div", { class: "card" },
     h("div", { class: "row" }, h("h3", { style: "margin:0" }, edit.nickname || "Unnamed"), edit.isThisComputer ? h("span", { class: "tag ok" }, "this computer") : null, edit.favorite ? h("span", { class: "tag" }, "★ favorite") : null),
     snap ? h("p", { class: "muted small" }, `${snap.osName} ${snap.osVersion} · ProPresenter ${snap.proPresenter?.version ?? "not found"} · ${snap.hardwareModel} · last seen ${when(edit.lastSeen)}`) : null,
-    h("div", { class: "row" }, h("label", {}, "Nickname "), nick, h("label", {}, "Role "), role),
+    h("div", { class: "row" }, h("span", {}, "Nickname "), nick, h("span", {}, "Role "), role),
     h("div", { class: "row", style: "margin:8px 0" },
       toggle("Favorite", edit.favorite, (on) => { edit.favorite = on; }),
       toggle("Trusted", edit.trusted, (on) => { edit.trusted = on; }),
@@ -185,14 +200,16 @@ function systemCard(s: KnownSystem): HTMLElement {
 // MARK: - Profiles ---------------------------------------------------------------------------------
 
 export async function renderProfiles(view: HTMLElement): Promise<void> {
-  view.append(h("h1", {}, "Profiles"), h("p", { class: "lead" }, "Saved choices for exports, imports, or an export/import pair. Save them at the end of an export or import, and keep a copy in Dropbox to use on another computer."));
+  view.append(h("h1", {}, "Profiles"), h("p", { class: "lead" }, "Saved choices for exports, imports, or an export/import pair. Save them on the Review step of an export or import, and keep a copy in Dropbox to use on another computer."));
   view.append(h("div", { class: "row" },
     h("button", { class: "btn", onclick: async () => {
       const p = await pick.file("Choose a profile", ["roadieprofile"], "Roadie profile");
       if (!p) return;
       try { await api.profileImport(p); app.go("profiles"); } catch (e) { view.append(errorBox("Couldn't use that profile", e)); }
     } }, "Add a profile file…")));
+  const here = app.screen();
   const list = await api.profiles();
+  if (!here()) return;
   if (!list.length) {
     view.append(h("p", { class: "muted" }, "No profiles yet."));
     return;
@@ -201,9 +218,9 @@ export async function renderProfiles(view: HTMLElement): Promise<void> {
   const imports = list.filter((p) => p.import);
   for (const p of list) view.append(profileCard(p));
   if (exports.length && imports.length) {
-    const ex = h("select", {}, exports.map((p) => h("option", { value: p.id }, p.name)));
-    const im = h("select", {}, imports.map((p) => h("option", { value: p.id }, p.name)));
-    const name = h("input", { placeholder: "Pair name" });
+    const ex = h("select", { "aria-label": "Export profile" }, exports.map((p) => h("option", { value: p.id }, p.name)));
+    const im = h("select", { "aria-label": "Import profile" }, imports.map((p) => h("option", { value: p.id }, p.name)));
+    const name = h("input", { "aria-label": "Pair name", placeholder: "Pair name" });
     view.append(h("div", { class: "question" }, h("h3", {}, "Make an export/import pair"), h("div", { class: "row" }, ex, im, name,
       h("button", { class: "btn primary", onclick: async () => {
         const e = exports.find((p) => p.id === ex.value)!;
@@ -220,7 +237,7 @@ function profileCard(p: Profile): HTMLElement {
     p.export ? h("button", { class: "btn primary", onclick: () => { app.exportProfile = p.export; app.go("export"); } }, "Export with this") : null,
     p.import ? h("button", { class: "btn primary", onclick: () => { app.importProfile = p.import; app.go("import"); } }, "Import with this") : null,
     h("button", { class: "btn", onclick: async () => { const f = await pick.folder("Save a copy where?"); if (f) { const out = await api.profileSave(p, f); if (out) api.reveal(out); } } }, "Save a copy…"),
-    h("button", { class: "btn danger", onclick: async () => { if (await pick.ask(`Delete the profile “${p.name}”?`, "Delete profile", "Delete")) { await api.profileDelete(p); app.go("profiles"); } } }, "Delete")),
+    h("button", { class: "btn danger", onclick: async () => { if (await app.confirm(`Delete the profile “${p.name}”?`, "Delete profile", "Delete")) { await api.profileDelete(p); app.go("profiles"); } } }, "Delete")),
     h("p", { class: "muted small" }, `Created ${when(p.createdAt)} on ${p.createdOn}`),
     p.export ? h("p", { class: "small" }, `Export: ${p.export.categories?.join(", ") ?? `${p.export.selection.length} item(s)`}${p.export.alsoZip ? " + zip" : ""}`) : null,
     p.import ? h("p", { class: "small" }, `Import: ${p.import.categories.join(", ")}${p.import.includeSetup ? " + setup" : ""}${p.import.includePreferences ? " + preferences" : ""}; existing files: ${p.import.defaultPolicy ?? "ask"}`) : null);

@@ -11,13 +11,13 @@
 // License     : MIT
 // =============================================================================
 
-import { api, ImportResult, Mode, OpenedArchive, Placement, PlanArgs, PlanGroup, PlanView, Policy, pick, ManifestItem } from "./api.js";
-import { advisoryList, bytes, checkQuestion, clear, dangerIds, errorBox, estimateBox, footer, plural, h, hasBlocker, ProgressPanel, radioQuestion, spaceTable, steps, toggle, when } from "./dom.js";
+import { api, ImportResult, Mode, OpenedArchive, Placement, PlanArgs, PlanGroup, PlanView, Policy, pick, CatalogItem, ManifestItem } from "./api.js";
+import { advisoryList, bytes, checkQuestion, clear, dangerIds, errorBox, errorText, estimateBox, footer, plural, h, hasBlocker, ProgressPanel, radioQuestion, redrawInPlace, spaceTable, startAtTop, steps, toggle, when } from "./dom.js";
 import { beforeChanges, beforeChangesSentence } from "./disclaimer.js";
 import { repairCard } from "./repairui.js";
 import { app } from "./state.js";
 import { SelectionTree } from "./tree.js";
-import { chooseFoot, footNote, rememberSizes, Room, sizeSummary } from "./sizehint.js";
+import { coveredBy, footNote, rememberSizes, Room, sizeSummary, startSizes, swapFoot } from "./sizehint.js";
 
 /** Free space where ProPresenter keeps its files on this computer, looked up
  * once for each opened archive. */
@@ -27,14 +27,14 @@ async function loadRooms(): Promise<void> {
   const [docs, support] = await Promise.all([loc.docs, loc.support].map((p) => api.destinationInfo(p).catch(() => null)));
   const d = docs?.availableBytes ?? null;
   const s = support?.availableBytes ?? null;
-  // The same free figure almost always means the same drive: count both together.
-  ppRooms = d !== null && d === s
+  // On the same drive, both count together.
+  ppRooms = docs && docs.driveId === support?.driveId
     ? [{ label: "this computer's ProPresenter drive", free: d, roots: ["docs", "support"] }]
     : [{ label: "the drive with ProPresenter's data folder", free: d, roots: ["docs"] }, { label: "the drive with ProPresenter's app-support folder", free: s, roots: ["support"] }];
 }
 
 const GROUPS = [
-  { id: "library", cats: ["workspace"], title: "Workspace library (ProPresenter 22)", detail: "The library database and its list of workspaces. Replaces this computer's local workspaces; cloud workspaces here are left alone." },
+  { id: "library", cats: ["workspace"], title: "Workspace library (ProPresenter 22)", detail: "The library database and its list of workspaces. It comes in as a whole: it can replace this computer's local workspaces, never merge with them. Cloud workspaces here are left alone." },
   { id: "presentations", cats: ["libraries"], title: "Presentations (songs, sermons, announcements)", detail: "Everything in the archive's Libraries." },
   { id: "playlists", cats: ["playlists"], title: "Playlists (service orders)", detail: "" },
   { id: "themes", cats: ["themes"], title: "Themes / slide templates", detail: "" },
@@ -52,12 +52,19 @@ const POLICIES: { id: Policy; title: string; detail: string }[] = [
   { id: "skip", title: "Skip", detail: "Nothing from this item is imported." },
 ];
 
+/** The library is one database: files from two libraries can't be mixed. */
+const LIBRARY_POLICIES: Partial<Record<Policy, string>> = {
+  replace: "If this computer already has a library, the whole library is swapped for the incoming one (a library can't be merged). The old one is kept in the restore point.",
+  keepExisting: "If this computer already has a library, it stays exactly as it is and the incoming one isn't used (a library can't be merged).",
+};
+
 const STEP_NAMES = ["Open", "About", "Choose", "Outside files", "Existing files", "Review", "Import"];
 
 interface Flow {
   step: number;
   archive: OpenedArchive | null;
   openError: unknown;
+  openCancelled: boolean;
   mode: Mode | null;
   groups: Set<string>;
   groupsNotSure: boolean;
@@ -82,39 +89,60 @@ interface Flow {
   result: ImportResult | null;
   runError: unknown;
   undone: string | null;
+  undoError: unknown;
 }
 
 function newFlow(): Flow {
   return {
-    step: 0, archive: null, openError: null, mode: null, groups: new Set(), groupsNotSure: false, setup: null, prefs: null, selected: new Set(),
+    step: 0, archive: null, openError: null, openCancelled: false, mode: null, groups: new Set(), groupsNotSure: false, setup: null, prefs: null, selected: new Set(),
     everythingAcks: new Set(), placements: {}, chosenFolder: null, relink: false, includeThumbnails: false, basicPolicy: null, policies: {}, backup: null, backupFolder: null,
-    plan: null, planError: null, planning: false, acks: new Set(), dryRun: false, screenshot: null, result: null, runError: null, undone: null,
+    plan: null, planError: null, planning: false, acks: new Set(), dryRun: false, screenshot: null, result: null, runError: null, undone: null, undoError: null,
   };
 }
 
 let f = newFlow();
+let showing: () => boolean = () => false;
+
+/** For work that finishes later: true while this same import is on screen. */
+function current(): () => boolean {
+  const flow = f;
+  return () => f === flow && showing();
+}
 
 export function renderImport(): void {
   if (f.archive) void api.closeArchive(f.archive.id);
   f = newFlow();
-  draw();
+  showing = app.screen();
+  render();
 }
 
-function draw(): void {
+function render(): void {
   const view = app.view();
   clear(view);
   view.append(h("h1", {}, "Import a show"), steps(STEP_NAMES, f.step));
   [stepOpen, stepAbout, stepChoose, stepOutside, stepExisting, stepReview, stepRun][f.step](view);
 }
 
+/** Redraws this step in place (does nothing once another screen is open). */
+function draw(): void {
+  if (showing()) redrawInPlace(app.view(), render);
+}
+
 function go(step: number): void {
+  if (!showing()) return;
   f.step = step;
-  draw();
-  app.view().scrollTop = 0;
+  render();
+  startAtTop(app.view());
+  app.enter();
 }
 
 function items(): ManifestItem[] {
   return f.archive?.manifest.items ?? [];
+}
+
+/** Thumbnail folders inside another item in the archive. */
+function nestedThumbs(): CatalogItem[] {
+  return f.archive?.nestedThumbnails ?? [];
 }
 
 function tierOf(cat: string): string {
@@ -136,18 +164,23 @@ function stepOpen(view: HTMLElement): void {
     const panel = new ProgressPanel("Verifying the archive", "Every file's checksum is checked. Nothing on this computer is changed.");
     view.append(panel.el);
     app.busy = true;
+    f.openError = null;
+    f.openCancelled = false;
     try {
       f.archive = await api.openArchive(path, (u) => panel.update(u));
+      startSizes(f.archive.nestedThumbnails);
       ppRooms = null; // fresh free-space figures for each archive
       applyProfile();
       f.step = 1;
     } catch (e) {
-      f.openError = e;
+      if (errorText(e) === "Cancelled.") f.openCancelled = true;
+      else f.openError = e;
     } finally {
       app.busy = false;
       draw();
     }
   };
+  if (f.openCancelled) view.append(h("div", { class: "adv info", role: "status" }, "Cancelled. Nothing on this computer was changed."));
   if (f.openError) view.append(errorBox("This archive can't be used", f.openError), h("p", { class: "muted" }, "Damaged, incomplete or changed archives are refused. If it came through Dropbox, wait for syncing to finish and try again."));
   view.append(h("div", { class: "row" },
     h("button", { class: "btn primary", onclick: async () => open(await pick.folder("Choose a .roadie archive folder")) }, "Open a .roadie folder…"),
@@ -163,6 +196,7 @@ function applyProfile(): void {
     const t = tierOf(i.category);
     if ((t === "content" && p.categories.includes(i.category)) || (t === "setup" && p.includeSetup) || (t === "preferences" && p.includePreferences) || (i.category === "external" && p.includeExternal)) f.selected.add(i.key);
   }
+  if (p.categories.includes("thumbnails")) for (const t of nestedThumbs()) f.selected.add(t.key);
   if (p.defaultPolicy) f.basicPolicy = p.defaultPolicy;
   for (const i of items()) {
     const pol = p.policiesByCategory[i.category];
@@ -216,8 +250,10 @@ function prefsAllowed(): boolean {
 }
 
 function selection(): string[] {
+  // Thumbnails inside a chosen item come along only when asked for.
+  const withThumbs = (chosen: string[]) => (f.includeThumbnails ? [...chosen, ...nestedThumbs().map((t) => t.key).filter((t) => chosen.some((k) => t.startsWith(`${k}/`)))] : chosen);
   if (f.mode === "everything") {
-    return items().filter((i) => (tierOf(i.category) !== "preferences" || prefsAllowed()) && (i.category !== "thumbnails" || f.includeThumbnails)).map((i) => i.key);
+    return withThumbs(items().filter((i) => (tierOf(i.category) !== "preferences" || prefsAllowed()) && (i.category !== "thumbnails" || f.includeThumbnails)).map((i) => i.key));
   }
   if (f.mode === "advanced") return [...f.selected];
   const groups = f.groupsNotSure ? GROUPS.filter((g) => g.id !== "outside" && g.id !== "calendar").map((g) => g.id) : [...f.groups];
@@ -227,7 +263,7 @@ function selection(): string[] {
   if (f.setup === "yes") keys.push(...items().filter((i) => tierOf(i.category) === "setup").map((i) => i.key));
   if (f.prefs === "yes") keys.push(...items().filter((i) => tierOf(i.category) === "preferences").map((i) => i.key));
   if (f.includeThumbnails) keys.push(...items().filter((i) => i.category === "thumbnails").map((i) => i.key));
-  return keys;
+  return withThumbs(keys);
 }
 
 function chosenExternalGroups(): string[] {
@@ -245,13 +281,17 @@ function canLeaveChooser(): boolean {
 
 function nextFromChoose(): void {
   f.plan = null;
+  f.planError = null;
   go(chosenExternalGroups().length ? 3 : 4);
 }
 
 function stepChoose(view: HTMLElement): void {
   const src = sourceName();
   rememberSizes(items().map((i) => ({ key: i.key, category: i.category, bytes: i.bytes, fileCount: i.fileCount, isDirectory: true })));
-  if (!ppRooms) void loadRooms().then(() => app.view().querySelector(".choose-foot")?.replaceWith(chooseFooter()));
+  if (!ppRooms) {
+    const mine = current();
+    void loadRooms().then(() => { if (mine() && f.step === 2) swapFoot(app.view(), chooseFooter()); });
+  }
   if (f.mode === "basic") {
     const groups = GROUPS.filter((g) => g.cats.some((c) => presentCats().has(c)));
     view.append(checkQuestion(`What should this computer get from “${src}”?`, "Only what's in the archive is listed.",
@@ -288,9 +328,9 @@ function stepChoose(view: HTMLElement): void {
     }
   } else if (f.mode === "advanced") {
     view.append(h("p", { class: "lead" }, "Tick what to import. Expand folders to pick individual items. Nothing is ticked to start with."));
-    const roots = items().map((i) => ({ key: i.key, category: i.category, bytes: i.bytes, fileCount: i.fileCount, isDirectory: i.fileCount > 1 || i.category !== "preferences" }));
+    const roots = [...items().map((i) => ({ key: i.key, category: i.category, bytes: i.bytes, fileCount: i.fileCount, isDirectory: i.fileCount > 1 || i.category !== "preferences" })), ...nestedThumbs()];
     const tree = new SelectionTree(roots, f.selected, app.i.categories, (k) => api.children(k, f.archive!.id), () => {
-      app.view().querySelector(".choose-foot")?.replaceWith(chooseFooter());
+      swapFoot(app.view(), chooseFooter());
     });
     view.append(h("div", { class: "card" }, tree.el));
   } else {
@@ -305,22 +345,22 @@ function stepChoose(view: HTMLElement): void {
     }
   }
   if (f.mode !== "advanced") thumbnailsChoice(view);
-  view.append(chooseFooter());
+  view.append(...chooseFooter());
 }
 
 /** Thumbnail previews can travel inside the workspace library or on their
  * own; either way they only come in when asked for. */
 function thumbnailsChoice(view: HTMLElement): void {
-  const cats = presentCats();
-  if (!cats.has("thumbnails") && !cats.has("workspace")) return;
+  const thumbs = [...items().filter((i) => i.category === "thumbnails"), ...nestedThumbs()];
+  if (!thumbs.length) return;
   view.append(h("div", { class: "question" },
     h("h3", {}, "Thumbnail previews"),
-    h("p", { class: "help" }, "If the archive has preview images, they're left out unless you want them: ProPresenter makes them again by itself, it just takes a little while the first time."),
+    h("p", { class: "help" }, `The archive has ${bytes(thumbs.reduce((s, t) => s + t.bytes, 0))} of preview images. They're left out unless you want them. ProPresenter can normally make them again; it just takes a little while the first time.`),
     toggle("Bring thumbnail previews too", f.includeThumbnails, (on) => { f.includeThumbnails = on; f.plan = null; draw(); })));
 }
 
-function chooseFooter(): HTMLElement {
-  return chooseFoot(sizeSummary(selection(), app.i.categories, ppRooms ?? []), footer([{ label: "Back", onClick: () => go(1) }, { label: "Next", primary: true, disabled: !canLeaveChooser(), onClick: nextFromChoose }], footNote(selection())));
+function chooseFooter(): [HTMLElement, HTMLElement] {
+  return [sizeSummary(selection(), app.i.categories, { direction: "import", rooms: ppRooms ?? [] }), footer([{ label: "Back", onClick: () => go(1) }, { label: "Next", primary: true, disabled: !canLeaveChooser(), onClick: nextFromChoose }], footNote(selection()))];
 }
 
 // MARK: - Outside files ----------------------------------------------------------------------------
@@ -340,6 +380,7 @@ function stepOutside(view: HTMLElement): void {
     const g = f.archive!.externalGroups.find((x) => x.key === key)!;
     view.append(radioQuestion(`${g.title} (${g.files} files, ${bytes(g.bytes)})`, null, [
       ...(g.sameLocationAllowed ? [{ id: "same", title: "The same place", detail: "The matching folder for this computer's user (or the same-named drive)." }] : []),
+      ...(!g.sameLocationAllowed && g.networkShare ? [{ id: "same", title: "The same network share", detail: "Roadie contacts the share only if you choose this. It has to be reachable from this computer." }] : []),
       { id: "folder", title: "A folder I choose", detail: "Kept together under the folder below." },
       { id: "skip", title: "Don't bring these" },
       { id: "notSure", title: "Not sure", detail: g.sameLocationAllowed ? "The same place, adjusted for this computer's user." : "Into the folder you choose below.", safe: true },
@@ -355,7 +396,7 @@ function stepOutside(view: HTMLElement): void {
       h("p", { class: "help" }, "Each changed file is saved in the restore point first, so Undo puts it back. ProPresenter's workspace database is never edited.")));
   }
   const answered = chosenExternalGroups().every((k) => f.placements[k]);
-  view.append(footer([{ label: "Back", onClick: () => go(2) }, { label: "Next", primary: true, disabled: !answered || (needsFolder && !f.chosenFolder), onClick: () => { f.plan = null; go(4); } }]));
+  view.append(footer([{ label: "Back", onClick: () => go(2) }, { label: "Next", primary: true, disabled: !answered || (needsFolder && !f.chosenFolder), onClick: () => { f.plan = null; f.planError = null; go(4); } }]));
 }
 
 // MARK: - Existing files ---------------------------------------------------------------------------
@@ -396,10 +437,11 @@ function stepExisting(view: HTMLElement): void {
       f.planning = true;
       const panel = new ProgressPanel("Comparing with this computer", "Reading only. Nothing is changed.");
       view.append(panel.el);
+      const flow = f;
       api.importPlan(planArgs(), (u) => panel.update(u))
-        .then((p) => { f.plan = p; })
-        .catch((e) => { f.planError = e; })
-        .finally(() => { f.planning = false; draw(); });
+        .then((p) => { flow.plan = p; })
+        .catch((e) => { flow.planError = e; })
+        .finally(() => { flow.planning = false; if (f === flow) draw(); });
     }
     return;
   }
@@ -415,12 +457,12 @@ function stepExisting(view: HTMLElement): void {
     view.append(h("div", { class: "success" }, "None of this exists on this computer yet. Everything will simply be added."));
   } else if (f.mode === "basic") {
     view.append(existingSummary(touching));
-    view.append(radioQuestion("Some of this already exists on this computer. What should happen?", null,
+    view.append(radioQuestion("Some of this already exists on this computer. What should happen?", touching.some((g) => g.library) ? "The workspace library can't be merged: it's either kept or swapped as a whole." : null,
       [...POLICIES.filter((p) => p.id !== "skip").map((p) => ({ id: p.id, title: p.title, detail: p.detail })),
         { id: "notSure", title: "Not sure", detail: "Replace changed files. Everything replaced is kept in the restore point.", safe: true }],
       f.basicPolicy, (id) => { f.basicPolicy = id; replan(); }));
   } else {
-    for (const g of groups) view.append(groupEditor(g, plan.summaries[g.key] ?? ""));
+    for (const g of groups) view.append(groupEditor(g, plan.summaries[g.key] ?? "", plan.plan.clearRefused.includes(g.key)));
   }
   if (plan.displacedCount > 0) {
     const q = radioQuestion(`Also save a backup copy of the ${plan.displacedCount} file(s) that will be replaced or cleared?`, "The restore point already keeps them on this computer. An extra copy can go to Dropbox or a drive as well.", [
@@ -449,12 +491,14 @@ function existingSummary(groups: PlanGroup[]): HTMLElement {
   })));
 }
 
-function groupEditor(g: PlanGroup, summary: string): HTMLElement {
+function groupEditor(g: PlanGroup, summary: string, refused: boolean): HTMLElement {
   const box = h("div", { class: "question" }, h("h3", {}, g.key));
-  const sel = h("select", {}, POLICIES.filter((p) => p.id !== "clearAndReplace" || g.key.split("/")[0] !== "external").map((p) => h("option", { value: p.id }, p.title)));
+  const sel = h("select", { "aria-label": `Existing files in ${g.key}` }, POLICIES.filter((p) => p.id !== "clearAndReplace" || g.key.split("/")[0] !== "external").map((p) => h("option", { value: p.id }, p.title)));
   sel.value = g.policy;
   sel.addEventListener("change", () => { f.policies[g.key] = sel.value as Policy; replan(); });
-  box.append(h("div", { class: "row" }, h("label", {}, "Existing files: "), sel), h("p", { class: "help" }, POLICIES.find((p) => p.id === g.policy)?.detail ?? ""), h("p", {}, summary));
+  box.append(h("div", { class: "row" }, h("span", {}, "Existing files: "), sel),
+    h("p", { class: "help" }, (g.library ? LIBRARY_POLICIES[g.policy] : null) ?? POLICIES.find((p) => p.id === g.policy)?.detail ?? ""), h("p", {}, summary),
+    refused ? h("p", { class: "size-warn" }, "This can't be cleared: nothing from the archive would take its place, so this computer's files stay.") : "");
   const list = (title: string, names: string[]) => names.length ? h("details", {}, h("summary", {}, `${title} (${names.length})`), h("ul", {}, names.slice(0, 300).map((n) => h("li", { class: "mono small" }, n)), names.length > 300 ? h("li", { class: "muted" }, `…and ${names.length - 300} more`) : null)) : null;
   box.append(h("div", {},
     list("Different here (would be replaced)", g.files.filter((x) => x.state === "changed" || x.state === "blocked").map((x) => x.payloadPath)),
@@ -490,34 +534,37 @@ function stepReview(view: HTMLElement): void {
   saveProfileBox(view);
   const blocked = hasBlocker(plan.advisories) && !f.dryRun;
   const unacked = dangerIds(plan.advisories).some((id) => !f.acks.has(id)) && !f.dryRun;
+  const nothing = !plan.writeCount && !plan.displacedCount && !f.dryRun;
   if (!f.dryRun) view.append(beforeChanges());
   view.append(footer([
     { label: "Back", onClick: () => go(4) },
-    { label: f.dryRun ? "Run dry run" : "Import", primary: true, disabled: blocked || unacked, onClick: async () => {
+    { label: f.dryRun ? "Run dry run" : "Import", primary: true, disabled: blocked || unacked || nothing, onClick: async () => {
       if (!f.dryRun) {
-        const ok = await pick.ask(`Import ${plan.writeCount} file(s) from “${sourceName()}”? A restore point is made first, so you can undo it.${beforeChangesSentence()}`, "Import", "Import");
-        if (!ok) return;
+        const mine = current();
+        const ok = await app.confirm(`Import ${plan.writeCount} file(s) from “${sourceName()}”? A restore point is made first, so you can undo it.${beforeChangesSentence()}`, "Import", "Import");
+        if (!ok || !mine() || f.step !== 5) return;
       }
       go(6);
     } },
-  ], blocked ? "Fix the items marked “Can't continue” first." : unacked ? "Tick “I understand” on each warning." : "ProPresenter must be closed while importing."));
+  ], blocked ? "Fix the items marked “Can't continue” first." : unacked ? "Tick “I understand” on each warning." : nothing ? "There's nothing to import: with these choices, everything stays as it is." : "ProPresenter must be closed while importing."));
 }
 
 function saveProfileBox(view: HTMLElement): void {
-  const nameIn = h("input", { placeholder: "Profile name" });
+  const nameIn = h("input", { "aria-label": "Profile name", placeholder: "Profile name" });
   view.append(h("details", {}, h("summary", {}, "Save these choices as a profile"), h("div", { class: "question" },
     h("p", { class: "help" }, "Saved by category, so it works with future archives too."), nameIn, " ",
     h("button", { class: "btn", onclick: async () => {
       if (!nameIn.value.trim()) return;
       const sel = selection();
       const cats = [...new Set(items().filter((i) => sel.some((k) => k === i.key || k.startsWith(`${i.key}/`))).map((i) => i.category))];
+      if (nestedThumbs().some((t) => sel.some((k) => k === t.key || coveredBy(t.key, k)))) cats.push("thumbnails");
       const placements: Record<string, Placement> = {};
       for (const k of chosenExternalGroups()) placements[k] = placementFor(k);
       const byCat: Record<string, Policy> = {};
       for (const [k, v] of Object.entries(f.policies)) { const c = items().find((i) => i.key === k)?.category; if (c) byCat[c] = v; }
       const backup = await pick.folder("Optionally also save a copy (Cancel to skip)");
       await api.profileSave({ schemaVersion: 1, id: "", name: nameIn.value.trim(), kind: "import", createdAt: "", createdOn: "", export: null,
-        import: { mode: f.mode, categories: cats.filter((c) => tierOf(c) === "content"), includeSetup: cats.some((c) => tierOf(c) === "setup"), includePreferences: cats.some((c) => tierOf(c) === "preferences"),
+        import: { mode: f.mode, categories: [...new Set(cats)].filter((c) => tierOf(c) === "content"), includeSetup: cats.some((c) => tierOf(c) === "setup"), includePreferences: cats.some((c) => tierOf(c) === "preferences"),
           defaultPolicy: defaultPolicy(), policiesByCategory: byCat, extraBackupFolder: wantsBackup() ? f.backupFolder : null, includeExternal: cats.includes("external"), externalPlacements: placements, externalFolder: f.chosenFolder } }, backup);
       nameIn.value = "";
     } }, "Save profile"))));
@@ -528,8 +575,8 @@ function saveProfileBox(view: HTMLElement): void {
 function stepRun(view: HTMLElement): void {
   if (f.result) return done(view, f.result);
   if (f.runError) {
-    view.append(errorBox("The import didn't finish", f.runError), h("p", {}, "Roadie undid everything it had changed, so this computer is as it was. The log has the details."));
-    view.append(footer([{ label: "Back to review", onClick: () => { f.runError = null; go(5); } }]));
+    view.append(errorBox("The import didn't finish", f.runError), h("p", {}, "The log has the details. If the message says anything still needs undoing, open Restore points."));
+    view.append(footer([{ label: "Restore points", onClick: () => { void app.refresh().then(() => app.go("restore")); } }, { label: "Back to review", onClick: () => { f.runError = null; go(5); } }]));
     return;
   }
   const panel = new ProgressPanel(f.dryRun ? "Dry run" : "Importing", "A restore point is saved first. If anything goes wrong, every change is rolled back automatically.")
@@ -586,30 +633,34 @@ function done(view: HTMLElement, r: ImportResult): void {
         return `Put back ${plural(x.repaired, "file")} from the archive; all ${plural(x.verified, "imported file")} verified. The repair has its own restore point (${x.restorePoint.id}), so it can be undone too.`;
       },
       fullRetry: async () => {
-        if (!(await pick.ask(`Undo this import, then go back to compare and review it again with the same choices?${beforeChangesSentence()}`, "Redo the whole import", "Undo and redo"))) return;
+        if (!(await app.confirm(`Undo this import, then go back to compare and review it again with the same choices?${beforeChangesSentence()}`, "Redo the whole import", "Undo and redo"))) return;
         const panel = new ProgressPanel("Undoing", "Putting the originals back before redoing the import.", false);
         app.view().append(panel.el);
         app.busy = true;
+        f.undoError = null;
         try {
           await api.restoreUndo(rp.id, (u) => panel.update(u));
           f.result = null; f.plan = null; f.acks = new Set();
           app.busy = false;
           go(4);
         } catch (e) {
+          f.undoError = e;
           app.busy = false;
-          app.view().append(errorBox("Undo didn't finish", e));
+          draw();
         }
       },
     }));
   }
+  if (f.undoError) view.append(errorBox("Undo didn't finish", f.undoError));
   if (f.undone) view.append(h("div", { class: "success" }, `Undone. That undo is restore point ${f.undone} (undo it to redo).`));
   view.append(h("div", { class: "row" },
     rp && !f.undone ? h("button", { class: "btn danger", onclick: async () => {
-      if (!(await pick.ask(`Undo this import and put everything back as it was?${beforeChangesSentence()}`, "Undo import", "Undo"))) return;
+      if (!(await app.confirm(`Undo this import and put everything back as it was?${beforeChangesSentence()}`, "Undo import", "Undo"))) return;
       const panel = new ProgressPanel("Undoing", "Putting the originals back.", false);
       view.append(panel.el);
       app.busy = true;
-      try { f.undone = (await api.restoreUndo(rp.id, (u) => panel.update(u))).id; } catch (e) { view.append(errorBox("Undo didn't finish", e)); } finally { app.busy = false; draw(); }
+      f.undoError = null;
+      try { f.undone = (await api.restoreUndo(rp.id, (u) => panel.update(u))).id; } catch (e) { f.undoError = e; } finally { app.busy = false; draw(); }
     } }, "Undo this import") : null,
     h("button", { class: "btn", onclick: () => api.reveal(r.log) }, "Show the log"),
     r.backupPackage ? h("button", { class: "btn", onclick: () => api.reveal(r.backupPackage!) }, "Show the backup copy") : null));

@@ -19,7 +19,7 @@ use crate::archive::{self, ChecksumList, Manifest, Seal};
 use crate::engine::Engine;
 use crate::error::{Result, RoadieError};
 use crate::external::ExternalRootTag;
-use crate::model::{ItemKey, Locations, Root};
+use crate::model::{CatalogItem, ItemKey, Locations, Root};
 use crate::paths::{self, file_kind, FileKind};
 use crate::space::{self, SpaceNeed};
 use crate::support::{self, Cancel, Phase, Progress, RunLog};
@@ -44,9 +44,67 @@ pub struct ValidatedArchive {
     pub program_files: Vec<String>,
     /// Temporary folder to delete when done (zips only).
     pub extracted_to: Option<PathBuf>,
+    /// Listed name -> name on disk, where they're spelled with different
+    /// Unicode forms (a USB stick or share can change that on the way).
+    pub respelled: BTreeMap<String, String>,
 }
 
 impl ValidatedArchive {
+    /// Where a listed file ("payload/docs/x") really is.
+    pub fn file_path(&self, listed: &str) -> PathBuf {
+        paths::join_rel(&self.package, self.respelled.get(listed).map_or(listed, |s| s.as_str()))
+    }
+
+    /// The same, for a path below payload/ ("docs/x").
+    pub fn payload_file(&self, below: &str) -> PathBuf {
+        self.file_path(&format!("{}/{below}", archive::PAYLOAD))
+    }
+
+    /// Workspace thumbnail folders that travel inside another item, as
+    /// items of their own (so they can be chosen, and their size shown).
+    pub fn nested_thumbnail_items(&self) -> Vec<CatalogItem> {
+        let size = |k: &ItemKey| {
+            let files = self.files_under(k);
+            (files.iter().map(|(p, _)| std::fs::metadata(self.payload_file(p)).map(|m| m.len()).unwrap_or(0)).sum(), files.len() as u64)
+        };
+        let item = |key: ItemKey| {
+            let (bytes, file_count) = size(&key);
+            CatalogItem { category: crate::model::ItemCategory::Thumbnails, key, bytes, file_count, is_directory: true }
+        };
+        self.nested_thumbnails().into_iter().map(item).collect()
+    }
+
+    /// Workspace thumbnail folders that travel inside another item.
+    pub fn nested_thumbnails(&self) -> Vec<ItemKey> {
+        let mut found = BTreeSet::new();
+        for p in self.checksums.keys().map(|p| &p[archive::PAYLOAD.len() + 1..]).filter(|p| crate::import::is_thumbnail_payload(p)) {
+            let folder: Vec<&str> = p.split('/').take(4).collect();
+            if let Ok(k) = ItemKey::parse(&folder.join("/")) {
+                found.insert(k);
+            }
+        }
+        found.into_iter().filter(|k| !self.manifest.items.iter().any(|i| i.key == *k)).collect()
+    }
+
+    /// Items one level inside `key`, from the archive's own list.
+    pub fn children(&self, key: &ItemKey) -> Vec<CatalogItem> {
+        let prefix = format!("{}/{key}/", archive::PAYLOAD);
+        let mut found: BTreeMap<&str, (u64, u64, bool)> = BTreeMap::new();
+        for path in self.checksums.keys().filter(|p| p.starts_with(&prefix)) {
+            let (name, dir) = path[prefix.len()..].split_once('/').map_or((&path[prefix.len()..], false), |(n, _)| (n, true));
+            let e = found.entry(name).or_insert((0, 0, dir));
+            e.0 += std::fs::metadata(self.file_path(path)).map(|m| m.len()).unwrap_or(0);
+            e.1 += 1;
+        }
+        let item = |(name, (bytes, file_count, is_directory)): (&str, (u64, u64, bool))| {
+            let key = key.child(name).ok()?;
+            Some(CatalogItem { category: crate::scan::category_for(&key), key, bytes, file_count, is_directory })
+        };
+        let mut out: Vec<CatalogItem> = found.into_iter().filter_map(item).collect();
+        out.sort_by_key(|i| i.key.path.to_lowercase());
+        out
+    }
+
     pub fn payload(&self) -> PathBuf {
         self.package.join(archive::PAYLOAD)
     }
@@ -74,33 +132,73 @@ impl Drop for ValidatedArchive {
     }
 }
 
-/// Executable bit, "#!", Mach-O or Windows "MZ" header.
 /// Extensions that run when opened (scripts, shortcuts, installers, apps).
-pub const PROGRAM_EXTENSIONS: [&str; 24] = [
-    "exe", "com", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msi", "msp", "scr", "lnk", "url", "hta", "cpl",
-    "app", "command", "sh", "pkg", "dmg",
+pub const PROGRAM_EXTENSIONS: [&str; 41] = [
+    "exe",
+    "com",
+    "bat",
+    "cmd",
+    "ps1",
+    "psm1",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "wsh",
+    "msi",
+    "msp",
+    "scr",
+    "lnk",
+    "url",
+    "hta",
+    "cpl",
+    "pif",
+    "reg",
+    "jar",
+    "msc",
+    "xll",
+    "settingcontent-ms",
+    "appref-ms",
+    "gadget",
+    "chm", // Windows
+    "app",
+    "command",
+    "sh",
+    "pkg",
+    "dmg",
+    "scpt",
+    "scptd",
+    "applescript",
+    "terminal",
+    "inetloc",
+    "fileloc",
+    "workflow",
+    "py",
 ];
 
+/// A script, shortcut, installer or program, judged by its extension and
+/// its first bytes ("#!", Mach-O, Windows "MZ", ELF). The executable
+/// permission isn't used: Macs can report it for every file on a FAT or
+/// exFAT USB stick and on some network shares.
 pub fn looks_like_program(path: &Path) -> bool {
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     if PROGRAM_EXTENSIONS.contains(&ext.as_str()) {
         return true;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(m) = std::fs::symlink_metadata(path) {
-            if m.is_file() && m.permissions().mode() & 0o111 != 0 {
-                return true;
-            }
-        }
-    }
-    let mut head = [0u8; 4];
+    let mut head = [0u8; 8];
     let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
     let h = &head[..n];
-    const MACHO: [[u8; 4]; 5] =
-        [[0xFE, 0xED, 0xFA, 0xCE], [0xFE, 0xED, 0xFA, 0xCF], [0xCE, 0xFA, 0xED, 0xFE], [0xCF, 0xFA, 0xED, 0xFE], [0xCA, 0xFE, 0xBA, 0xBE]];
-    h.starts_with(b"#!") || h.starts_with(b"MZ") || MACHO.iter().any(|m| h == m)
+    const MAGIC: [[u8; 4]; 7] = [
+        [0xFE, 0xED, 0xFA, 0xCE],
+        [0xFE, 0xED, 0xFA, 0xCF],
+        [0xCE, 0xFA, 0xED, 0xFE],
+        [0xCF, 0xFA, 0xED, 0xFE],
+        [0xCA, 0xFE, 0xBA, 0xBE],
+        [0xCA, 0xFE, 0xBA, 0xBF],
+        [0x7F, b'E', b'L', b'F'],
+    ];
+    h.starts_with(b"#!") || h.starts_with(b"MZ") || MAGIC.iter().any(|m| h.starts_with(m))
 }
 
 /// A real property list: binary ("bplist0") or XML with a <plist> root.
@@ -113,7 +211,6 @@ pub fn looks_like_plist(data: &[u8]) -> bool {
     (trimmed.starts_with("<?xml") || trimmed.starts_with("<!DOCTYPE plist") || trimmed.starts_with("<plist")) && head.contains("<plist")
 }
 
-/// Checks one zip entry name; returns the cleaned name.
 /// A place an archive may name: never ProPresenter's own program, license
 /// or Bible folders, never a ProPresenter Cloud workspace, only ProPresenter's
 /// own preference files, and well-formed outside-file groups.
@@ -125,7 +222,7 @@ fn check_place(key: &ItemKey, is_file: bool) -> Result<()> {
             "{key} is in a place Roadie never writes to (ProPresenter's own program or license files)"
         )));
     }
-    if comps.iter().any(|c| c.to_ascii_lowercase().ends_with(".cloud")) {
+    if is_file && key.root != Root::External && crate::scan::is_cloud_marker(key.name()) {
         return Err(RoadieError::ForbiddenFileType(format!("{key} belongs to a ProPresenter Cloud workspace, which Roadie never copies")));
     }
     match key.root {
@@ -146,6 +243,7 @@ fn check_place(key: &ItemKey, is_file: bool) -> Result<()> {
     Ok(())
 }
 
+/// Checks one zip entry name; returns the cleaned name.
 fn check_zip_name(name: &str) -> Result<String> {
     let bad = || RoadieError::UnsafePath(format!("zip entry {name:?}"));
     if name.is_empty() || name.starts_with('/') || name.contains('\\') || name.chars().any(|c| (c as u32) < 0x20) {
@@ -277,6 +375,20 @@ fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
     std::fs::read(path).map_err(RoadieError::from)
 }
 
+/// Reads a package's manifest and checksum list after checking the seal
+/// over both. (The files themselves are checked by `validate_package`.)
+pub fn read_sealed(package: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
+    let manifest = read_limited(&package.join(archive::MANIFEST), archive::MAX_MANIFEST_BYTES)?;
+    let checksums = read_limited(&package.join(archive::CHECKSUMS), archive::MAX_CHECKSUM_BYTES)?;
+    let seal_data = read_limited(&package.join(archive::SEAL), 1 << 20)?;
+    let seal: Seal =
+        serde_json::from_slice(&seal_data).map_err(|e| RoadieError::ArchiveInvalid(format!("Seal.json can't be read ({e}).")))?;
+    if support::sha256_bytes(&manifest) != seal.manifest_sha256 || support::sha256_bytes(&checksums) != seal.checksums_sha256 {
+        return Err(RoadieError::ArchiveTampered);
+    }
+    Ok((manifest, checksums))
+}
+
 /// Every check except the per-file hashes' meaning for the receiving side.
 pub fn validate_package(
     package: &Path,
@@ -292,14 +404,7 @@ pub fn validate_package(
     progress.begin(Phase::Validating, 0, 0);
 
     // 1. Seal over manifest and checksum list.
-    let manifest_data = read_limited(&package.join(archive::MANIFEST), archive::MAX_MANIFEST_BYTES)?;
-    let checksum_data = read_limited(&package.join(archive::CHECKSUMS), archive::MAX_CHECKSUM_BYTES)?;
-    let seal_data = read_limited(&package.join(archive::SEAL), 1 << 20)?;
-    let seal: Seal =
-        serde_json::from_slice(&seal_data).map_err(|e| RoadieError::ArchiveInvalid(format!("Seal.json can't be read ({e}).")))?;
-    if support::sha256_bytes(&manifest_data) != seal.manifest_sha256 || support::sha256_bytes(&checksum_data) != seal.checksums_sha256 {
-        return Err(RoadieError::ArchiveTampered);
-    }
+    let (manifest_data, checksum_data) = read_sealed(package)?;
     let probe: serde_json::Value =
         serde_json::from_slice(&manifest_data).map_err(|e| RoadieError::ArchiveInvalid(format!("Manifest.json can't be read ({e}).")))?;
     let version = probe.get("formatVersion").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
@@ -333,6 +438,12 @@ pub fn validate_package(
     // place. And each item's file count must match the checksum list.
     for item in &manifest.items {
         check_place(&item.key, false)?;
+        if item.key.root == Root::Support && crate::restore::is_private_pref(Path::new(&item.key.path)) {
+            return Err(RoadieError::ForbiddenFileType(format!("{} is one computer's own private settings", item.key)));
+        }
+        if item.category != crate::scan::category_for(&item.key) {
+            return Err(RoadieError::ArchiveInvalid(format!("{} is labelled as something it isn't.", item.key)));
+        }
         let count =
             checksums.keys().filter(|p| ItemKey::parse(&p[archive::PAYLOAD.len() + 1..]).is_ok_and(|k| item.key.contains(&k))).count()
                 as u64;
@@ -352,10 +463,26 @@ pub fn validate_package(
         FileKind::Missing if checksums.is_empty() => {}
         _ => return Err(RoadieError::ArchiveInvalid("The payload folder is missing.".into())),
     }
-    let listed: BTreeSet<&String> = checksums.keys().collect();
-    let present: BTreeSet<&String> = on_disk.keys().collect();
-    let extra: Vec<String> = present.difference(&listed).map(|s| s.to_string()).collect();
-    let missing: Vec<String> = listed.difference(&present).map(|s| s.to_string()).collect();
+    // Compared in one Unicode form: the same accented name can come back
+    // from a USB stick or a share spelled the other way.
+    let mut by_form: BTreeMap<String, &String> = BTreeMap::new();
+    for p in on_disk.keys() {
+        if let Some(twin) = by_form.insert(paths::nfc(p), p) {
+            return Err(RoadieError::ArchiveInvalid(format!("Two files have the same name once accents are compared: {twin} and {p}.")));
+        }
+    }
+    let mut respelled = BTreeMap::new();
+    let mut missing = Vec::new();
+    for listed in checksums.keys() {
+        match by_form.remove(&paths::nfc(listed)) {
+            Some(disk) if disk == listed => {}
+            Some(disk) => {
+                respelled.insert(listed.clone(), disk.clone());
+            }
+            None => missing.push(listed.clone()),
+        }
+    }
+    let extra: Vec<String> = by_form.into_values().cloned().collect();
     if !extra.is_empty() {
         return Err(RoadieError::UnexpectedFiles(extra));
     }
@@ -370,7 +497,7 @@ pub fn validate_package(
     let mut programs = Vec::new();
     for (path, expected) in &checksums {
         cancel.check()?;
-        let full = paths::join_rel(package, path);
+        let full = paths::join_rel(package, respelled.get(path).unwrap_or(path));
         progress.set_item(path);
         let digest = support::sha256_file_progress(&full, progress, cancel)?;
         if &digest != expected {
@@ -387,7 +514,7 @@ pub fn validate_package(
 
     // 5. Preference files must really be property lists.
     for path in checksums.keys().filter(|p| p.starts_with("payload/prefs/")) {
-        let data = read_limited(&paths::join_rel(package, path), 64 << 20)?;
+        let data = read_limited(&paths::join_rel(package, respelled.get(path).unwrap_or(path)), 64 << 20)?;
         if !looks_like_plist(&data) {
             return Err(RoadieError::ForbiddenFileType(format!("{path} isn't a valid preferences file")));
         }
@@ -403,6 +530,7 @@ pub fn validate_package(
         checksums,
         program_files: programs,
         extracted_to,
+        respelled,
     })
 }
 

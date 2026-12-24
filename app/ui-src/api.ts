@@ -9,7 +9,6 @@
 // License     : MIT
 // =============================================================================
 
-/* eslint-disable @typescript-eslint/no-explicit-any */
 const T = (window as any).__TAURI__;
 
 export type Platform = "macos" | "windows" | "other";
@@ -165,6 +164,8 @@ export interface DestinationInfo {
   maxFileBytes: number | null;
   cloudProvider: string | null;
   writable: boolean;
+  /** Same value for folders on the same drive. */
+  driveId: string;
 }
 export interface Destination { title: string; info: DestinationInfo }
 
@@ -221,7 +222,7 @@ export interface KnownSystem {
   isThisComputer: boolean;
 }
 
-export interface ExternalGroupInfo { key: string; title: string; sameLocationAllowed: boolean; files: number; bytes: number }
+export interface ExternalGroupInfo { key: string; title: string; sameLocationAllowed: boolean; networkShare: boolean; files: number; bytes: number }
 
 export interface OpenedArchive {
   id: string;
@@ -232,6 +233,8 @@ export interface OpenedArchive {
   programFiles: string[];
   knownSource: KnownSystem | null;
   externalGroups: ExternalGroupInfo[];
+  /** Thumbnail folders that travel inside another item. */
+  nestedThumbnails: CatalogItem[];
 }
 
 export interface PlannedFile { payloadPath: string; destination: string; size: number; state: "new" | "changed" | "identical" | "blocked" }
@@ -244,9 +247,11 @@ export interface PlanGroup {
   existingOnly: string[];
   policy: Policy;
   placement: Placement | null;
+  /** Part of the workspace library: kept or swapped as one unit. */
+  library: boolean;
 }
 export interface PlanView {
-  plan: { groups: PlanGroup[]; excludedProgramFiles: string[]; skippedNames: [string, string][]; thumbnailsLeftOut: number; keptPrivate: string[] };
+  plan: { groups: PlanGroup[]; excludedProgramFiles: string[]; skippedNames: [string, string][]; thumbnailsLeftOut: number; keptPrivate: string[]; clearRefused: string[] };
   summaries: Record<string, string>;
   writeCount: number;
   writeBytes: number;

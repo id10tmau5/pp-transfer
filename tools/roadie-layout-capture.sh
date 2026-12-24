@@ -237,6 +237,17 @@ tree_report() {
 }
 
 # -----------------------------------------------------------------------------
+# safe_ext: ".ext" for a real-looking file type, nothing otherwise
+#   ("Dr. Eulogy Jones" has no file type; its end is part of a name).
+# -----------------------------------------------------------------------------
+safe_ext() {
+    local e="${1##*.}"
+    [ "$e" = "$1" ] && return 0
+    printf '%s' "$e" | grep -Eq '^[A-Za-z0-9_-]{1,12}$' && printf '.%s' "$e"
+    return 0
+}
+
+# -----------------------------------------------------------------------------
 # fingerprint_report: format fingerprints for app-made files (config/support)
 #   Lists safe-looking file names; user-named files become file-NNN.ext.
 # -----------------------------------------------------------------------------
@@ -262,7 +273,7 @@ fingerprint_report() {
         if [ "$SHOW_NAMES" -eq 1 ] || { [ "$user_named" -eq 0 ] && printf '%s' "$name" | grep -Eq '^[A-Za-z0-9._-]{1,40}$'; }; then
             shown="$name"
         else
-            shown="file-$(short_hash "$rel")${ext:+.$ext}"
+            shown="file-$(short_hash "$rel")$(safe_ext "$name")"
         fi
         f="$root/$rel"
         if [ -L "$f" ]; then
@@ -285,6 +296,7 @@ format_census() {
         list_files_with_sizes "$root" | grep -Ev "$APP_OWN" | while IFS="$TAB" read -r size rel; do
             name="${rel##*/}"; ext="${name##*.}"; [ "$ext" = "$name" ] && ext="(none)"
             is_media_ext "$ext" && continue
+            [ "$ext" = "(none)" ] || { ext="$(safe_ext "$name")"; ext="${ext#.}"; [ -n "$ext" ] || ext="(odd)"; }
             printf '%s\t%s\n' "$(printf '%s' "$ext" | tr '[:upper:]' '[:lower:]')" "$root/$rel"
         done
     done | awk -F'\t' '{ if (++seen[$1] <= 25) print }' | \

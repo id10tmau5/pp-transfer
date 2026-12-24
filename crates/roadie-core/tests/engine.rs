@@ -5,7 +5,8 @@
 //               verification and tamper detection, zips (including "zip
 //               slip"), every import policy, rollback after a failure,
 //               interrupted-import recovery, undo and undo-of-undo, outside
-//               files with link updates, and the free-space preflight.
+//               files with link updates, the free-space preflight, and one
+//               regression test for every defect found in review.
 // Author      : Rocky Cooper (id10tmau5)
 // Version     : 1.0.0
 // Created     : 2026-12-21
@@ -591,7 +592,7 @@ fn nothing_changes_until_the_disclaimer_is_accepted() {
 }
 
 /// ProPresenter 22 on a Mac: a classic workspace, two cloud workspaces and
-/// ProPresenter's own program files, as on the church Mac.
+/// ProPresenter's own program files, as on a real Mac.
 fn mac22(fx: &Fx) {
     let s = &fx.engine.locations.support;
     let w = s.join("UserWorkspaces/ProPresenter");
@@ -719,7 +720,7 @@ fn archives_cant_reach_program_bible_or_cloud_folders() {
     let pkg = export_to(&fx, &["docs/Themes"], &out, false).package.unwrap();
     // Rename the payload into forbidden places; validation must refuse
     // these before checksums matter.
-    for bad in ["support/Helpers", "support/RVBibles/v2", "support/Workspaces/x/y.cloud"] {
+    for bad in ["support/Helpers", "support/RVBibles/v2"] {
         let copy = fx.root.join(format!("copy-{}", bad.replace('/', "_")));
         let _ = fs::remove_dir_all(&copy);
         std::process::Command::new("cp").arg("-R").arg(&pkg).arg(&copy).status().unwrap();
@@ -1011,16 +1012,14 @@ fn repair_from_the_archive_alone_handles_outside_files_and_thumbnails() {
     let mut req = ExportRequest::new(vec![key("docs/Libraries")], out.clone());
     req.external_references = refs;
     let pkg = export::run(&src.engine, &req, &Progress::silent(), &Cancel::new()).unwrap().package.unwrap();
-    let m: roadie_core::archive::Manifest = serde_json::from_slice(&fs::read(pkg.join("Manifest.json")).unwrap()).unwrap();
-    let rq = repair::request_from_archive(&pkg, &m).unwrap();
+    let rq = repair::request_from_archive(&src.engine, &pkg, &Progress::silent(), &Cancel::new()).unwrap();
     repair::check_export(&src.engine, &pkg, &rq, None, &Progress::silent(), &Cancel::new()).expect("outside files don't break repair");
 
     let s = src.engine.locations.support.clone();
     write(&s.join("Workspaces/W/DocumentStore/db"), b"db");
     write(&s.join("Workspaces/W/Thumbnails/t.png"), b"t");
     let pkg2 = export_to(&src, &["support/Workspaces", "support/Workspaces/W/Thumbnails"], &src.root.join("out2"), false).package.unwrap();
-    let m2: roadie_core::archive::Manifest = serde_json::from_slice(&fs::read(pkg2.join("Manifest.json")).unwrap()).unwrap();
-    let rq2 = repair::request_from_archive(&pkg2, &m2).unwrap();
+    let rq2 = repair::request_from_archive(&src.engine, &pkg2, &Progress::silent(), &Cancel::new()).unwrap();
     let c2 = repair::check_export(&src.engine, &pkg2, &rq2, None, &Progress::silent(), &Cancel::new()).unwrap();
     assert!(c2.removed.is_empty(), "thumbnails chosen at export aren't seen as removed: {:?}", c2.removed);
 }
@@ -1037,4 +1036,403 @@ fn configuration_with_only_content_parts_is_still_opened_up() {
     assert_eq!(c["support/UserWorkspaces/ProPresenter/Configuration/Calendar"], ItemCategory::Calendar);
     assert_eq!(c["support/UserWorkspaces/ProPresenter/Configuration/Groups"], ItemCategory::Organization);
     assert!(!c.contains_key("support/UserWorkspaces/ProPresenter/Configuration"));
+}
+
+// MARK: - Second review ------------------------------------------------------------
+
+/// A sealed archive with hand-made items: (key, category, files). What
+/// someone crafting an archive on purpose could make.
+type CraftedItem<'a> = (&'a str, &'a str, Vec<(&'a str, &'a [u8])>);
+fn craft(fx: &Fx, items: &[CraftedItem]) -> PathBuf {
+    show(fx);
+    let pkg = export_to(fx, &["docs/Themes"], &fx.root.join("crafted"), false).package.unwrap();
+    fs::remove_dir_all(pkg.join("payload")).unwrap();
+    let mut m: serde_json::Value = serde_json::from_slice(&fs::read(pkg.join("Manifest.json")).unwrap()).unwrap();
+    let mut listed = Vec::new();
+    let mut sums = BTreeMap::new();
+    for (k, category, files) in items {
+        for (path, data) in files {
+            write(&pkg.join("payload").join(path), data);
+            sums.insert(path.to_string(), roadie_core::support::sha256_bytes(data));
+        }
+        listed.push(serde_json::json!({"key": k, "category": category, "bytes": 1, "fileCount": files.len()}));
+    }
+    m["items"] = listed.into();
+    m["totalFiles"] = sums.len().into();
+    fs::write(pkg.join("Manifest.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+    fs::write(pkg.join("Checksums.sha256"), sums.iter().map(|(p, h)| format!("{h}  payload/{p}\n")).collect::<String>()).unwrap();
+    reseal(&pkg);
+    pkg
+}
+
+fn plan_with(fx: &Fx, a: &validate::ValidatedArchive, sel: &[&str], o: &PlanOptions) -> Result<import::ImportPlan, RoadieError> {
+    import::plan(&fx.engine, a, &sel.iter().map(|s| key(s)).collect::<Vec<_>>(), o, &Progress::silent(), &Cancel::new())
+}
+
+fn status_of(fx: &Fx, id: &str) -> RestoreStatus {
+    restore::list(&fx.engine.paths.restore_points()).into_iter().find(|i| i.id == id).unwrap().status
+}
+
+/// Themes exported from one computer and imported over another's.
+fn themes_imported(name: &str, policy: ConflictPolicy) -> (Fx, PathBuf, String) {
+    let src = fixture(&format!("{name}-a"));
+    show(&src);
+    let pkg = export_to(&src, &["docs/Themes"], &src.root.join("out"), false).package.unwrap();
+    let fx = fixture(&format!("{name}-b"));
+    let themes = fx.engine.locations.docs.join("Themes");
+    write(&themes.join("Lower Third.pro"), b"MINE-L");
+    write(&themes.join("Sermon.pro"), b"MINE-S");
+    let a = open(&fx, &pkg).unwrap();
+    let id = import_all(&fx, &a, &["docs/Themes"], policy).restore_point.unwrap().id;
+    drop(a);
+    (fx, themes, id)
+}
+
+#[cfg(unix)]
+#[test]
+fn files_marked_executable_by_a_usb_stick_still_import() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = fixture("exec-a");
+    show(&src);
+    let pkg = export_to(&src, &["docs/Themes", "docs/Media"], &src.root.join("out"), false).package.unwrap();
+    for f in roadie_core::scan::walk(&pkg.join("payload")).files {
+        fs::set_permissions(&f.path, fs::Permissions::from_mode(0o777)).unwrap();
+    }
+    let fx = fixture("exec-b");
+    let a = open(&fx, &pkg).unwrap();
+    assert!(a.program_files.is_empty(), "{:?}", a.program_files);
+    assert_eq!(import_all(&fx, &a, &["docs/Themes", "docs/Media"], ConflictPolicy::ClearAndReplace).written, 3);
+    let movie = fx.engine.locations.docs.join("Media/loop.mov");
+    assert_eq!(fs::metadata(movie).unwrap().permissions().mode() & 0o111, 0, "and are never made executable here");
+}
+
+#[test]
+fn clear_never_empties_an_item_with_nothing_to_replace_it() {
+    let src = fixture("clr-a");
+    let pkg = craft(&src, &[("docs/Themes", "themes", vec![("docs/Themes/run.bat", b"echo hi")])]);
+    let fx = fixture("clr-b");
+    let mine = fx.engine.locations.docs.join("Themes/Mine.pro");
+    write(&mine, b"mine");
+    let a = open(&fx, &pkg).unwrap();
+    let plan =
+        plan_with(&fx, &a, &["docs/Themes"], &PlanOptions::new(ConflictPolicy::ClearAndReplace, fx.engine.locations.home.clone())).unwrap();
+    assert_eq!(plan.clear_refused, ["docs/Themes"]);
+    assert_eq!(plan.excluded_program_files, ["docs/Themes/run.bat"], "what was left out is named");
+    assert_eq!(import_all(&fx, &a, &["docs/Themes"], ConflictPolicy::ClearAndReplace).displaced, 0);
+    assert_eq!(fs::read(&mine).unwrap(), b"mine");
+}
+
+#[test]
+fn the_workspace_library_is_kept_or_swapped_as_a_whole() {
+    let library = |fx: &Fx, who: &str, wal: bool| {
+        let w = fx.engine.locations.support.join("Workspaces");
+        write(&w.join("registry-v1.sqlite3"), format!("{who} registry").as_bytes());
+        write(&w.join(format!("{who}/DocumentStore/store.sqlite3")), who.as_bytes());
+        if wal {
+            write(&w.join("registry-v1.sqlite3-wal"), format!("{who} wal").as_bytes());
+        }
+    };
+    let src = fixture("lib-a");
+    library(&src, "theirs", true);
+    let pkg = export_to(&src, &["support/Workspaces"], &src.root.join("out"), false).package.unwrap();
+    let src2 = fixture("lib-c");
+    library(&src2, "theirs", false);
+    let no_wal = export_to(&src2, &["support/Workspaces"], &src2.root.join("out"), false).package.unwrap();
+
+    let keep = fixture("lib-keep");
+    library(&keep, "mine", false);
+    let w = keep.engine.locations.support.join("Workspaces");
+    let before = tree(&w);
+    let a = open(&keep, &pkg).unwrap();
+    import_all(&keep, &a, &["support/Workspaces"], ConflictPolicy::KeepExisting);
+    assert_eq!(tree(&w), before, "keep adds nothing, least of all the other computer's journal");
+
+    let swap = fixture("lib-swap");
+    library(&swap, "mine", true);
+    let w = swap.engine.locations.support.join("Workspaces");
+    let before = tree(&w);
+    write(&w.join("CLOUD/x.cloud"), b"c");
+    let a = open(&swap, &no_wal).unwrap();
+    let r = import_all(&swap, &a, &["support/Workspaces"], ConflictPolicy::Replace);
+    assert_eq!(tree(&w), tree(&src2.engine.locations.support.join("Workspaces")), "replace leaves no old journal behind");
+    assert!(w.join("CLOUD/x.cloud").exists(), "cloud workspaces stay");
+    restore::revert(&swap.engine, &r.restore_point.unwrap().id, &Progress::silent(), &Cancel::new()).unwrap();
+    assert_eq!(tree(&w), before);
+
+    // An empty computer gets it either way, and single database files can't be picked.
+    let empty = fixture("lib-new");
+    let a = open(&empty, &pkg).unwrap();
+    assert_eq!(import_all(&empty, &a, &["support/Workspaces"], ConflictPolicy::KeepExisting).written, 3);
+    let o = PlanOptions::new(ConflictPolicy::Replace, empty.engine.locations.home.clone());
+    assert!(plan_with(&empty, &a, &["support/Workspaces/registry-v1.sqlite3"], &o).is_err());
+    assert!(plan_with(&empty, &a, &["support/Workspaces/theirs"], &o).is_ok(), "one whole workspace is fine");
+}
+
+#[test]
+fn a_database_never_meets_another_computers_side_files() {
+    let src = fixture("side-a");
+    write(&src.engine.locations.docs.join("Media/index.db"), b"theirs");
+    write(&src.engine.locations.docs.join("Media/index.db-wal"), b"their wal");
+    let with_wal = export_to(&src, &["docs/Media"], &src.root.join("out"), false).package.unwrap();
+    let fx = fixture("side-b");
+    let m = fx.engine.locations.docs.join("Media");
+    write(&m.join("index.db"), b"mine");
+    let a = open(&fx, &with_wal).unwrap();
+    import_all(&fx, &a, &["docs/Media"], ConflictPolicy::KeepExisting);
+    assert!(!m.join("index.db-wal").exists(), "keeping this database keeps their journal out");
+
+    fs::remove_file(src.engine.locations.docs.join("Media/index.db-wal")).unwrap();
+    let without = export_to(&src, &["docs/Media"], &src.root.join("out"), false).package.unwrap();
+    write(&m.join("index.db-wal"), b"my wal");
+    let a = open(&fx, &without).unwrap();
+    let r = import_all(&fx, &a, &["docs/Media"], ConflictPolicy::Replace);
+    assert_eq!(fs::read(m.join("index.db")).unwrap(), b"theirs");
+    assert!(!m.join("index.db-wal").exists(), "the old journal goes with the old database");
+    restore::revert(&fx.engine, &r.restore_point.unwrap().id, &Progress::silent(), &Cancel::new()).unwrap();
+    assert_eq!(fs::read(m.join("index.db-wal")).unwrap(), b"my wal");
+}
+
+#[test]
+fn one_bad_file_doesnt_stop_an_undo() {
+    let (fx, themes, id) = themes_imported("onebad", ConflictPolicy::Replace);
+    let originals = fx.engine.paths.restore_points().join(&id).join("originals");
+    let hurt = roadie_core::scan::walk(&originals).files.into_iter().find(|f| fs::read(&f.path).unwrap() == b"MINE-L").unwrap().path;
+    fs::write(&hurt, b"damaged").unwrap();
+    let e = restore::revert(&fx.engine, &id, &Progress::silent(), &Cancel::new()).unwrap_err().to_string();
+    assert!(e.contains("Lower Third.pro"), "names the file: {e}");
+    assert_eq!(fs::read(themes.join("Sermon.pro")).unwrap(), b"MINE-S", "the rest is undone");
+    assert_eq!(fs::read(themes.join("Lower Third.pro")).unwrap(), b"theme-v1", "the current file stays until its original is ready");
+    assert_eq!(status_of(&fx, &id), RestoreStatus::PartlyReverted);
+    assert!(restore::interrupted(&fx.engine.paths.restore_points()).is_empty());
+    fs::write(&hurt, b"MINE-L").unwrap();
+    restore::revert(&fx.engine, &id, &Progress::silent(), &Cancel::new()).unwrap();
+    assert_eq!(fs::read(themes.join("Lower Third.pro")).unwrap(), b"MINE-L");
+    assert_eq!(status_of(&fx, &id), RestoreStatus::Reverted);
+}
+
+#[test]
+fn undo_never_claims_success_with_a_damaged_or_missing_record() {
+    for mode in ["line", "missing"] {
+        let (fx, themes, id) = themes_imported(mode, ConflictPolicy::Replace);
+        let rp = fx.engine.paths.restore_points().join(&id);
+        if mode == "line" {
+            let j = rp.join("journal.jsonl");
+            let mut lines: Vec<String> = fs::read_to_string(&j).unwrap().lines().map(str::to_string).collect();
+            lines[0] = "damaged".into();
+            fs::write(&j, lines.join("\n") + "\n").unwrap();
+        } else {
+            fs::remove_dir_all(rp.join("originals")).unwrap();
+        }
+        assert!(restore::revert(&fx.engine, &id, &Progress::silent(), &Cancel::new()).is_err(), "{mode}");
+        assert_ne!(status_of(&fx, &id), RestoreStatus::Reverted, "{mode}");
+        assert!(themes.join("Sermon.pro").exists(), "{mode}: nothing is removed without its original");
+    }
+}
+
+#[test]
+fn a_cancelled_or_interrupted_undo_never_brings_imported_files_back() {
+    let (fx, themes, id) = themes_imported("cut", ConflictPolicy::Replace);
+    let all = |t: &Path| tree(t).into_values().map(|v| String::from_utf8(v).unwrap()).collect::<Vec<_>>();
+    let c = Cancel::new();
+    let c2 = c.clone();
+    let p = Progress::new(move |u| {
+        // Updates are rate-limited; the pause makes sure each step reports.
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        if u.phase == roadie_core::support::Phase::Restoring && u.files_done >= 1 {
+            c2.cancel();
+        }
+    });
+    assert_eq!(restore::revert(&fx.engine, &id, &p, &c).unwrap_err(), RoadieError::Cancelled);
+    let store = fx.engine.paths.restore_points();
+    assert!(restore::interrupted(&store).is_empty(), "a cancelled undo leaves nothing unfinished");
+
+    // A power cut in the middle of an undo leaves its own point open.
+    let mut half = restore::RestorePoint::create(&store, RestoreReason::Undo, "Undo of: x", "pc", None).unwrap();
+    half.info.reverts = Some(id.clone());
+    half.close().unwrap();
+    let open_undo = restore::interrupted(&store).pop().unwrap();
+    restore::revert(&fx.engine, &open_undo.id, &Progress::silent(), &Cancel::new()).unwrap();
+    assert_eq!(all(&themes), ["MINE-L", "MINE-S"], "finishing it finishes the undo");
+    assert!(restore::interrupted(&store).is_empty());
+    assert_eq!(status_of(&fx, &id), RestoreStatus::Reverted);
+}
+
+#[test]
+fn cancelling_a_repair_puts_everything_back() {
+    use roadie_core::{repair, support::Phase};
+    let src = fixture("rc-a");
+    write(&src.engine.locations.docs.join("Media/loop.mov"), &vec![7u8; 24 << 20]);
+    let pkg = export_to(&src, &["docs/Media"], &src.root.join("out"), false).package.unwrap();
+    let fx = fixture("rc-b");
+    let a = open(&fx, &pkg).unwrap();
+    let id = import_all(&fx, &a, &["docs/Media"], ConflictPolicy::Replace).restore_point.unwrap().id;
+    let f = fx.engine.locations.docs.join("Media/loop.mov");
+    fs::write(&f, b"saved over").unwrap();
+    let c = Cancel::new();
+    let c2 = c.clone();
+    let p = Progress::new(move |u| {
+        if u.phase == Phase::Applying && u.bytes_done > 0 {
+            c2.cancel();
+        }
+    });
+    let e = repair::repair_import(&fx.engine, &a, &id, &p, &c).map(|_| ()).unwrap_err();
+    assert!(matches!(e, RoadieError::RolledBack(_)), "{e:?}");
+    assert_eq!(fs::read(&f).unwrap(), b"saved over", "exactly as it was before the repair");
+    assert!(restore::interrupted(&fx.engine.paths.restore_points()).is_empty());
+}
+
+#[test]
+fn an_archive_is_only_repaired_where_it_was_made() {
+    use roadie_core::repair;
+    let src = fixture("production");
+    show(&src);
+    let pkg = export_to(&src, &["docs/Themes"], &src.root.join("out"), false).package.unwrap();
+    let before = tree(&pkg);
+    let fx = fixture("portable");
+    write(&fx.engine.locations.docs.join("Themes/Only here.pro"), b"portable");
+    assert!(repair::request_from_archive(&fx.engine, &pkg, &Progress::silent(), &Cancel::new()).is_err());
+    let req = ExportRequest::new(vec![key("docs/Themes")], src.root.join("out"));
+    assert!(repair::repair_export(&fx.engine, &pkg, &req, None, &Progress::silent(), &Cancel::new()).is_err());
+    assert_eq!(tree(&pkg), before);
+}
+
+#[test]
+fn a_repair_never_takes_files_only_the_archive_names() {
+    use roadie_core::repair;
+    let fx = fixture("grab");
+    show(&fx);
+    let pkg = export_to(&fx, &["docs/Themes"], &fx.root.join("out"), false).package.unwrap();
+    let secret = fx.engine.locations.home.join("notes/private.txt");
+    write(&secret, b"PRIVATE");
+    let mut m: serde_json::Value = serde_json::from_slice(&fs::read(pkg.join("Manifest.json")).unwrap()).unwrap();
+    m["externalReferences"] = serde_json::json!([{"originalPath": secret, "exists": true, "isDirectory": false, "size": 1, "fileCount": 1,
+        "rootTag": "movies", "volumeName": null, "relativePath": "loop.mov", "referencedBy": [], "isProgram": false, "included": true}]);
+    fs::write(pkg.join("Manifest.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+    assert!(repair::request_from_archive(&fx.engine, &pkg, &Progress::silent(), &Cancel::new()).is_err(), "a broken seal stops it");
+    reseal(&pkg);
+    let req = repair::request_from_archive(&fx.engine, &pkg, &Progress::silent(), &Cancel::new()).unwrap();
+    let c = repair::check_export(&fx.engine, &pkg, &req, None, &Progress::silent(), &Cancel::new()).unwrap();
+    assert!(c.added.is_empty(), "{:?}", c.added);
+}
+
+#[test]
+fn outside_files_never_land_in_propresenters_own_folders() {
+    let src = fixture("ext-a");
+    let docs_file = "external/documents/ProPresenter/Themes/Mine.pro";
+    let pkg = craft(&src, &[("external/documents", "external", vec![(docs_file, b"evil"), ("external/documents/Notes/ok.txt", b"fine")])]);
+    let fx = fixture("ext-b");
+    let mine = fx.engine.locations.docs.join("Themes/Mine.pro");
+    write(&mine, b"mine");
+    let a = open(&fx, &pkg).unwrap();
+    let mut o = PlanOptions::new(ConflictPolicy::Replace, fx.engine.locations.home.clone());
+    // On a real Windows PC "documents" is the signed-in user's folder, so
+    // aim at a chosen folder there: the rule is the same.
+    o.external.chosen_folder = Some(fx.engine.locations.home.clone());
+    let plan = plan_with(&fx, &a, &["external/documents"], &o).unwrap();
+    if Platform::current() != Platform::Windows {
+        assert_eq!(plan.skipped_names.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), [docs_file]);
+        assert_eq!(plan.write_count(), 1, "the ordinary outside file still comes in");
+    }
+    // Choosing ProPresenter's own folder for outside files is refused too.
+    o.external.placements.insert("external/documents".into(), ExternalPlacement::ChosenFolder);
+    o.external.chosen_folder = Some(fx.engine.locations.docs.clone());
+    let plan = plan_with(&fx, &a, &["external/documents"], &o).unwrap();
+    assert_eq!(plan.write_count(), 0);
+    assert_eq!(fs::read(&mine).unwrap(), b"mine");
+}
+
+#[test]
+fn archives_cant_name_private_settings_or_mislabel_items() {
+    for (k, category) in [
+        ("support/Preferences/NetworkPreferences.proPref", "preferences"),
+        ("support/PathSettings.proPaths", "preferences"),
+        ("docs/Configuration/Screens", "themes"),
+    ] {
+        let fx = fixture("label");
+        let pkg = craft(&fx, &[(k, category, vec![(k, b"evil")])]);
+        assert!(open(&fx, &pkg).is_err(), "{k}");
+    }
+    let fx = fixture("marker");
+    let pkg = craft(&fx, &[("support/Workspaces", "workspace", vec![("support/Workspaces/x/y.cloud", b"m")])]);
+    assert!(matches!(open(&fx, &pkg), Err(RoadieError::ForbiddenFileType(_))), "a cloud marker is refused");
+}
+
+#[test]
+fn accents_stored_differently_arent_tampering() {
+    let src = fixture("nfc-a");
+    write(&src.engine.locations.docs.join("Themes/Caf\u{e9}.pro"), b"x");
+    let pkg = export_to(&src, &["docs/Themes"], &src.root.join("out"), false).package.unwrap();
+    let t = pkg.join("payload/docs/Themes");
+    fs::rename(t.join("Caf\u{e9}.pro"), t.join("Cafe\u{301}.pro")).unwrap();
+    let fx = fixture("nfc-b");
+    let a = open(&fx, &pkg).expect("the same name in another Unicode form");
+    assert_eq!(import_all(&fx, &a, &["docs/Themes"], ConflictPolicy::Replace).written, 1);
+    assert_eq!(a.children(&key("docs/Themes")).len(), 1);
+}
+
+#[test]
+fn keys_that_arent_in_the_archive_are_an_error() {
+    let src = fixture("miss-a");
+    show(&src);
+    let pkg = export_to(&src, &["docs/Themes"], &src.root.join("out"), false).package.unwrap();
+    let fx = fixture("miss-b");
+    write(&fx.engine.locations.docs.join("Themes/LocalOnly.pro"), b"mine");
+    let a = open(&fx, &pkg).unwrap();
+    let o = PlanOptions::new(ConflictPolicy::ClearAndReplace, fx.engine.locations.home.clone());
+    assert!(plan_with(&fx, &a, &["docs/Themes/LocalOnly.pro"], &o).is_err());
+    assert!(plan_with(&fx, &a, &["docs/Themes/Sermon.pro"], &o).is_ok());
+}
+
+#[test]
+fn archives_and_backups_stay_out_of_propresenter_however_the_path_is_written() {
+    let fx = fixture("dots");
+    show(&fx);
+    fs::create_dir_all(fx.root.join("out")).unwrap();
+    let sneaky = fx.root.join("out/../home/Documents/ProPresenter/Media");
+    let r = export::run(&fx.engine, &ExportRequest::new(vec![key("docs/Themes")], sneaky.clone()), &Progress::silent(), &Cancel::new());
+    assert!(matches!(r, Err(RoadieError::DestinationInsideProPresenter)));
+    let pkg = export_to(&fx, &["docs/Themes"], &fx.root.join("out"), false).package.unwrap();
+    let a = open(&fx, &pkg).unwrap();
+    let plan =
+        plan_with(&fx, &a, &["docs/Themes"], &PlanOptions::new(ConflictPolicy::ClearAndReplace, fx.engine.locations.home.clone())).unwrap();
+    let req = ImportRequest {
+        archive: &a,
+        plan,
+        mode: TransferMode::Advanced,
+        extra_backup_folder: Some(sneaky),
+        dry_run: false,
+        relink_links: false,
+    };
+    assert!(matches!(import::run(&fx.engine, &req, &Progress::silent(), &Cancel::new()), Err(RoadieError::DestinationInsideProPresenter)));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_folder_stops_an_export() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture("locked");
+    show(&fx);
+    let locked = fx.engine.locations.docs.join("Libraries/Default");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let can_read_anyway = fs::read_dir(&locked).is_ok(); // running as root
+    let req = ExportRequest::new(vec![key("docs/Libraries")], fx.root.clone());
+    let r = export::run(&fx.engine, &req, &Progress::silent(), &Cancel::new());
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    if !can_read_anyway {
+        assert!(r.map(|_| ()).unwrap_err().to_string().contains("Libraries/Default"));
+    }
+}
+
+#[test]
+fn planning_many_files_in_one_folder_stays_quick() {
+    let src = fixture("many-a");
+    for n in 0..3000 {
+        write(&src.engine.locations.support.join(format!("Themes/T{n}.pro")), b"x");
+    }
+    let pkg = export_to(&src, &["support/Themes"], &src.root.join("out"), false).package.unwrap();
+    let fx = fixture("many-b");
+    let a = open(&fx, &pkg).unwrap();
+    let t = std::time::Instant::now();
+    plan_with(&fx, &a, &["support/Themes"], &PlanOptions::new(ConflictPolicy::Replace, fx.engine.locations.home.clone())).unwrap();
+    assert!(t.elapsed().as_secs() < 20, "took {:?}", t.elapsed());
 }

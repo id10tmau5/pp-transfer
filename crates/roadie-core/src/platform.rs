@@ -108,22 +108,49 @@ pub fn propresenter_pids() -> Vec<u32> {
         Platform::Macos | Platform::Other => run_tool("/bin/ps", &["-axo", "pid=,stat=,ucomm="])
             .map(|o| o.stdout.lines().filter_map(parse_ps_line).collect())
             .unwrap_or_default(),
-        Platform::Windows => {
-            let tasklist = windows_system32().join("tasklist.exe");
-            run_tool(&tasklist.to_string_lossy(), &["/FO", "CSV", "/NH"])
-                .map(|o| {
-                    o.stdout
-                        .lines()
-                        .filter_map(|l| {
-                            let cols: Vec<&str> = l.split("\",\"").collect();
-                            let name = cols.first()?.trim_matches('"').to_ascii_lowercase();
-                            (name.starts_with("propresenter") && name.ends_with(".exe"))
-                                .then(|| cols.get(1)?.trim_matches('"').parse().ok())?
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
+        Platform::Windows => windows_processes()
+            .into_iter()
+            .filter(|(_, name)| {
+                let n = name.to_ascii_lowercase();
+                n.starts_with("propresenter") && n.ends_with(".exe")
+            })
+            .map(|(pid, _)| pid)
+            .collect(),
+    }
+}
+
+/// Every running process (ID, program name), asked from Windows directly:
+/// this runs several times a second during a task.
+fn windows_processes() -> Vec<(u32, String)> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+        };
+        let mut out = Vec::new();
+        // SAFETY: the entry is zeroed with its size set as documented, and
+        // the snapshot handle is closed on every path.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE {
+                return out;
+            }
+            let mut e: PROCESSENTRY32W = std::mem::zeroed();
+            e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut more = Process32FirstW(snap, &mut e) != 0;
+            while more {
+                let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                out.push((e.th32ProcessID, String::from_utf16_lossy(&e.szExeFile[..len])));
+                more = Process32NextW(snap, &mut e) != 0;
+            }
+            CloseHandle(snap);
         }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
     }
 }
 
@@ -522,17 +549,21 @@ pub fn file_owner(path: &Path) -> Option<String> {
     }
 }
 
+/// Windows: the share an archive recorded as "<share> on <server>".
+pub fn network_share(name: &str) -> Option<PathBuf> {
+    if Platform::current() != Platform::Windows {
+        return None;
+    }
+    let (share, server) = name.rsplit_once(" on ").filter(|(a, b)| !a.is_empty() && !b.is_empty())?;
+    Some(PathBuf::from(format!(r"\\{server}\{share}")))
+}
+
 /// Finds a mounted volume/drive by the name recorded on another computer.
+/// Never contacts a network share (see `network_share`): the name comes
+/// from an archive, and Windows signs in to whatever server it names.
 pub fn find_volume(name: &str) -> Option<PathBuf> {
     match Platform::current() {
         Platform::Windows => {
-            // A network share recorded as "<share> on <server>".
-            if let Some((share, server)) = name.rsplit_once(" on ") {
-                let p = PathBuf::from(format!(r"\\{server}\{share}"));
-                if p.is_dir() {
-                    return Some(p);
-                }
-            }
             for letter in b'D'..=b'Z' {
                 let root = PathBuf::from(format!("{}:\\", letter as char));
                 if !root.is_dir() {

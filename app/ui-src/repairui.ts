@@ -118,7 +118,7 @@ export function repairCard(t: RepairTarget): HTMLElement {
     }
     const msg = await progressed("Repairing", `Redoing the changed files, then verifying the whole ${noun}.`, (p) => t.repair((u) => p.update(u)));
     if (msg === null) {
-      body.append(h("p", {}, noun === "export" ? "The old archive wasn't changed." : "The repair undid itself; this computer is as it was before the repair."),
+      body.append(h("p", {}, noun === "export" ? "The old archive wasn't changed." : "The message above says what was put back. You can check again to see where things stand."),
         h("div", { class: "row" }, h("button", { class: "btn primary", onclick: () => void t.fullRetry() }, `Redo the whole ${noun}`),
           h("button", { class: "btn", onclick: () => void runCheck() }, "Check again")));
       return;

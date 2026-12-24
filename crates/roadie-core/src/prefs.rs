@@ -159,12 +159,7 @@ impl PlistDict {
         let mut removed: Vec<String> = self.entries.iter().filter(|e| is_secret_key(&e.key)).map(|e| e.key.clone()).collect();
         self.entries.retain(|e| !is_secret_key(&e.key));
         for e in &mut self.entries {
-            let Some(at) = e.raw.find("</key>").map(|i| i + "</key>".len()) else { continue };
-            let Some(v) = e.raw[at..].find('<').map(|i| at + i) else { continue };
-            if !e.raw[v..].starts_with("<dict>") {
-                continue;
-            }
-            if let Some(mut inner) = PlistDict::parse(&e.raw[v..]) {
+            if let Some((v, mut inner)) = nested(&e.raw) {
                 let gone = inner.remove_secrets();
                 if !gone.is_empty() {
                     e.raw = format!("{}{}", &e.raw[..v], inner.render());
@@ -175,9 +170,35 @@ impl PlistDict {
         removed
     }
 
-    /// Copies `other`'s secret entries in (replacing any of the same key).
+    /// Copies `other`'s secret entries in (replacing any of the same key),
+    /// nested dictionaries included.
     pub fn keep_secrets_from(&mut self, other: &PlistDict) -> Vec<String> {
         let mut kept = Vec::new();
+        for e in other.entries.iter().filter(|e| !is_secret_key(&e.key)) {
+            let Some((at, theirs)) = nested(&e.raw) else { continue };
+            let mine = self.entries.iter_mut().find(|x| x.key == e.key);
+            let inner_kept = match mine {
+                Some(m) => match nested(&m.raw) {
+                    Some((v, mut inner)) => {
+                        let k = inner.keep_secrets_from(&theirs);
+                        if !k.is_empty() {
+                            m.raw = format!("{}{}", &m.raw[..v], inner.render());
+                        }
+                        k
+                    }
+                    None => vec![], // a different kind of value came in
+                },
+                None => {
+                    let mut only = PlistDict { head: "<dict>".into(), entries: vec![], tail: "\n</dict>".into() };
+                    let k = only.keep_secrets_from(&theirs);
+                    if !k.is_empty() {
+                        self.entries.push(Entry { key: e.key.clone(), raw: format!("{}{}", &e.raw[..at], only.render()) });
+                    }
+                    k
+                }
+            };
+            kept.extend(inner_kept.into_iter().map(|k| format!("{}.{k}", e.key)));
+        }
         for e in other.entries.iter().filter(|e| is_secret_key(&e.key)) {
             self.entries.retain(|x| x.key != e.key);
             let mut raw = e.raw.clone();
@@ -189,6 +210,16 @@ impl PlistDict {
         }
         kept
     }
+}
+
+/// Where an entry's value starts, and the value itself if it's a dictionary.
+fn nested(raw: &str) -> Option<(usize, PlistDict)> {
+    let at = raw.find("</key>")? + "</key>".len();
+    let v = at + raw[at..].find('<')?;
+    if !raw[v..].starts_with("<dict>") {
+        return None;
+    }
+    PlistDict::parse(&raw[v..]).map(|d| (v, d))
 }
 
 /// (start, end) of the first `<name>` or `<name/>` tag at or after `from`.
@@ -422,5 +453,18 @@ mod tests {
         assert!(text.contains("here") && text.contains("recentThemes"));
         assert!(!text.contains("CRDT") && !text.contains("userWorkspaces"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nested_secrets_of_this_mac_are_kept() {
+        let dict = |body: &str| PlistDict::parse(&format!("<plist><dict>{body}</dict></plist>")).unwrap();
+        let mine = dict("<key>remote</key><dict><key>proRemotePassword</key><string>mine</string><key>port</key><integer>1</integer></dict><key>other</key><dict><key>apiToken</key><string>t</string><key>z</key><true/></dict>");
+        let mut incoming = dict("<key>remote</key><dict><key>port</key><integer>2</integer></dict>");
+        let kept = incoming.keep_secrets_from(&mine);
+        assert_eq!(kept, ["remote.proRemotePassword", "other.apiToken"]);
+        let out = incoming.render();
+        assert!(out.contains("<string>mine</string>") && out.contains("<integer>2</integer>") && !out.contains("<integer>1</integer>"));
+        assert!(out.contains("apiToken") && !out.contains("<key>z</key>"), "only the secret is carried over");
+        assert!(PlistDict::parse(&out).is_some());
     }
 }

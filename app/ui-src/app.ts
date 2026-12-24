@@ -77,7 +77,6 @@ async function start(): Promise<void> {
     ProgressPanel.current?.setPaused(false);
   });
   const view = app.view();
-  const shown = Date.now();
   const status = document.getElementById("splash-status");
   if (status) status.textContent = "Checking this computer…";
   try {
@@ -85,7 +84,7 @@ async function start(): Promise<void> {
     await app.refresh();
   } catch (e) {
     view.replaceChildren(errorBox("Roadie couldn't start", e));
-    hideSplash(shown);
+    hideSplash();
     return;
   }
   const foot = document.getElementById("foot");
@@ -102,7 +101,7 @@ async function start(): Promise<void> {
   if (status) status.textContent = "Ready";
   await app.go("home");
   renderFinePrint();
-  hideSplash(shown);
+  hideSplash();
   // First launch on this computer: the disclaimer must be accepted before anything else.
   await splashGone;
   await requireAcceptance();
@@ -138,7 +137,7 @@ function maybeFinishSplash(): void {
 
 /** Called once Roadie has loaded (or failed to): the splash leaves after the
  *  current pass, or straight away when the system asks for reduced motion. */
-function hideSplash(_shown: number): void {
+function hideSplash(): void {
   appReady = true;
   const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   if (reduced || !document.getElementById("ecg-head")) beats = MIN_BEATS;

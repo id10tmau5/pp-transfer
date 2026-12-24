@@ -6,12 +6,14 @@
   "author": "Rocky Cooper (id10tmau5)",
   "license": "MIT",
   "scripts": {
-    "build:ui": "tsc -p ui",
-    "check:ui": "tsc -p ui --noEmit",
+    "build:ui": "tsc -p ui-src",
+    "check:ui": "tsc -p ui-src --noEmit",
+    "test:ui": "node --test ui-tests/interface.test.mjs",
     "tauri": "tauri"
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.13.1",
+    "playwright": "1.63.0",
     "typescript": "5.9.3"
   }
 }

@@ -39,7 +39,7 @@ pub fn glob(pattern: &str, name: &str) -> bool {
 /// Name patterns -> categories. First match wins.
 pub const RULES: [(&str, ItemCategory); 32] = [
     ("Thumbnails", ItemCategory::Thumbnails),
-    // ProPresenter 22 Configuration names (from the church Mac's report).
+    // ProPresenter 22 Configuration names.
     ("Groups", ItemCategory::Organization),
     ("ClearGroups", ItemCategory::Organization),
     ("Labels", ItemCategory::Organization),
@@ -100,10 +100,7 @@ pub fn is_cloud_workspace(dir: &Path) -> bool {
         return false;
     }
     let Ok(rd) = fs::read_dir(dir) else { return false };
-    rd.filter_map(|e| e.ok()).any(|e| {
-        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-        name.ends_with(".cloud") && e.file_type().is_ok_and(|t| t.is_file())
-    })
+    rd.filter_map(|e| e.ok()).any(|e| is_cloud_marker(&e.file_name().to_string_lossy()) && e.file_type().is_ok_and(|t| t.is_file()))
 }
 
 /// A workspace's thumbnail cache: `Thumbnails` directly inside
@@ -117,9 +114,51 @@ pub fn is_workspace_thumbnails(parent: &Path, name: &str) -> bool {
             .is_some_and(|g| g.eq_ignore_ascii_case(WORKSPACE_DATABASES) || g.eq_ignore_ascii_case(CLASSIC_WORKSPACES))
 }
 
-/// Names never offered (system clutter, caches, Roadie's own temp files).
-pub const IGNORED: [&str; 11] =
-    [".DS_Store", ".localized", "._*", "Icon\r", "Thumbs.db", "desktop.ini", "Cache", "Caches", "Logs", "*.lock", ".roadie-*"];
+/// The workspace library is a set of databases that only work together, so
+/// it's chosen whole, or one whole workspace at a time, never by single
+/// file. (`at` is where the key is on this computer or in an archive.)
+pub fn check_library_choice(key: &ItemKey, at: &Path) -> crate::error::Result<()> {
+    let c = key.components();
+    let part = is_library_key(key) && (c.len() > 2 || (c.len() == 2 && file_kind(at) == FileKind::File));
+    if part {
+        return Err(crate::error::RoadieError::Unsupported(format!(
+            "{key} is one part of ProPresenter's workspace library, and its database files only work together. Choose the whole Workspace library, or one whole workspace in it."
+        )));
+    }
+    Ok(())
+}
+
+/// Part of ProPresenter 22's workspace library (thumbnails aside).
+pub fn is_library_key(key: &ItemKey) -> bool {
+    key.root == Root::Support
+        && key.components()[0].eq_ignore_ascii_case(WORKSPACE_DATABASES)
+        && category_for(key) != ItemCategory::Thumbnails
+}
+
+/// Names never offered at any depth (system clutter, Roadie's temp files).
+pub const IGNORED: [&str; 7] = [".DS_Store", ".localized", "._*", "Icon\r", "Thumbs.db", "desktop.ini", ".roadie-*"];
+
+/// Caches, logs and lock files, left out only at the top of ProPresenter's
+/// own folders or of a workspace. Deeper down, "Logs" can be somebody's
+/// media folder.
+pub const IGNORED_AT_TOP: [&str; 4] = ["Cache", "Caches", "Logs", "*.lock"];
+
+pub fn is_ignored_at_top(name: &str) -> bool {
+    is_ignored(name) || IGNORED_AT_TOP.iter().any(|p| glob(p, name))
+}
+
+/// True for `Workspaces/<id>` and `UserWorkspaces/<name>`.
+fn is_workspace_folder(dir: &Path) -> bool {
+    dir.parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|g| g.eq_ignore_ascii_case(WORKSPACE_DATABASES) || g.eq_ignore_ascii_case(CLASSIC_WORKSPACES))
+}
+
+/// A `*.cloud` marker file (it makes its folder a ProPresenter Cloud
+/// workspace). One rule for scanning, exporting and checking archives.
+pub fn is_cloud_marker(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".cloud")
+}
 
 pub fn category_for_name(name: &str) -> Option<ItemCategory> {
     RULES.iter().find(|(p, _)| glob(p, name)).map(|(_, c)| *c)
@@ -182,6 +221,9 @@ pub struct Walk {
     /// Folders left out on purpose (cloud workspaces, thumbnail caches),
     /// with why.
     pub left_out: Vec<String>,
+    /// Files and folders that couldn't be opened. An export must not treat
+    /// them as empty.
+    pub unreadable: Vec<String>,
 }
 
 impl Walk {
@@ -208,22 +250,32 @@ fn visit(path: &Path, rel: &str, w: &mut Walk) {
         FileKind::Dir => {
             let mut names: Vec<String> = match fs::read_dir(path) {
                 Ok(rd) => rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect(),
-                Err(_) => return,
+                Err(e) => {
+                    w.unreadable.push(format!("{} ({e})", path.display()));
+                    return;
+                }
             };
             // A cloud workspace below the walk's own folder is left out,
             // found from this same listing (no second read per folder).
-            if !rel.is_empty()
-                && names.iter().any(|n| n.to_ascii_lowercase().ends_with(".cloud") && file_kind(&path.join(n)) == FileKind::File)
-            {
+            if !rel.is_empty() && names.iter().any(|n| is_cloud_marker(n) && file_kind(&path.join(n)) == FileKind::File) {
                 w.left_out.push(format!("{rel} (ProPresenter Cloud workspace)"));
                 return;
             }
             names.sort();
+            let workspace = is_workspace_folder(path);
             for name in names {
-                if is_ignored(&name) || paths::validate_component(&name).is_err() {
+                if is_ignored(&name) {
                     continue;
                 }
                 let child_rel = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+                if paths::validate_component(&name).is_err() {
+                    w.skipped.push(format!("{} (a name Roadie can't move safely)", child_rel.escape_debug()));
+                    continue;
+                }
+                if workspace && is_ignored_at_top(&name) {
+                    w.left_out.push(format!("{child_rel} (cache, log or lock file)"));
+                    continue;
+                }
                 let child = path.join(&name);
                 if is_workspace_thumbnails(path, &name) && file_kind(&child) == FileKind::Dir {
                     w.left_out.push(format!("{child_rel} (thumbnail previews; chosen separately)"));
@@ -233,6 +285,8 @@ fn visit(path: &Path, rel: &str, w: &mut Walk) {
             }
         }
         FileKind::Link | FileKind::Other => w.skipped.push(label),
+        // Listed by its folder but can't be looked at (no permission).
+        FileKind::Missing if !rel.is_empty() => w.unreadable.push(path.display().to_string()),
         FileKind::Missing => {}
     }
 }
@@ -287,7 +341,7 @@ pub fn scan_live(loc: &Locations) -> Vec<CatalogItem> {
 pub fn scan_root(root: Root, dir: &Path) -> Vec<CatalogItem> {
     let mut out = Vec::new();
     for name in entries(dir) {
-        if is_never_offered(root, &name) {
+        if is_never_offered(root, &name) || is_ignored_at_top(&name) || (is_cloud_marker(&name) && dir.join(&name).is_file()) {
             continue;
         }
         let path = dir.join(&name);
@@ -307,7 +361,7 @@ pub fn scan_root(root: Root, dir: &Path) -> Vec<CatalogItem> {
                 if is_cloud_workspace(&ws_path) {
                     continue;
                 }
-                for child in entries(&ws_path) {
+                for child in entries(&ws_path).into_iter().filter(|c| !is_ignored_at_top(c)) {
                     if let Ok(ck) = ws_key.child(&child) {
                         push_classified(&mut out, ck, &ws_path.join(&child));
                     }
@@ -365,14 +419,39 @@ fn push_classified(out: &mut Vec<CatalogItem>, key: ItemKey, path: &Path) {
     }
 }
 
+/// Which categories exist on this computer, from names alone (no sizes, so
+/// it's quick).
+pub fn present_categories(loc: &Locations) -> std::collections::BTreeSet<ItemCategory> {
+    let mut found = std::collections::BTreeSet::new();
+    let mut look = |dir: &Path| {
+        for n in entries(dir) {
+            match category_for_name(&n) {
+                Some(c) => {
+                    found.insert(c);
+                }
+                None => found.extend(entries(&dir.join(&n)).iter().filter_map(|c| category_for_name(c))),
+            }
+        }
+    };
+    look(&loc.docs);
+    look(&loc.support);
+    let classic = loc.support.join(CLASSIC_WORKSPACES);
+    for ws in entries(&classic) {
+        look(&classic.join(ws));
+    }
+    found
+}
+
 /// Things on this computer Roadie deliberately doesn't offer, with why,
 /// so people aren't left wondering where they went.
 pub fn not_offered(loc: &Locations) -> Vec<String> {
     let mut notes = Vec::new();
     let mut cloud = (0u64, 0u64);
+    let mut unreadable: Vec<PathBuf> = [&loc.docs, &loc.support].into_iter().cloned().collect();
     for base in [loc.support.join(WORKSPACE_DATABASES), loc.support.join(CLASSIC_WORKSPACES)] {
         for name in entries(&base) {
             let p = base.join(&name);
+            unreadable.push(p.clone());
             if is_cloud_workspace(&p) {
                 cloud.0 += 1;
                 cloud.1 += walk_all(&p);
@@ -384,6 +463,14 @@ pub fn not_offered(loc: &Locations) -> Vec<String> {
             "{} ProPresenter Cloud workspace(s) ({}) are left out. They sync through ProPresenter Cloud: sign in to ProPresenter on the other computer to get them. Copying them by hand could clash with that sync.",
             cloud.0,
             crate::error::bytes(cloud.1)
+        ));
+    }
+    unreadable.retain(|p| file_kind(p) == FileKind::Dir && fs::read_dir(p).is_err());
+    if !unreadable.is_empty() {
+        let list: Vec<String> = unreadable.iter().map(|p| p.display().to_string()).collect();
+        notes.push(format!(
+            "Couldn't open {}. Anything inside isn't listed here: check the folder's permissions, then scan again.",
+            crate::error::short_list(&list)
         ));
     }
     let program: u64 = ["Helpers", "ResiStreamingEngine"].iter().map(|n| loc.support.join(n)).filter(|p| p.exists()).count() as u64;
@@ -414,24 +501,20 @@ fn walk_all(dir: &Path) -> u64 {
     total
 }
 
-/// Items one level inside `key`, on this computer or under an archive's
-/// payload folder.
-pub fn children(loc: &Locations, key: &ItemKey, payload: Option<&Path>) -> Vec<CatalogItem> {
-    let path = match payload {
-        Some(base) => paths::join_rel(&base.join(key.root.as_str()), &key.path),
-        None => match loc.path_for(key) {
-            Ok(p) => p,
-            Err(_) => return vec![],
-        },
-    };
+/// Items one level inside `key` on this computer. (For an archive, see
+/// `ValidatedArchive::children`.)
+pub fn children(loc: &Locations, key: &ItemKey) -> Vec<CatalogItem> {
+    let Ok(path) = loc.path_for(key) else { return vec![] };
     if file_kind(&path) != FileKind::Dir {
         return vec![];
     }
     if is_never_offered(key.root, key.components()[0]) {
         return vec![];
     }
+    let workspace = is_workspace_folder(&path);
     entries(&path)
         .into_iter()
+        .filter(|name| !(workspace && is_ignored_at_top(name)))
         .filter(|name| !is_cloud_workspace(&path.join(name)))
         .filter_map(|name| key.child(&name).ok().map(|k| item(k, &path.join(&name))))
         .collect()
@@ -450,5 +533,22 @@ mod tests {
         assert_eq!(category_for_name("Workspace"), Some(ItemCategory::Screens));
         assert_eq!(category_for(&ItemKey::parse("docs/Configuration/Stage").unwrap()), ItemCategory::Stage);
         assert_eq!(category_for(&ItemKey::parse("docs/Configuration/Unknown").unwrap()), ItemCategory::Other);
+    }
+
+    #[test]
+    fn only_top_level_caches_and_logs_are_left_out() {
+        let dir = std::env::temp_dir().join(format!("roadie-top-{}", crate::util::new_id()));
+        for d in ["Media/Logs", "Logs", "Media/Youth.cloud"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        for f in ["Media/Logs/u.txt", "Media/Pad.lock", "Logs/x.log", "Media/Youth.cloud/a.mov"] {
+            fs::write(dir.join(f), b"x").unwrap();
+        }
+        let items = scan_root(Root::Docs, &dir);
+        assert_eq!(items.iter().map(|i| i.key.to_string()).collect::<Vec<_>>(), ["docs/Media"]);
+        let w = walk(&dir.join("Media"));
+        let names: Vec<&str> = w.files.iter().map(|f| f.relative.as_str()).collect();
+        assert_eq!(names, ["Logs/u.txt", "Pad.lock", "Youth.cloud/a.mov"], "a folder named *.cloud is an ordinary folder");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

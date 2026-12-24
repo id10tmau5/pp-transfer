@@ -614,8 +614,16 @@ pub struct ToolOutput {
 /// Runs a system tool by absolute path with an argument list. Never
 /// through a shell, so names with spaces or quotes can't inject commands.
 pub fn run_tool(path: &str, args: &[&str]) -> Result<ToolOutput> {
-    let out =
-        Command::new(path).args(args).stdin(Stdio::null()).output().map_err(|e| RoadieError::Io(format!("Couldn't run {path}: {e}")))?;
+    let mut command = Command::new(path);
+    command.args(args).stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        // Without this, each helper would flash a black console window.
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = command.output().map_err(|e| RoadieError::Io(format!("Couldn't run {path}: {e}")))?;
     Ok(ToolOutput {
         status: out.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),

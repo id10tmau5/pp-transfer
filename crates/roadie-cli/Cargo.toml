@@ -26,3 +26,4 @@ path = "src/main.rs"
 roadie-core = { path = "../roadie-core" }
 serde.workspace = true
 serde_json.workspace = true
+ctrlc.workspace = true

@@ -8,9 +8,13 @@
 // License     : MIT
 // =============================================================================
 
-import { api, AppInfo, ExportProfile, ImportProfile } from "./api.js";
+import { api, AppInfo, ExportProfile, ImportProfile, pick } from "./api.js";
 
 export type Route = "home" | "export" | "import" | "restore" | "readiness" | "fleet" | "systems" | "profiles" | "settings";
+
+/** Counts screens shown, so slow work can tell its screen is gone. */
+let shown = 0;
+let entering = 0;
 
 type Renderer = (view: HTMLElement) => void | Promise<void>;
 
@@ -49,18 +53,48 @@ export const app = {
     return this.info?.platform === "windows" ? "PC" : "Mac";
   },
 
-  async go(route: Route): Promise<void> {
+  /** Call when a screen starts; the result says whether it's still showing.
+   *  Anything that finishes later checks it before drawing. */
+  screen(): () => boolean {
+    const mine = shown;
+    return () => mine === shown;
+  },
+
+  /** A yes/no question before a task. A second click while it's open does nothing. */
+  async confirm(message: string, title: string, okLabel: string): Promise<boolean> {
+    if (this.busy) return false;
+    this.busy = true;
+    try {
+      return await pick.ask(message, title, okLabel);
+    } finally {
+      this.busy = false;
+    }
+  },
+
+  /** Plays the "rise in" animation once, then leaves the screen still. */
+  enter(): void {
+    const view = this.view();
+    window.clearTimeout(entering);
+    view.classList.remove("enter");
+    void view.offsetWidth;
+    view.classList.add("enter");
+    entering = window.setTimeout(() => view.classList.remove("enter"), 800);
+  },
+
+  /** Opens a screen, with an optional message (such as an error) at the top. */
+  async go(route: Route, message?: HTMLElement): Promise<void> {
     if (this.busy) return;
+    shown += 1;
+    const here = this.screen();
     document.querySelectorAll<HTMLButtonElement>(".nav").forEach((b) => b.classList.toggle("active", b.dataset.route === route));
     const view = this.view();
     view.textContent = "";
     view.scrollTop = 0;
     const r = renderers.get(route);
     if (r) await r(view);
-    // Restart the "rise in" animation for the new screen.
-    view.classList.remove("enter");
-    void view.offsetWidth;
-    view.classList.add("enter");
+    if (!here()) return;
+    if (message) view.prepend(message);
+    this.enter();
     view.focus();
   },
 };

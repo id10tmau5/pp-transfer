@@ -5,7 +5,6 @@
   "windows": ["main"],
   "permissions": [
     "core:event:default",
-    "core:window:allow-set-title",
     "dialog:allow-open",
     "dialog:allow-save",
     "dialog:allow-ask",

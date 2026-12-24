@@ -13,8 +13,8 @@
 // =============================================================================
 
 import { CatalogItem, CategoryInfo } from "./api.js";
-import { bytes, h } from "./dom.js";
-import { rememberSizes } from "./sizehint.js";
+import { bytes, errorText, h } from "./dom.js";
+import { coveredBy, rememberSizes } from "./sizehint.js";
 
 export type Grouping = "category" | "folder";
 
@@ -35,16 +35,16 @@ export class SelectionTree {
     private load: (key: string) => Promise<CatalogItem[]>,
     private onChange: () => void,
   ) {
-    rememberSizes(roots);
-    this.list = h("ul", { class: "tree", role: "tree" });
-    const switcher = h("div", { class: "tree-switch", role: "radiogroup", "aria-label": "Group by" },
+    this.roots = rememberSizes(roots);
+    this.list = h("ul", { class: "tree" });
+    const switcher = h("div", { class: "tree-switch", role: "group", "aria-label": "Group by" },
       h("span", { class: "muted small" }, "Group by"),
       ...(["category", "folder"] as Grouping[]).map((g) => {
-        const b = h("button", { class: "chip", role: "radio", "aria-checked": String(g === this.grouping) }, g === "category" ? "Category" : "Folder");
+        const b = h("button", { class: "chip", "aria-pressed": String(g === this.grouping) }, g === "category" ? "Category" : "Folder");
         b.addEventListener("click", () => {
           if (this.grouping === g) return;
           this.grouping = lastGrouping = g;
-          switcher.querySelectorAll("button").forEach((x) => x.setAttribute("aria-checked", String(x === b)));
+          switcher.querySelectorAll("button").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
           this.build();
         });
         return b;
@@ -116,9 +116,9 @@ export class SelectionTree {
    * a box that ticks or clears every item under it, and the rows beneath. */
   private groupNode(id: string, title: HTMLElement, items: CatalogItem[], children: () => HTMLElement[], open: boolean, cls = ""): HTMLElement {
     const cb = h("input", { type: "checkbox", "aria-label": title.textContent ?? id });
-    const kids = h("ul", { class: "tree", role: "group", hidden: !open });
+    const kids = h("ul", { class: "tree", hidden: !open });
     for (const el of children()) kids.append(el);
-    const twisty = h("button", { class: "twisty", "aria-label": "Expand", "aria-expanded": String(open) }, open ? "▾" : "▸");
+    const twisty = h("button", { class: "twisty", "aria-label": `Expand ${title.textContent ?? id}`, "aria-expanded": String(open) }, open ? "▾" : "▸");
     twisty.addEventListener("click", () => {
       const open = kids.hidden;
       kids.hidden = !open;
@@ -128,7 +128,8 @@ export class SelectionTree {
     const keys = items.map((i) => i.key);
     cb.addEventListener("change", () => {
       for (const k of keys) {
-        for (const s of [...this.selected]) if (s === k || s.startsWith(`${k}/`)) this.selected.delete(s);
+        this.dropInside(k);
+        this.selected.delete(k);
         if (cb.checked) this.selected.add(k);
       }
       this.refresh();
@@ -137,7 +138,7 @@ export class SelectionTree {
     this.groups.set(id, { cb, keys });
     const files = items.reduce((s, i) => s + i.fileCount, 0);
     const size = items.reduce((s, i) => s + i.bytes, 0);
-    return h("li", { role: "treeitem", class: cls },
+    return h("li", { class: cls },
       h("div", { class: "node" }, twisty, h("label", { class: "row", style: "gap:8px" }, cb, title),
         h("span", { class: "muted small" }, `${items.length} item${items.length === 1 ? "" : "s"}`),
         h("span", { class: "size" }, `${files} file${files === 1 ? "" : "s"} · ${bytes(size)}`)),
@@ -145,17 +146,26 @@ export class SelectionTree {
   }
 
   private covered(key: string): boolean {
-    for (const s of this.selected) if (key !== s && key.startsWith(`${s}/`)) return true;
+    for (const s of this.selected) if (coveredBy(key, s)) return true;
     return false;
+  }
+
+  /** Clears single picks that `key` already brings. */
+  private dropInside(key: string): void {
+    for (const s of [...this.selected]) if (coveredBy(s, key)) this.selected.delete(s);
   }
 
   private node(item: CatalogItem, shown?: string): HTMLElement {
     const cat = this.categories.find((c) => c.id === item.category);
     const risky = cat && cat.tier !== "content";
     const cb = h("input", { type: "checkbox", "aria-label": item.key });
-    const kids = h("ul", { class: "tree", role: "group", hidden: true });
+    const kids = h("ul", { class: "tree", hidden: true });
     let loaded = false;
-    const twisty = h("button", { class: "twisty", "aria-label": "Expand", "aria-expanded": "false" }, item.isDirectory ? "▸" : "");
+    // Folder contents opened below an item show just their own name.
+    const label = shown ?? item.key.split("/").pop() ?? item.key;
+    const twisty = item.isDirectory
+      ? h("button", { class: "twisty", "aria-label": `Expand ${label}`, "aria-expanded": "false" }, "▸")
+      : h("span", { class: "twisty" });
     if (item.isDirectory) {
       twisty.addEventListener("click", async () => {
         const open = kids.hidden;
@@ -166,21 +176,23 @@ export class SelectionTree {
           loaded = true;
           kids.append(h("li", { class: "muted small" }, "Loading…"));
           try {
-            const list = await this.load(item.key);
-            rememberSizes(list);
+            // Thumbnails have rows of their own, so they aren't repeated here.
+            const own = new Set(this.roots.filter((r) => r.category === "thumbnails").map((r) => r.key));
+            const list = rememberSizes((await this.load(item.key)).filter((c) => !own.has(c.key)));
             kids.textContent = "";
             if (!list.length) kids.append(h("li", { class: "muted small" }, "Nothing inside."));
             for (const c of list) kids.append(this.node(c));
             this.refresh();
           } catch (e) {
-            kids.textContent = String(e);
+            loaded = false; // opening it again tries again
+            kids.replaceChildren(h("li", { class: "small", role: "alert" }, `Couldn't open this folder: ${errorText(e)}. Close and open it to try again.`));
           }
         }
       });
     }
     cb.addEventListener("change", () => {
       if (cb.checked) {
-        for (const s of [...this.selected]) if (s.startsWith(`${item.key}/`)) this.selected.delete(s);
+        this.dropInside(item.key);
         this.selected.add(item.key);
       } else {
         this.selected.delete(item.key);
@@ -189,11 +201,9 @@ export class SelectionTree {
       this.onChange();
     });
     this.rows.set(item.key, { cb });
-    // Folder contents opened below an item show just their own name.
-    const label = shown ?? item.key.split("/").pop() ?? item.key;
     // In the category view the category is already the heading above.
     const showCat = cat && this.grouping === "folder";
-    return h("li", { role: "treeitem" },
+    return h("li", {},
       h("div", { class: "node" }, twisty, h("label", { class: "row", style: "gap:8px" }, cb, h("span", {}, label)),
         showCat ? h("span", { class: `cat${risky ? " risky" : ""}` }, cat.title) : null,
         h("span", { class: "size" }, `${item.fileCount} file${item.fileCount === 1 ? "" : "s"} · ${bytes(item.bytes)}`)),
@@ -205,16 +215,18 @@ export class SelectionTree {
       const covered = this.covered(key);
       r.cb.checked = covered || this.selected.has(key);
       r.cb.disabled = covered;
+      r.cb.indeterminate = !r.cb.checked && this.partly(key);
     }
     for (const g of this.groups.values()) {
       const on = g.keys.filter((k) => this.selected.has(k) || this.covered(k)).length;
-      const partly = g.keys.some((k) => [...this.selected].some((s) => s.startsWith(`${k}/`)));
+      const partly = g.keys.some((k) => this.partly(k));
       g.cb.checked = on === g.keys.length;
       g.cb.indeterminate = !g.cb.checked && (on > 0 || partly);
     }
   }
 
-  get rootItems(): CatalogItem[] {
-    return this.roots;
+  /** Something inside `key` is picked, but not all of it. */
+  private partly(key: string): boolean {
+    return [...this.selected].some((s) => coveredBy(s, key));
   }
 }

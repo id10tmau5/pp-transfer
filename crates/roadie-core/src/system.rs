@@ -247,6 +247,8 @@ pub struct DestinationInfo {
     pub max_file_bytes: Option<u64>,
     pub cloud_provider: Option<String>,
     pub writable: bool,
+    /// Same value for folders on the same drive.
+    pub drive_id: String,
 }
 
 /// Free space and file system type for a folder.
@@ -266,6 +268,7 @@ pub fn destination_info(dir: &Path) -> DestinationInfo {
         max_file_bytes: if is_fat { Some((4u64 << 30) - 1) } else { None },
         cloud_provider: crate::readiness::cloud_provider(dir),
         writable,
+        drive_id: crate::space::drive_id(dir),
     }
 }
 

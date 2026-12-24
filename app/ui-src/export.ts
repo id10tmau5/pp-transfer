@@ -11,11 +11,11 @@
 // =============================================================================
 
 import { api, CatalogItem, Destination, DestinationInfo, Estimate, ExportArgs, ExportPreflight, ExportResult, ExternalReference, ExternalScanResult, FontPreview, Mode, pick } from "./api.js";
-import { advisoryList, bytes, estimateBox, plural, checkQuestion, clear, dangerIds, errorBox, footer, h, hasBlocker, ProgressPanel, radioQuestion, spaceTable, steps, toggle } from "./dom.js";
+import { advisoryList, bytes, estimateBox, plural, checkQuestion, clear, dangerIds, errorBox, footer, h, hasBlocker, ProgressPanel, radioQuestion, redrawInPlace, spaceTable, startAtTop, steps, toggle } from "./dom.js";
 import { repairCard } from "./repairui.js";
 import { app } from "./state.js";
 import { SelectionTree } from "./tree.js";
-import { chooseFoot, footNote, rememberSizes, sizeSummary, totals } from "./sizehint.js";
+import { fits, footNote, learnSizes, Outside, rememberSizes, sizeSummary, startSizes, swapFoot, totals } from "./sizehint.js";
 
 /** Content groups offered in guided mode. */
 const GROUPS = [
@@ -46,6 +46,8 @@ interface Flow {
   prefs: string | null;
   // advanced
   selected: Set<string>;
+  /** Saved choices (from a profile) that don't exist here any more. */
+  gone: string[];
   everythingAcks: Set<string>;
   // outside files
   scan: ExternalScanResult | null;
@@ -54,6 +56,8 @@ interface Flow {
   includeThumbnails: boolean;
   notOffered: string[] | null;
   externalPicked: Set<string>;
+  /** Tick every outside file once they're found (from a profile). */
+  pickAllOutside: boolean;
   fonts: FontPreview | null;
   includeFonts: boolean;
   // destination
@@ -82,10 +86,10 @@ interface Flow {
 function newFlow(): Flow {
   return {
     step: 0, mode: null, catalog: [], purpose: null, groups: new Set(), groupsNotSure: false, playlistScope: null, playlists: new Set(),
-    playlistOptions: null, setup: null, prefs: null, selected: new Set(), everythingAcks: new Set(), scan: null, scanError: null,
+    playlistOptions: null, setup: null, prefs: null, selected: new Set(), gone: [], everythingAcks: new Set(), scan: null, scanError: null,
     externalAnswer: null,
     includeThumbnails: false,
-    notOffered: null, externalPicked: new Set(), fonts: null, includeFonts: false, destinations: [], destination: null, destInfo: null,
+    notOffered: null, externalPicked: new Set(), pickAllOutside: false, fonts: null, includeFonts: false, destinations: [], destination: null, destInfo: null,
     name: "", notes: "", format: null, zip: false, dryRun: false, preflight: null, acks: new Set(), profileName: "", profileBackup: null,
     result: null, error: null, rough: null, replacePackage: null, replaced: null,
   };
@@ -93,43 +97,74 @@ function newFlow(): Flow {
 
 let f = newFlow();
 let started = Date.now();
+let showing: () => boolean = () => false;
+
+/** For work that finishes later: true while this same export is on screen. */
+function current(): () => boolean {
+  const flow = f;
+  return () => f === flow && showing();
+}
 
 export async function renderExport(view: HTMLElement): Promise<void> {
   f = newFlow();
+  showing = app.screen();
+  startSizes();
+  const mine = current();
   view.append(h("p", { class: "muted" }, "Looking at this computer's ProPresenter folders…"));
   try {
-    f.catalog = await api.scanLive();
-    rememberSizes(f.catalog);
+    const found = await api.scanLive();
+    if (!mine()) return;
+    f.catalog = rememberSizes(found);
   } catch (e) {
+    if (!mine()) return;
     view.append(errorBox("Couldn't read ProPresenter's folders", e));
     return;
   }
   const p = app.exportProfile;
   if (p) {
     app.exportProfile = null;
-    f.mode = p.mode ?? "advanced";
+    // Guided answers aren't saved, only what they chose: that opens as
+    // Advanced, with those items ticked.
+    f.mode = p.mode === "everything" ? "everything" : "advanced";
     if (p.categories) f.catalog.filter((i) => p.categories!.includes(i.category)).forEach((i) => f.selected.add(i.key));
     else p.selection.forEach((k) => f.selected.add(k));
     f.zip = p.alsoZip;
     f.notes = p.notes ?? "";
     f.destination = p.destination;
-    f.externalAnswer = p.includeExternal ? "all" : "none";
-    f.step = 2;
+    f.pickAllOutside = p.includeExternal;
+    f.includeThumbnails = f.catalog.some((i) => i.category === "thumbnails" && f.selected.has(i.key));
+    try {
+      f.gone = await learnSizes([...f.selected], (k) => api.children(k));
+    } catch { /* the size stays unknown; Review counts exactly */ }
+    if (!mine()) return;
+    for (const k of f.gone) f.selected.delete(k);
+    f.step = f.mode === "advanced" && !f.selected.size ? 1 : 2;
   }
   draw();
 }
 
-function draw(): void {
+function render(): void {
   const view = app.view();
   clear(view);
   view.append(h("h1", {}, "Export a show"), steps(STEP_NAMES, f.step));
+  if (f.gone.length && (f.step === 1 || f.step === 2)) {
+    view.append(h("div", { class: "adv caution" }, h("strong", {}, `${plural(f.gone.length, "saved choice")} no longer on this computer`),
+      h("p", { class: "detail" }, `Left out: ${f.gone.slice(0, 5).join(", ")}${f.gone.length > 5 ? ` and ${f.gone.length - 5} more` : ""}. Everything else in the profile is chosen.`)));
+  }
   [stepMode, stepChoose, stepOutside, stepDestination, stepReview, stepRun][f.step](view);
 }
 
+/** Redraws this step in place (does nothing once another screen is open). */
+function draw(): void {
+  if (showing()) redrawInPlace(app.view(), render);
+}
+
 function go(step: number): void {
+  if (!showing()) return;
   f.step = step;
-  draw();
-  app.view().scrollTop = 0;
+  render();
+  startAtTop(app.view());
+  app.enter();
 }
 
 // MARK: - Step 1: mode --------------------------------------------------------------------------
@@ -155,7 +190,8 @@ function stepMode(view: HTMLElement): void {
     const total = counted.reduce((s, i) => s + i.bytes, 0);
     const files = counted.reduce((s, i) => s + i.fileCount, 0);
     if (!f.rough) {
-      api.roughExportEstimate(total, files).then((e) => { f.rough = e; if (f.step === 0) draw(); }).catch(() => undefined);
+      const mine = current();
+      api.roughExportEstimate(total, files).then((e) => { if (mine()) { f.rough = e; if (f.step === 0) draw(); } }).catch(() => undefined);
     } else {
       view.append(estimateBox(f.rough, choiceTime(), `Rough guide: everything (${bytes(total)}) to a typical USB drive`),
         h("p", { class: "muted small" }, "You'll get a precise estimate for your choices and destination on the Review step."));
@@ -190,7 +226,7 @@ function guidedKeys(): string[] {
   return [...new Set(keys)];
 }
 
-/** Thumbnail previews: only when asked for (ProPresenter rebuilds them). */
+/** Thumbnail previews: only when asked for. */
 function thumbnailKeys(): string[] {
   return f.includeThumbnails ? f.catalog.filter((i) => i.category === "thumbnails").map((i) => i.key) : [];
 }
@@ -202,7 +238,7 @@ function thumbnailsChoice(view: HTMLElement): void {
   const size = thumbs.reduce((s, i) => s + i.bytes, 0);
   view.append(h("div", { class: "question" },
     h("h3", {}, "Thumbnail previews"),
-    h("p", { class: "help" }, `${bytes(size)} of preview images ProPresenter made from your slides and media. They're left out unless you want them: ProPresenter makes them again on the other computer, it just takes a little while the first time.`),
+    h("p", { class: "help" }, `${bytes(size)} of preview images ProPresenter made from your slides and media. They're left out unless you want them. ProPresenter can normally make them again on the other computer; it just takes a little while the first time.`),
     toggle("Bring thumbnail previews too", f.includeThumbnails, (on) => { f.includeThumbnails = on; draw(); })));
 }
 
@@ -210,7 +246,8 @@ function thumbnailsChoice(view: HTMLElement): void {
 function notOfferedNote(view: HTMLElement): void {
   if (f.notOffered === null) {
     f.notOffered = [];
-    api.notOffered().then((n) => { f.notOffered = n; if (n.length) draw(); }).catch(() => undefined);
+    const mine = current();
+    api.notOffered().then((n) => { if (mine()) { f.notOffered = n; if (n.length && f.step === 1) draw(); } }).catch(() => undefined);
     return;
   }
   if (!f.notOffered.length) return;
@@ -245,16 +282,16 @@ function stepChoose(view: HTMLElement): void {
   else chooseEverything(view);
   if (f.mode !== "advanced") thumbnailsChoice(view);
   notOfferedNote(view);
-  view.append(chooseFooter());
+  view.append(...chooseFooter());
 }
 
 /** Running total, space heads-up and save-space tips above the buttons. */
-function chooseFooter(): HTMLElement {
+function chooseFooter(): [HTMLElement, HTMLElement] {
   const rooms = f.destInfo?.availableBytes != null ? [{ label: "the chosen destination", free: f.destInfo.availableBytes }] : [];
-  return chooseFoot(sizeSummary(selection(), app.i.categories, rooms), footer([
+  return [sizeSummary(selection(), app.i.categories, { direction: "export", rooms, outside: outsideTotals(), zip: f.zip }), footer([
     { label: "Back", onClick: () => go(0) },
     { label: "Next", primary: true, disabled: !canLeaveChooser(), onClick: () => go(2) },
-  ], footNote(selection())));
+  ], footNote(selection(), outsideTotals()))];
 }
 
 function groupBytes(cats: string[]): number {
@@ -264,9 +301,15 @@ function groupBytes(cats: string[]): number {
 /** Which folder f.destInfo describes (the engine may tidy the path it returns). */
 let destInfoFor: string | null = null;
 
+/** The outside files that will come along. */
+function outsideTotals(): Outside {
+  const refs = externalRefs().filter((r) => r.included);
+  return { files: refs.reduce((s, r) => s + Math.max(1, r.fileCount), 0), bytes: refs.reduce((s, r) => s + r.size, 0) };
+}
+
 /** Everything the archive will hold: the chosen items plus outside files. */
 function exportBytes(): number {
-  return totals(selection()).bytes + externalRefs().filter((r) => r.included).reduce((s, r) => s + r.size, 0);
+  return totals(selection(), outsideTotals()).bytes;
 }
 
 function chooseGuided(view: HTMLElement): void {
@@ -301,11 +344,13 @@ function chooseGuided(view: HTMLElement): void {
       { id: "notSure", title: "Not sure", detail: "Include all playlists.", safe: true },
     ], f.playlistScope, async (id) => {
       f.playlistScope = id;
-      if (id === "some" && !f.playlistOptions) {
-        const roots = f.catalog.filter((i) => i.category === "playlists");
-        f.playlistOptions = (await Promise.all(roots.map((r) => (r.isDirectory ? api.children(r.key) : Promise.resolve([r]))))).flat();
-        rememberSizes(f.playlistOptions);
-      }
+      draw();
+      if (id !== "some" || f.playlistOptions) return;
+      const mine = current();
+      const roots = f.catalog.filter((i) => i.category === "playlists");
+      const list = (await Promise.all(roots.map((r) => (r.isDirectory ? api.children(r.key) : Promise.resolve([r]))))).flat();
+      if (!mine()) return;
+      f.playlistOptions = rememberSizes(list);
       draw();
     });
     if (f.playlistScope === "some") {
@@ -338,7 +383,7 @@ function chooseGuided(view: HTMLElement): void {
 function chooseAdvanced(view: HTMLElement): void {
   view.append(h("p", { class: "lead" }, "Tick what to export. Expand folders to pick individual items. Nothing is ticked to start with. Orange labels are screen/output setup or app preferences."));
   const tree = new SelectionTree(f.catalog, f.selected, app.i.categories, (k) => api.children(k), () => {
-    app.view().querySelector(".choose-foot")?.replaceWith(chooseFooter());
+    swapFoot(app.view(), chooseFooter());
   });
   view.append(h("div", { class: "card" }, tree.el));
 }
@@ -372,7 +417,7 @@ function externalRefs(): ExternalReference[] {
   const all = f.mode === "everything" || f.externalAnswer === "all" || f.externalAnswer === "notSure";
   return f.scan.references.map((r) => ({
     ...r,
-    included: r.exists && (all ? !r.isProgram : (f.externalAnswer === "pick" || f.mode === "advanced") && f.externalPicked.has(r.originalPath)),
+    included: r.exists && (all && f.mode !== "advanced" ? !r.isProgram : (f.externalAnswer === "pick" || f.mode === "advanced") && f.externalPicked.has(r.originalPath)),
   }));
 }
 
@@ -381,16 +426,24 @@ function stepOutside(view: HTMLElement): void {
   if (!f.scan && !f.scanError) {
     const panel = new ProgressPanel("Looking for outside files", "Reading only. Nothing is changed.");
     view.append(panel.el);
+    const mine = current();
     api.scanExternal((u) => panel.update(u))
       .then(async (r) => {
+        const fonts = app.isOn("fontTransfer") ? await api.scanFonts((u) => panel.update(u)).catch(() => null) : null;
+        if (!mine()) return;
         f.scan = r;
-        if (app.isOn("fontTransfer")) f.fonts = await api.scanFonts((u) => panel.update(u)).catch(() => null);
+        f.fonts = fonts;
+        if (f.pickAllOutside) for (const x of r.references) if (x.exists && !x.isProgram) f.externalPicked.add(x.originalPath);
       })
-      .catch((e) => { f.scanError = String(e); })
-      .finally(() => draw());
+      .catch((e) => { if (mine()) f.scanError = String(e); })
+      .finally(() => { if (mine()) draw(); });
     return;
   }
-  if (f.scanError) view.append(errorBox("The outside-file scan didn't finish", f.scanError));
+  if (f.scanError) {
+    view.append(errorBox("The outside-file scan didn't finish", f.scanError),
+      h("div", { class: "row" }, h("button", { class: "btn", onclick: () => { f.scanError = null; draw(); } }, "Scan again"),
+        h("span", { class: "muted small" }, "You can also continue without outside files.")));
+  }
   const found = f.scan?.references.filter((r) => r.exists) ?? [];
   const missing = f.scan?.references.filter((r) => !r.exists) ?? [];
   if (f.scan) view.append(h("p", {}, `Scanned ${f.scan.scannedFiles} ProPresenter files: ${found.length} outside file(s) or folder(s) found${missing.length ? `, ${missing.length} already missing on this computer` : ""}.`));
@@ -433,21 +486,39 @@ function stepOutside(view: HTMLElement): void {
 
 // MARK: - Step 4: destination -----------------------------------------------------------------
 
+/** Reads a folder's free space, and uses it only if that folder is still the chosen one. */
+async function lookUp(path: string): Promise<void> {
+  const mine = current();
+  const info = await api.destinationInfo(path).catch(() => null);
+  if (!mine() || f.destination !== path) return;
+  f.destInfo = info;
+  if (f.step === 3) draw();
+}
+
+function choose(path: string): void {
+  f.destination = destInfoFor = path;
+  f.destInfo = null;
+  draw();
+  void lookUp(path);
+}
+
 function stepDestination(view: HTMLElement): void {
   if (!f.destinations.length) {
-    api.destinations().then((d) => {
+    const mine = current();
+    api.destinations().catch(() => []).then((d) => {
+      if (!mine()) return;
       f.destinations = d.length ? d : [];
       if (!f.destination && app.i.settings.defaultExportFolder) f.destination = app.i.settings.defaultExportFolder;
-      if (!f.destinations.length) f.destinations = [{ title: "none", info: { path: "", availableBytes: null, fileSystem: "", maxFileBytes: null, cloudProvider: null, writable: false } }];
+      if (!f.destinations.length) f.destinations = [{ title: "none", info: { path: "", availableBytes: null, fileSystem: "", maxFileBytes: null, cloudProvider: null, writable: false, driveId: "" } }];
       draw();
     });
     view.append(h("p", { class: "muted" }, "Finding places to save…"));
     return;
   }
-  // Same margin as the engine's free-space check (5% + 200 MB).
-  const need = exportBytes();
-  const tooSmall = (free: number | null) => free !== null && need > 0 && need + need / 20 + 200_000_000 > free;
-  view.append(h("p", { class: "muted" }, `Your selection is about ${bytes(need)}.`));
+  // A .zip copy sits next to the archive, so it needs the same room again.
+  const need = exportBytes() * (f.zip ? 2 : 1);
+  const tooSmall = (free: number | null) => !fits(need, free);
+  view.append(h("p", { class: "muted" }, `Your selection is about ${bytes(exportBytes())}${f.zip ? `, or ${bytes(need)} with the .zip copy` : ""}.`));
   const choices = f.destinations.filter((d) => d.info.path).map((d) => ({
     id: d.info.path,
     title: d.title,
@@ -457,37 +528,29 @@ function stepDestination(view: HTMLElement): void {
     // A folder from the picker or from Settings: look up its free space too.
     if (destInfoFor !== f.destination) {
       const asked = (destInfoFor = f.destination);
-      api.destinationInfo(asked).then((info) => { if (f.destination === asked) { f.destInfo = info; draw(); } }).catch(() => {});
+      void lookUp(asked);
     }
     const info = destInfoFor === f.destination ? f.destInfo : null;
     choices.push({ id: f.destination, title: "Chosen folder", detail: info
       ? `${f.destination} · ${bytes(info.availableBytes)} free${info.maxFileBytes ? " · FAT32 (4 GB file limit)" : ""}${tooSmall(info.availableBytes) ? " · not enough room for this selection" : ""}`
       : f.destination });
   }
-  const q = radioQuestion("Where should the archive go?", "Dropbox, a USB drive, or any folder. Free space is checked before anything is written.", choices, f.destination, async (id) => {
-    f.destination = destInfoFor = id;
-    f.destInfo = await api.destinationInfo(id);
-    draw();
-  });
+  const q = radioQuestion("Where should the archive go?", "Dropbox, a USB drive, or any folder. Free space is checked before anything is written.", choices, f.destination, (id) => choose(id));
   if (f.destInfo && destInfoFor === f.destination && tooSmall(f.destInfo.availableBytes)) {
     q.append(h("div", { class: "size-warn", role: "status" },
-      `Your selection (about ${bytes(need)}) won't fit here with the safety margin (${bytes(f.destInfo.availableBytes)} free). Pick a bigger destination, or go Back and leave something out; the choose screen lists parts that are safe to skip.`));
+      `Your selection (about ${bytes(need)}) won't fit here with the safety margin (${bytes(f.destInfo.availableBytes)} free). Pick a bigger destination, or go Back and leave something out; the Choose step lists parts you may not need.`));
   }
   q.append(h("button", { class: "btn", onclick: async () => {
     const p = await pick.folder("Choose where to save the archive");
-    if (p) {
-      f.destination = destInfoFor = p;
-      f.destInfo = await api.destinationInfo(p);
-      draw();
-    }
+    if (p) choose(p);
   } }, "Choose another folder…"));
   view.append(q);
 
-  const nameIn = h("input", { value: f.name, placeholder: "Automatic (computer name and date)" });
+  const nameIn = h("input", { value: f.name, "aria-label": "Archive name", placeholder: "Automatic (computer name and date)" });
   nameIn.addEventListener("input", () => { f.name = nameIn.value; });
-  const notesIn = h("textarea", { placeholder: "Optional notes, e.g. “Easter services”" }, f.notes);
+  const notesIn = h("textarea", { "aria-label": "Notes", placeholder: "Optional notes, e.g. “Easter services”" }, f.notes);
   notesIn.addEventListener("input", () => { f.notes = notesIn.value; });
-  view.append(h("div", { class: "question" }, h("h3", {}, "Name and notes"), h("div", { class: "row" }, h("label", {}, "Archive name "), nameIn), h("br", {}), notesIn));
+  view.append(h("div", { class: "question" }, h("h3", {}, "Name and notes"), h("div", { class: "row" }, h("span", {}, "Archive name "), nameIn), h("br", {}), notesIn));
 
   if (f.mode === "basic") {
     view.append(radioQuestion("Also make a single-file .zip copy?", "Easier to send or to keep on drives that don't like folders. Uses about twice the space.", [
@@ -496,7 +559,7 @@ function stepDestination(view: HTMLElement): void {
       { id: "notSure", title: "Not sure", detail: "Just the archive.", safe: true },
     ], f.format, (id) => { f.format = id; f.zip = id === "zip"; draw(); }));
   } else {
-    view.append(h("div", { class: "question" }, toggle("Also make a single-file .zip copy", f.zip, (on) => { f.zip = on; })));
+    view.append(h("div", { class: "question" }, toggle("Also make a single-file .zip copy", f.zip, (on) => { f.zip = on; draw(); })));
   }
   view.append(h("div", { class: "question" }, toggle("Dry run: check and plan everything, but write nothing", f.dryRun, (on) => { f.dryRun = on; })));
   const ok = !!f.destination && (f.mode !== "basic" || f.format !== null);
@@ -522,7 +585,9 @@ function args(): ExportArgs {
 function stepReview(view: HTMLElement): void {
   if (!f.preflight) {
     view.append(h("p", { class: "muted" }, "Checking everything, including free space…"));
-    api.exportPreflight(args()).then((p) => { f.preflight = p; f.acks.clear(); draw(); }).catch((e) => {
+    const mine = current();
+    api.exportPreflight(args()).then((p) => { if (mine() && f.step === 4) { f.preflight = p; f.acks.clear(); draw(); } }).catch((e) => {
+      if (!mine() || f.step !== 4) return;
       clear(view);
       view.append(h("h1", {}, "Export a show"), steps(STEP_NAMES, 4), errorBox("Can't export yet", e), footer([{ label: "Back", onClick: () => go(3) }]));
     });
@@ -539,7 +604,7 @@ function stepReview(view: HTMLElement): void {
   view.append(h("h2", {}, "What's included"), h("ul", {}, p.items.map((i) => h("li", {}, h("span", { class: "mono" }, i.key), ` · ${plural(i.fileCount, "file")} · ${bytes(i.bytes)}`))));
   if (p.advisories.length) view.append(h("h2", {}, "Before you continue"), advisoryList(p.advisories, f.acks, () => draw()));
 
-  const nameIn = h("input", { value: f.profileName, placeholder: "Profile name (optional)" });
+  const nameIn = h("input", { value: f.profileName, "aria-label": "Profile name", placeholder: "Profile name (optional)" });
   nameIn.addEventListener("input", () => { f.profileName = nameIn.value; });
   view.append(h("details", {}, h("summary", {}, "Save these choices as a profile"),
     h("div", { class: "question" }, h("p", { class: "help" }, "Re-use the same choices next time, here or on another computer."), nameIn, " ",

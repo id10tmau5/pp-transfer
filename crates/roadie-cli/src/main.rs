@@ -48,30 +48,80 @@ const VALUE_FLAGS: [&str; 15] = [
     "--only",
 ];
 
-/// Every on/off option. Anything else starting with "--" is refused, so a
-/// typo (--include-prefs) never silently changes what a run does.
-const SWITCHES: [&str; 20] = [
-    "--accept",
-    "--accept-disclaimer",
-    "--check",
-    "--check-license",
-    "--dry-run",
-    "--everything",
-    "--external",
-    "--help",
-    "--include-external",
-    "--include-fonts",
-    "--include-preferences",
-    "--include-program-files",
-    "--include-setup",
-    "--include-thumbnails",
-    "--json",
-    "--read-compressed",
-    "--update-links",
-    "--with-current",
-    "--yes",
-    "--zip",
+/// What each command takes: (command, most words after `roadie-pp`, its
+/// options). Anything else is refused, so a typo, or an option that belongs
+/// to another command, never silently changes what a run does.
+const COMMANDS: [(&str, usize, &[&str]); 22] = [
+    ("scan", 1, &["--external", "--json", "--read-compressed"]),
+    ("layout", 1, &["--out", "--depth", "--names", "--read-compressed"]),
+    (
+        "export",
+        1,
+        &[
+            "--to",
+            "--select",
+            "--category",
+            "--everything",
+            "--include-setup",
+            "--include-preferences",
+            "--include-external",
+            "--include-thumbnails",
+            "--include-fonts",
+            "--include-program-files",
+            "--zip",
+            "--name",
+            "--notes",
+            "--dry-run",
+            "--read-compressed",
+            "--check-license",
+            "--yes",
+        ],
+    ),
+    ("verify", 2, &["--json"]),
+    ("inspect", 2, &["--json"]),
+    (
+        "import",
+        2,
+        &[
+            "--select",
+            "--category",
+            "--everything",
+            "--include-setup",
+            "--include-preferences",
+            "--include-thumbnails",
+            "--include-program-files",
+            "--policy",
+            "--external-placement",
+            "--update-links",
+            "--backup-to",
+            "--dry-run",
+            "--yes",
+        ],
+    ),
+    ("readiness", 1, &["--json", "--check-license"]),
+    ("fleet snapshot", 2, &["--to", "--nickname"]),
+    ("fleet compare", usize::MAX, &["--out"]),
+    ("restore list", 2, &["--json"]),
+    ("restore show", 3, &["--only", "--json"]),
+    ("restore check", 3, &["--only"]),
+    ("restore undo", 3, &["--only", "--dry-run", "--yes"]),
+    ("restore copy", 3, &["--to", "--with-current", "--only"]),
+    ("repair export", 3, &["--check", "--dry-run", "--yes"]),
+    ("repair import", 3, &["--archive", "--check", "--dry-run", "--yes"]),
+    ("disclaimer", 1, &["--accept"]),
+    ("license", 1, &[]),
+    ("profiles", 1, &["--json"]),
+    ("systems", 1, &["--json"]),
+    ("version", 1, &[]),
+    ("help", usize::MAX, &[]),
 ];
+
+/// Options every command takes.
+const GLOBAL_OPTIONS: [&str; 5] = ["--docs-dir", "--support-dir", "--accept-disclaimer", "--help", "--version"];
+
+fn is_option(name: &str) -> bool {
+    GLOBAL_OPTIONS.contains(&name) || COMMANDS.iter().any(|(_, _, o)| o.contains(&name))
+}
 
 /// Parsed command line.
 #[derive(Default)]
@@ -91,16 +141,21 @@ impl Args {
                 a.values.entry(flag.into()).or_default().push(value.into());
                 i += 1;
             } else if VALUE_FLAGS.contains(&arg) {
-                let v = argv.get(i + 1).ok_or_else(|| format!("{arg} needs a value"))?;
+                // "--name --dry-run" is a forgotten value, not a name.
+                let v = argv
+                    .get(i + 1)
+                    .filter(|v| !(v.len() > 1 && v.starts_with('-')))
+                    .ok_or_else(|| format!("{arg} needs a value after it (if the value really starts with a dash, write {arg}=-value)."))?;
                 a.values.entry(arg.into()).or_default().push(v.clone());
                 i += 2;
-            } else if arg.starts_with("--") || arg == "-y" || arg == "-h" {
+            } else if arg.len() > 1 && arg.starts_with('-') {
                 let flag = match arg {
                     "-y" => "--yes",
                     "-h" => "--help",
+                    "-V" => "--version",
                     _ => arg,
                 };
-                if !SWITCHES.contains(&flag) {
+                if !is_option(flag) {
                     return Err(format!("Unknown option {arg} (see `roadie-pp help` for the full list)."));
                 }
                 a.flags.insert(flag.into());
@@ -111,6 +166,25 @@ impl Args {
             }
         }
         Ok(a)
+    }
+    /// Refuses options and extra words the command doesn't take.
+    fn check(&self) -> Result<(), String> {
+        let first = self.pos(0).unwrap_or("help");
+        let two = match (first, self.pos(1)) {
+            ("restore", None) => "restore list".to_string(),
+            ("restore" | "repair" | "fleet", Some(second)) => format!("{first} {second}"),
+            _ => first.to_string(),
+        };
+        // Unknown commands get their own message when they're run.
+        let Some((name, words, options)) = COMMANDS.iter().find(|(n, _, _)| *n == two) else { return Ok(()) };
+        if let Some(extra) = self.positional.get(*words) {
+            return Err(format!("\"{extra}\" isn't something `{name}` takes. Paths with spaces need quotes. Nothing was done."));
+        }
+        let used = self.flags.iter().chain(self.values.keys());
+        if let Some(bad) = used.filter(|o| !GLOBAL_OPTIONS.contains(&o.as_str())).find(|o| !options.contains(&o.as_str())) {
+            return Err(format!("`{name}` doesn't take {bad}, so nothing was done. See `roadie-pp help`."));
+        }
+        Ok(())
     }
     fn has(&self, f: &str) -> bool {
         self.flags.contains(f)
@@ -147,6 +221,36 @@ impl From<serde_json::Error> for CliError {
 
 type R<T> = Result<T, CliError>;
 
+/// True while Roadie waits for an answer: Ctrl-C then simply quits.
+static ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The stop signal shared by everything this run does.
+fn stop() -> Cancel {
+    static STOP: std::sync::OnceLock<Cancel> = std::sync::OnceLock::new();
+    STOP.get_or_init(Cancel::new).clone()
+}
+
+/// Ctrl-C stops a task the safe way (partial archives are removed, a
+/// half-done import is rolled back). A second Ctrl-C quits at once.
+fn stop_on_ctrl_c() {
+    let _ = ctrlc::set_handler(|| {
+        if ASKING.load(std::sync::atomic::Ordering::SeqCst) || stop().is_cancelled() {
+            std::process::exit(130);
+        }
+        eprintln!("\nStopping safely and cleaning up… (press Ctrl-C again to quit right now)");
+        stop().cancel();
+    });
+}
+
+/// One line typed by the person.
+fn read_answer() -> String {
+    ASKING.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    ASKING.store(false, std::sync::atomic::Ordering::SeqCst);
+    line.trim().to_string()
+}
+
 fn usage() -> String {
     let cats: Vec<&str> = ItemCategory::ALL.iter().map(|c| c.as_str()).collect();
     format!(
@@ -154,10 +258,11 @@ fn usage() -> String {
 
 USAGE
   roadie-pp scan [--external] [--json]
-  roadie-pp layout [--out report.md] [--depth 3]
+  roadie-pp layout [--out report.md] [--depth 3] [--names]
   roadie-pp export --to <folder> (--select <key>... | --category <cat>... | --everything)
                    [--include-setup] [--include-preferences] [--include-external]
-                   [--include-thumbnails] [--include-fonts] [--zip] [--name <n>] [--notes <t>] [--dry-run]
+                   [--include-thumbnails] [--include-fonts] [--include-program-files]
+                   [--zip] [--name <n>] [--notes <t>] [--dry-run]
   roadie-pp verify  <archive.roadie|.zip> [--json]
   roadie-pp inspect <archive> [--json]
   roadie-pp import  <archive> (--select <key>... | --category <cat>... | --everything)
@@ -171,12 +276,12 @@ USAGE
   roadie-pp restore list [--json]
   roadie-pp restore show <id> [--only <filter>]... [--json]
   roadie-pp restore check <id> [--only <filter>]...
-  roadie-pp restore undo <id> [--only <filter>]... [--yes]
+  roadie-pp restore undo <id> [--only <filter>]... [--dry-run] [--yes]
   roadie-pp restore copy <id> --to <folder> [--with-current] [--only <filter>]...
   roadie-pp disclaimer [--accept]
   roadie-pp license
-  roadie-pp repair export <archive.roadie> [--check] [--yes]
-  roadie-pp repair import <restore-id> --archive <archive> [--check] [--yes]
+  roadie-pp repair export <archive.roadie> [--dry-run] [--yes]
+  roadie-pp repair import <restore-id> --archive <archive> [--dry-run] [--yes]
   roadie-pp profiles | systems | version
 
 NOTES
@@ -192,6 +297,11 @@ NOTES
   the receiving computer keeps its own show-folder location, identity and
   passwords. Clear & replace never removes a cloud workspace or this computer's
   own private settings.
+  --policy: `keep` adds files that aren't here yet and leaves everything here as
+  it is. `replace` also swaps files that differ. `clear` makes each chosen item
+  an exact copy of the archive's. `skip` imports nothing from the chosen items.
+  The workspace library (support/Workspaces) is kept or swapped as a whole.
+  `layout` replaces names people chose with dir-001 unless you pass --names.
   Files ProPresenter uses from outside its folders: `scan --external` lists them,
   `export --include-external` packs them (--everything also does), and on import
   select them with --category external plus --external-placement.
@@ -209,8 +319,11 @@ NOTES
   `repair export` re-copies only the files that changed since the export and
   verifies the whole archive again before swapping it in. `repair import` puts
   back the archive's copy of imported files that changed, in a new restore
-  point, then verifies every imported file. --check only reports; otherwise
-  type REPAIR (or pass --yes).
+  point, then verifies every imported file. --dry-run (or --check) only reports;
+  otherwise type REPAIR (or pass --yes). An archive can only be repaired on the
+  computer it was made on.
+  Ctrl-C stops safely: a partial archive is removed and a half-done import or
+  undo is put in order first.
   If ProPresenter starts during an export, import or undo, it's frozen and the
   task pauses. In a terminal: Enter cancels the launch, or type OPEN and then
   I UNDERSTAND to let it open. Without a terminal the launch is cancelled.
@@ -333,9 +446,7 @@ fn confirm(word: &str, yes: bool) -> bool {
     }
     print!("Type {word} to continue: ");
     let _ = std::io::stdout().flush();
-    let mut line = String::new();
-    let _ = std::io::stdin().lock().read_line(&mut line);
-    line.trim() == word
+    read_answer() == word
 }
 
 // MARK: - ProPresenter launched mid-task ---------------------------------------------------
@@ -346,24 +457,19 @@ struct TerminalPrompt;
 
 impl LaunchPrompt for TerminalPrompt {
     fn ask(&self, task: TaskKind, timeout: std::time::Duration) -> LaunchDecision {
-        let read = || {
-            let mut line = String::new();
-            let _ = std::io::stdin().lock().read_line(&mut line);
-            line.trim().to_string()
-        };
         let w = task.word();
         eprintln!("\n\n!! ProPresenter was just opened while Roadie is running an {w}.");
         eprintln!("   Roadie froze it before it finished opening and paused the {w}. Opening it now isn't advised.");
         eprintln!("   Press Enter to CANCEL THE LAUNCH (recommended): ProPresenter closes and the {w} carries on.");
         eprintln!("   Type OPEN to open it anyway. (No answer in {} min cancels the launch.)", timeout.as_secs() / 60);
-        if read() != "OPEN" {
+        if read_answer() != "OPEN" {
             eprintln!("   Launch cancelled. Carrying on.");
             return LaunchDecision::CancelLaunch;
         }
         eprintln!("\n   At your own risk: {}", task.risk());
         eprintln!("   Any change made in ProPresenter now (presentations, playlists, settings, preferences) can corrupt the {w}, so it may have to be repeated from scratch, or the working setup may need a partial or full restore.");
         eprintln!("   Type I UNDERSTAND to open ProPresenter anyway, or press Enter to cancel the launch.");
-        if read() == "I UNDERSTAND" {
+        if read_answer() == "I UNDERSTAND" {
             eprintln!("   Opening ProPresenter. The {w} carries on. Look, but don't change anything until it finishes.");
             LaunchDecision::OpenAnyway
         } else {
@@ -409,9 +515,7 @@ fn ensure_disclaimer(e: &mut Engine, a: &Args) -> R<()> {
     } else {
         eprint!("Type ACCEPT to accept and continue: ");
         let _ = std::io::stderr().flush();
-        let mut line = String::new();
-        let _ = std::io::stdin().lock().read_line(&mut line);
-        line.trim() == "ACCEPT"
+        read_answer() == "ACCEPT"
     };
     if !ok {
         return Err(CliError("Not accepted, so nothing was done.".into()));
@@ -498,7 +602,7 @@ fn cmd_scan(e: &Engine, a: &Args) -> R<()> {
         println!("{flag} {:<width$} {:>10}  {}", i.key.to_string(), bytes(i.bytes), i.category.title());
     }
     println!("\n! = screen/output setup or app preferences (only with --include-setup / --include-preferences)");
-    println!("~ = left out unless asked for (--include-thumbnails); ProPresenter rebuilds these");
+    println!("~ = left out unless asked for (--include-thumbnails): preview images only");
     for note in scan::not_offered(&e.locations) {
         println!("Note: {note}");
     }
@@ -508,7 +612,7 @@ fn cmd_scan(e: &Engine, a: &Args) -> R<()> {
 fn scan_external(e: &Engine, a: &Args) -> R<roadie_core::external::ExternalScanResult> {
     let mut s = ReferenceScanner::new(&e.locations);
     s.expand_compressed = a.has("--read-compressed") || e.settings.is_on(ExperimentalFeature::ReadCompressed);
-    let r = s.scan(&reporter(), &Cancel::new())?;
+    let r = s.scan(&reporter(), &stop())?;
     end_progress();
     Ok(r)
 }
@@ -536,8 +640,11 @@ fn cmd_scan_external(e: &Engine, a: &Args) -> R<()> {
 
 fn cmd_layout(e: &Engine, a: &Args) -> R<()> {
     let ext = scan_external(e, a).ok();
-    let depth = a.one("--depth").and_then(|d| d.parse().ok()).unwrap_or(3);
-    let report = layout::generate(&e.locations, e.snapshot(), depth, ext.as_ref());
+    let depth = match a.one("--depth") {
+        None => 3,
+        Some(d) => d.parse().map_err(|_| CliError(format!("--depth needs a whole number, not \"{d}\".")))?,
+    };
+    let report = layout::generate(&e.locations, e.snapshot(), depth, ext.as_ref(), a.has("--names"));
     match a.one("--out") {
         Some(out) => {
             std::fs::write(&out, report)?;
@@ -563,7 +670,7 @@ fn cmd_export(e: &Engine, a: &Args) -> R<()> {
             .references
             .into_iter()
             .map(|mut r| {
-                r.included = r.exists && !r.is_program;
+                r.included = r.exists && (!r.is_program || a.has("--include-program-files"));
                 r
             })
             .collect();
@@ -572,8 +679,14 @@ fn cmd_export(e: &Engine, a: &Args) -> R<()> {
             refs.iter().filter(|r| r.included).count(),
             refs.iter().filter(|r| !r.exists).count()
         );
+        for r in refs.iter().filter(|r| r.exists && !r.included) {
+            println!("  Left out (it is, or holds, a program or script): {}", r.original_path);
+        }
+        if refs.iter().any(|r| r.exists && !r.included) {
+            println!("  Add --include-program-files to bring those too.");
+        }
     }
-    let extras = facts::show_extras(e, a.has("--read-compressed"), a.has("--check-license"), &reporter(), &Cancel::new());
+    let extras = facts::show_extras(e, a.has("--read-compressed"), a.has("--check-license"), &reporter(), &stop());
     end_progress();
     if with_fonts {
         let f = fonts::references(extras.used_fonts.as_deref().unwrap_or(&[]), true);
@@ -605,7 +718,7 @@ fn cmd_export(e: &Engine, a: &Args) -> R<()> {
     }
     print_advisories(&pf.advisories);
     print_estimate("Estimated time", &pf.estimate);
-    let r = export::run(e, &req, &reporter(), &Cancel::new())?;
+    let r = export::run(e, &req, &reporter(), &stop())?;
     end_progress();
     if r.dry_run {
         println!("Dry run complete. Nothing was written. Log: {}", r.log.display());
@@ -631,7 +744,7 @@ fn cmd_export(e: &Engine, a: &Args) -> R<()> {
 
 fn open_archive(e: &Engine, path: Option<&str>) -> R<validate::ValidatedArchive> {
     let p = path.ok_or_else(|| CliError("Give the archive path.".into()))?;
-    let v = validate::open(e, Path::new(p), &reporter(), &Cancel::new())?;
+    let v = validate::open(e, Path::new(p), &reporter(), &stop())?;
     end_progress();
     Ok(v)
 }
@@ -664,6 +777,8 @@ fn cmd_inspect(e: &Engine, a: &Args) -> R<()> {
 fn cmd_import(e: &Engine, a: &Args) -> R<()> {
     let v = open_archive(e, a.pos(1))?;
     let available: Vec<(ItemKey, ItemCategory)> = v.manifest.items.iter().map(|i| (i.key.clone(), i.category)).collect();
+    let mut available = available;
+    available.extend(v.nested_thumbnails().into_iter().map(|k| (k, ItemCategory::Thumbnails)));
     let mut keys = selection(a, &available)?;
     // --everything from another kind of computer: preferences can't come
     // along (they only work Mac to Mac or Windows to Windows), so they're
@@ -713,7 +828,13 @@ fn cmd_import(e: &Engine, a: &Args) -> R<()> {
             opts.external.placements.insert(g, placement);
         }
     }
-    let plan = import::plan(e, &v, &keys, &opts, &reporter(), &Cancel::new())?;
+    if policy == ConflictPolicy::Skip && !a.has("--dry-run") {
+        return Err(CliError(
+            "--policy skip leaves every chosen item out, so there's nothing to import. To add only what's missing here, use --policy keep."
+                .into(),
+        ));
+    }
+    let plan = import::plan(e, &v, &keys, &opts, &reporter(), &stop())?;
     end_progress();
     let known = SystemsStore::new(&e.paths).find(&v.manifest.source.system_id());
     let adv = import::review_advisories(e, &v, &plan, &facts::local(e, archive_folder(&v)), known.as_ref());
@@ -764,7 +885,7 @@ fn cmd_import(e: &Engine, a: &Args) -> R<()> {
         dry_run: dry,
         relink_links: a.has("--update-links"),
     };
-    let r = import::run(e, &req, &reporter(), &Cancel::new())?;
+    let r = import::run(e, &req, &reporter(), &stop())?;
     end_progress();
     if r.dry_run {
         for s in &r.summary {
@@ -862,12 +983,11 @@ fn suggestion_text(s: repair::Suggestion) -> &'static str {
 }
 
 fn cmd_repair(e: &Engine, a: &Args) -> R<()> {
-    let cancel = Cancel::new();
+    let cancel = stop();
     match a.pos(1) {
         Some("export") => {
             let pkg = PathBuf::from(a.pos(2).ok_or_else(|| CliError("repair export needs a .roadie folder".into()))?);
-            let manifest: archive::Manifest = roadie_core::util::load_json(&pkg.join(archive::MANIFEST), 8 << 20)?;
-            let req = repair::request_from_archive(&pkg, &manifest)?;
+            let req = repair::request_from_archive(e, &pkg, &reporter(), &cancel)?;
             println!("Checking every file against the archive (reads only)…");
             let c = repair::check_export(e, &pkg, &req, None, &reporter(), &cancel)?;
             for (list, what) in [(&c.changed, "changed"), (&c.added, "new"), (&c.removed, "removed")] {
@@ -884,7 +1004,11 @@ fn cmd_repair(e: &Engine, a: &Args) -> R<()> {
             );
             print_estimate("Repair", &c.repair_estimate);
             print_estimate("Whole export", &c.full_estimate);
-            if a.has("--check") || c.suggestion == repair::Suggestion::NothingToDo || !confirm("REPAIR", a.has("--yes")) {
+            if a.has("--check")
+                || a.has("--dry-run")
+                || c.suggestion == repair::Suggestion::NothingToDo
+                || !confirm("REPAIR", a.has("--yes"))
+            {
                 return Ok(());
             }
             let r = repair::repair_export(e, &pkg, &req, None, &reporter(), &cancel)?;
@@ -907,7 +1031,7 @@ fn cmd_repair(e: &Engine, a: &Args) -> R<()> {
             }
             println!("{} of {} imported file(s) differ. {}", c.items.len(), c.checked, suggestion_text(c.suggestion));
             print_estimate("Repair", &c.repair_estimate);
-            if a.has("--check") || c.items.iter().all(|i| !i.repairable) || !confirm("REPAIR", a.has("--yes")) {
+            if a.has("--check") || a.has("--dry-run") || c.items.iter().all(|i| !i.repairable) || !confirm("REPAIR", a.has("--yes")) {
                 return Ok(());
             }
             let r = repair::repair_import(e, &archive, id, &reporter(), &cancel)?;
@@ -936,7 +1060,7 @@ fn cmd_restore(e: &Engine, a: &Args) -> R<()> {
                 println!("{}  [{:?}]  {}  {} change(s)", i.id, i.status, i.title, i.change_count);
             }
             if !restore::interrupted(&store).is_empty() {
-                println!("\n!! An import was interrupted. Undo the \"InProgress\" restore point to put everything back.");
+                println!("\n!! Something was interrupted. Undo the \"InProgress\" restore point: an import is put back as it was, and a half-done undo is finished.");
             }
             Ok(())
         }
@@ -974,7 +1098,7 @@ fn cmd_restore(e: &Engine, a: &Args) -> R<()> {
             }
             if sub == "copy" {
                 let to = a.one("--to").ok_or_else(|| CliError("restore copy needs --to <folder>".into()))?;
-                let r = recovery::extract(e, id, picked.as_ref(), Path::new(&to), a.has("--with-current"), &reporter(), &Cancel::new())?;
+                let r = recovery::extract(e, id, picked.as_ref(), Path::new(&to), a.has("--with-current"), &reporter(), &stop())?;
                 end_progress();
                 println!(
                     "Copied {} original(s) and {} current file(s) ({}) to {}",
@@ -986,7 +1110,7 @@ fn cmd_restore(e: &Engine, a: &Args) -> R<()> {
                 println!("Nothing in ProPresenter was changed.");
                 return Ok(());
             }
-            let conflicts = recovery::check(e, id, picked.as_ref(), &reporter(), &Cancel::new())?;
+            let conflicts = recovery::check(e, id, picked.as_ref(), &reporter(), &stop())?;
             end_progress();
             for x in &conflicts {
                 println!("!! {}\n   {}", x.path, x.problem.explanation());
@@ -999,10 +1123,18 @@ fn cmd_restore(e: &Engine, a: &Args) -> R<()> {
             }
             let n = c.changes.iter().filter(|x| !x.reverted && picked.as_ref().is_none_or(|p| p.contains(&x.seq))).count();
             println!("Undo {n} change(s){}.", if picked.is_some() { " (partial)" } else { "" });
+            if a.has("--dry-run") {
+                let wanted = |x: &&recovery::ChangeItem| !x.reverted && picked.as_ref().is_none_or(|p| p.contains(&x.seq));
+                for x in c.changes.iter().filter(wanted) {
+                    println!("  would undo {:>5}  {:<24} {}", x.seq, x.kind.title(), x.display_path);
+                }
+                println!("Dry run complete. Nothing was changed.");
+                return Ok(());
+            }
             if !confirm("UNDO", a.has("--yes")) {
                 return Err(CliError("Cancelled.".into()));
             }
-            let info = restore::revert_selected(e, id, picked.as_ref(), &reporter(), &Cancel::new())?;
+            let info = restore::revert_selected(e, id, picked.as_ref(), &reporter(), &stop())?;
             end_progress();
             println!("Undone. The undo itself is restore point {} (undo that to redo).", info.id);
             Ok(())
@@ -1050,11 +1182,16 @@ fn pick_changes(c: &recovery::RestoreContents, only: &[String]) -> R<Option<BTre
 
 fn run(argv: &[String]) -> R<()> {
     let a = Args::parse(argv).map_err(CliError)?;
+    if a.has("--version") {
+        println!("{} {}", roadie_core::NAME, roadie_core::VERSION);
+        return Ok(());
+    }
     let cmd = a.pos(0).unwrap_or("help").to_string();
     if a.has("--help") || cmd == "help" {
         print!("{}", usage());
         return Ok(());
     }
+    a.check().map_err(CliError)?;
     if cmd == "version" {
         println!("{} {}", roadie_core::NAME, roadie_core::VERSION);
         return Ok(());
@@ -1113,6 +1250,7 @@ fn run(argv: &[String]) -> R<()> {
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    stop_on_ctrl_c();
     match run(&argv) {
         Ok(()) => ExitCode::SUCCESS,
         Err(CliError(m)) => {
@@ -1127,23 +1265,57 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    /// Every option the code checks is known, so it can't be refused.
+    fn parse(v: &[&str]) -> Result<Args, String> {
+        let a = Args::parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>())?;
+        a.check()?;
+        Ok(a)
+    }
+
+    /// Every option the code reads is one some command takes, so it can
+    /// be used, and every option a command takes is in the help text.
     #[test]
-    fn every_option_the_code_reads_is_known() {
+    fn every_option_is_known_and_in_the_help() {
         let src = include_str!("main.rs");
-        for (needle, list) in [("a.has(\"", &SWITCHES[..]), ("a.one(\"", &VALUE_FLAGS[..]), ("a.all(\"", &VALUE_FLAGS[..])] {
+        for needle in ["a.has(\"", "a.one(\"", "a.all(\""] {
             for part in src.split(needle).skip(1) {
                 let name = part.split('"').next().unwrap();
-                assert!(list.contains(&name), "{name} is read but not listed");
+                assert!(is_option(name), "{name} is read but no command takes it");
             }
+        }
+        let help = usage();
+        for o in COMMANDS.iter().flat_map(|(_, _, o)| o.iter()) {
+            assert!(help.contains(o), "{o} isn't in the help");
+        }
+        for v in VALUE_FLAGS {
+            assert!(is_option(v), "{v} belongs to no command");
         }
     }
 
     #[test]
-    fn typos_and_removed_options_are_refused() {
-        let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert!(Args::parse(&argv(&["export", "--include-prefs"])).is_err());
-        assert!(Args::parse(&argv(&["export", "--shared-dir", "/x"])).is_err());
-        assert!(Args::parse(&argv(&["export", "--everything", "-y", "--to", "/x"])).is_ok());
+    fn mistakes_stop_the_command() {
+        for bad in [
+            &["export", "--include-prefs"][..],
+            &["export", "--everything", "-dry-run", "--to", "/x"],
+            &["export", "--to", "/x", "--name", "--dry-run", "--everything"],
+            &["export", "--json"],
+            &["import", "/x", "--include-external"],
+            &["import", "/x", "stray"],
+            &["restore", "undo", "id", "--everything"],
+            &["repair", "export", "/x", "--select", "docs/Themes"],
+            &["scan", "--to", "/x"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        for good in [
+            &["export", "--everything", "-y", "--to", "/x"][..],
+            &["restore", "undo", "id", "--dry-run"],
+            &["repair", "export", "/x", "--dry-run"],
+            &["fleet", "compare", "a", "b", "c"],
+            &["export", "--to", "/x", "--name=--odd", "--everything"],
+            &["restore"],
+            &["-V"],
+        ] {
+            assert!(parse(good).is_ok(), "{good:?}: {:?}", parse(good).err());
+        }
     }
 }

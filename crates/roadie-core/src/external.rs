@@ -560,7 +560,14 @@ pub struct ExternalMapper<'a> {
 }
 
 impl ExternalMapper<'_> {
-    /// True when "same place" works for this group here.
+    /// True for a group from a network share, which is only contacted once
+    /// someone chooses "same place" for it.
+    pub fn is_network_group(group_key: &str) -> bool {
+        group_key.strip_prefix("external/volume/").is_some_and(|n| platform::network_share(n).is_some())
+    }
+
+    /// True when "same place" works for this group here. Reads only; never
+    /// contacts a network share that wasn't chosen.
     pub fn same_location_allowed(&self, group_key: &str) -> bool {
         let probe = format!("{}/x", group_key.trim_start_matches("external/"));
         let probe = if probe.starts_with("appSupport/") { "appSupport/RenewedVision/x".to_string() } else { probe };
@@ -574,15 +581,19 @@ impl ExternalMapper<'_> {
         match tag {
             ExternalRootTag::Boot => None,
             ExternalRootTag::Volume => {
-                let base = platform::find_volume(comps.get(1)?)?;
-                let probe = base.join(format!(".roadie-write-test-{}", crate::util::new_id()));
-                let ok = std::fs::write(&probe, b"x").is_ok();
-                let _ = std::fs::remove_file(&probe);
-                if ok {
-                    Some((base, 2))
-                } else {
-                    None
-                }
+                let name = *comps.get(1)?;
+                let base = match platform::network_share(name) {
+                    Some(share) => {
+                        let group = format!("external/volume/{name}");
+                        let chosen = self.options.placements.get(&group) == Some(&ExternalPlacement::SameLocation);
+                        if !chosen || !share.is_dir() {
+                            return None;
+                        }
+                        share
+                    }
+                    None => platform::find_volume(name)?,
+                };
+                Some((base, 2))
             }
             ExternalRootTag::AppSupport => {
                 // Only ProPresenter's own vendor folder, never the rest.
@@ -668,12 +679,6 @@ impl ExternalMapper<'_> {
             None if self.options.chosen_folder.is_some() => ExternalPlacement::ChosenFolder,
             None => ExternalPlacement::Skip,
         }
-    }
-
-    /// Folders to add as ProPresenter Search Paths after a chosen-folder import.
-    pub fn search_paths(&self, groups: &[String]) -> Vec<PathBuf> {
-        let Some(base) = &self.options.chosen_folder else { return vec![] };
-        groups.iter().map(|g| paths::join_rel(base, g.trim_start_matches("external/"))).collect()
     }
 }
 

@@ -4,7 +4,9 @@
 // Description : Imports a verified archive onto this computer.
 //                 1. Plan (read-only): compare each chosen item with what is
 //                    here: new, changed, identical, or blocked by something
-//                    in the way; plus files that exist only here.
+//                    in the way; plus files that exist only here. The
+//                    workspace library (databases) is kept or swapped as
+//                    one unit, and database side files never mix.
 //                 2. Free space is checked on every drive the import touches
 //                    (ProPresenter's folders, outside-file folders, the
 //                    restore point, an extra backup) before anything is
@@ -79,7 +81,18 @@ pub struct PlanGroup {
     pub policy: ConflictPolicy,
     /// Outside files: where they're going.
     pub placement: Option<ExternalPlacement>,
+    /// Part of the workspace library: kept or swapped as one unit.
+    pub library: bool,
+    /// This computer's leftover database side files (-wal, -shm, -journal)
+    /// next to a database being replaced. They must go with the old one.
+    pub stale: Vec<PathBuf>,
 }
+
+/// "x.sqlite3-wal" -> "x.sqlite3" (SQLite's side files).
+fn database_of(name: &str) -> Option<&str> {
+    DATABASE_SIDES.iter().find_map(|s| name.strip_suffix(s)).filter(|b| !b.is_empty())
+}
+const DATABASE_SIDES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 impl PlanGroup {
     pub fn category(&self) -> ItemCategory {
@@ -100,12 +113,24 @@ impl PlanGroup {
     pub fn blocked_count(&self) -> usize {
         self.count(FileState::Blocked)
     }
-    pub fn touches_existing(&self) -> bool {
-        self.changed_count() + self.identical_count() + self.blocked_count() + self.existing_only.len() > 0
+    /// Anything of this item already here.
+    fn anything_here(&self) -> bool {
+        !self.existing_only.is_empty() || self.files.iter().any(|f| f.state != FileState::New)
+    }
+
+    /// What the chosen option means for this item. The workspace library
+    /// is all or nothing: "keep" leaves this computer's library alone, and
+    /// "replace" swaps the whole library.
+    pub fn effective(&self) -> ConflictPolicy {
+        match self.policy {
+            ConflictPolicy::KeepExisting if self.library && self.anything_here() => ConflictPolicy::Skip,
+            ConflictPolicy::Replace if self.library => ConflictPolicy::ClearAndReplace,
+            p => p,
+        }
     }
 
     pub fn files_to_write(&self) -> Vec<&PlannedFile> {
-        match self.policy {
+        match self.effective() {
             ConflictPolicy::Skip => vec![],
             ConflictPolicy::KeepExisting => self.files.iter().filter(|f| f.state == FileState::New).collect(),
             ConflictPolicy::Replace => self.files.iter().filter(|f| f.state != FileState::Identical).collect(),
@@ -119,9 +144,9 @@ impl PlanGroup {
 
     /// Existing files that will move into the restore point.
     pub fn displaced_count(&self) -> usize {
-        match self.policy {
+        match self.effective() {
             ConflictPolicy::Skip | ConflictPolicy::KeepExisting => 0,
-            ConflictPolicy::Replace => self.changed_count() + self.blocked_count(),
+            ConflictPolicy::Replace => self.changed_count() + self.blocked_count() + self.stale.len(),
             ConflictPolicy::ClearAndReplace if self.destination_exists => {
                 self.changed_count() + self.identical_count() + self.blocked_count() + self.existing_only.len()
             }
@@ -131,11 +156,13 @@ impl PlanGroup {
 
     /// Bytes of existing files that will move into the restore point.
     pub fn displaced_bytes(&self) -> u64 {
-        let size_here = |f: &PlannedFile| std::fs::metadata(&f.destination).map(|m| m.len()).unwrap_or(0);
-        match self.policy {
+        let size = |p: &PathBuf| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let size_here = |f: &PlannedFile| size(&f.destination);
+        match self.effective() {
             ConflictPolicy::Skip | ConflictPolicy::KeepExisting => 0,
             ConflictPolicy::Replace => {
-                self.files.iter().filter(|f| matches!(f.state, FileState::Changed | FileState::Blocked)).map(size_here).sum()
+                self.files.iter().filter(|f| matches!(f.state, FileState::Changed | FileState::Blocked)).map(size_here).sum::<u64>()
+                    + self.stale.iter().map(size).sum::<u64>()
             }
             ConflictPolicy::ClearAndReplace if self.destination_exists => {
                 self.files.iter().filter(|f| f.state != FileState::New).map(size_here).sum::<u64>() + self.existing_only_bytes
@@ -146,7 +173,10 @@ impl PlanGroup {
 
     /// Plain-language summary of what will happen.
     pub fn action_summary(&self) -> String {
-        match self.policy {
+        match self.effective() {
+            ConflictPolicy::Skip if self.policy == ConflictPolicy::KeepExisting => {
+                "This computer's workspace library stays as it is (it's kept or replaced as a whole).".into()
+            }
             ConflictPolicy::Skip => "Not imported.".into(),
             ConflictPolicy::KeepExisting => {
                 format!("Add {} new file(s). {} differing file(s) here are kept as they are.", self.new_count(), self.changed_count())
@@ -178,6 +208,9 @@ pub struct ImportPlan {
     pub thumbnails_left_out: u64,
     /// Incoming Windows preference files this computer keeps its own copy of.
     pub kept_private: Vec<String>,
+    /// Items set to Clear & replace that would have written nothing: left
+    /// alone, so what's here isn't emptied.
+    pub clear_refused: Vec<String>,
 }
 
 impl ImportPlan {
@@ -191,7 +224,7 @@ impl ImportPlan {
         self.groups.iter().map(|g| g.displaced_count()).sum()
     }
     pub fn categories(&self) -> BTreeSet<ItemCategory> {
-        self.groups.iter().filter(|g| g.policy != ConflictPolicy::Skip).map(|g| g.category()).collect()
+        self.groups.iter().filter(|g| g.effective() != ConflictPolicy::Skip).map(|g| g.category()).collect()
     }
 }
 
@@ -202,7 +235,7 @@ pub struct PlanOptions {
     pub policies: HashMap<String, ConflictPolicy>,
     pub include_program_files: bool,
     /// Bring workspace thumbnail previews that travel inside a workspace
-    /// item (off: ProPresenter makes them again).
+    /// item (off: they are only previews).
     pub include_thumbnails: bool,
     pub external: ExternalOptions,
 }
@@ -233,6 +266,56 @@ pub fn is_thumbnail_payload(path: &str) -> bool {
 /// (checked from `root` down), which an import must never write into.
 fn in_cloud_workspace(path: &Path, root: &Path) -> bool {
     path.ancestors().take_while(|a| a.starts_with(root) && *a != root).any(scan::is_cloud_workspace)
+}
+
+const PROTECTED_PLACE: &str = "would land inside ProPresenter's or Roadie's own folders";
+
+/// Checks where files really land (links and short names resolved), once
+/// per folder.
+struct PlaceCheck {
+    own: Vec<PathBuf>,
+    support: PathBuf,
+    seen: HashMap<(Root, PathBuf), Option<String>>,
+}
+
+impl PlaceCheck {
+    fn new(engine: &Engine) -> Self {
+        let mut own: Vec<PathBuf> = engine.locations.protected().iter().map(|p| paths::real_path(p)).collect();
+        own.push(paths::real_path(&engine.paths.root));
+        PlaceCheck { own, support: paths::real_path(&engine.locations.support), seen: HashMap::new() }
+    }
+
+    /// Why nothing may be written at `dest`, if so.
+    fn problem(&mut self, engine: &Engine, root: Root, dest: &Path) -> Option<String> {
+        let parent = dest.parent().unwrap_or(dest).to_path_buf();
+        let folder = self.seen.entry((root, parent.clone())).or_insert_with(|| {
+            let real = paths::real_path(&parent);
+            if root == Root::External {
+                return self.own.iter().any(|p| paths::is_inside(&real, p)).then(|| PROTECTED_PLACE.to_string());
+            }
+            let base = engine.locations.root_dir(root)?;
+            if scan::is_cloud_workspace(&parent) || in_cloud_workspace(&parent, base) {
+                return Some("is in a ProPresenter Cloud workspace on this computer, which Roadie never changes".into());
+            }
+            Self::never_offered(&self.support, root, &real)
+        });
+        if let Some(why) = folder {
+            return Some(why.clone());
+        }
+        // The file or folder itself (an item can be a top-level folder).
+        if root == Root::Support && file_kind(dest) != FileKind::Missing {
+            return Self::never_offered(&self.support, root, &paths::real_path(dest));
+        }
+        None
+    }
+
+    fn never_offered(support: &Path, root: Root, real: &Path) -> Option<String> {
+        if root != Root::Support || !paths::is_inside(real, support) {
+            return None;
+        }
+        let first = real.components().nth(support.components().count())?.as_os_str().to_string_lossy().into_owned();
+        scan::is_never_offered(root, &first).then(|| "is ProPresenter's own program or license folder".to_string())
+    }
 }
 
 fn file_state(dest: &Path, size: u64, hash: &str, stop: &Path, progress: &Progress, cancel: &Cancel) -> Result<FileState> {
@@ -279,6 +362,10 @@ pub fn plan(
     if keys.is_empty() {
         return Err(RoadieError::NothingSelected);
     }
+    // Thumbnails chosen by their own key stay chosen when their workspace
+    // is chosen too.
+    let thumbs: Vec<String> =
+        selection.iter().filter(|k| scan::category_for(k) == ItemCategory::Thumbnails).map(|k| format!("{k}/")).collect();
     let windows = Platform::current() == Platform::Windows;
     let programs: BTreeSet<&String> = archive.program_files.iter().collect();
     let mapper = ExternalMapper { options: &o.external };
@@ -286,12 +373,14 @@ pub fn plan(
     let mut skipped_names = Vec::new();
     let mut thumbnails_left_out = 0u64;
     let mut kept_private = Vec::new();
+    let mut clear_refused = Vec::new();
+    let mut place = PlaceCheck::new(engine);
     let mut groups = Vec::new();
     let total: usize = keys.iter().map(|k| archive.files_under(k).len()).sum();
     let total_bytes: u64 = keys
         .iter()
         .flat_map(|k| archive.files_under(k))
-        .map(|(p, _)| std::fs::metadata(paths::join_rel(&archive.payload(), &p)).map(|m| m.len()).unwrap_or(0))
+        .map(|(p, _)| std::fs::metadata(archive.payload_file(&p)).map(|m| m.len()).unwrap_or(0))
         .sum();
     progress.begin(Phase::Planning, total as u64, total_bytes);
 
@@ -301,6 +390,16 @@ pub fn plan(
             .item_containing(key)
             .cloned()
             .ok_or_else(|| RoadieError::ArchiveInvalid(format!("{key} isn't in this archive.")))?;
+        if item.key != *key && archive.files_under(key).is_empty() {
+            return Err(RoadieError::ArchiveInvalid(format!("{key} isn't in this archive.")));
+        }
+        if windows {
+            if let Some(why) = key.components().into_iter().find_map(paths::windows_name_problem) {
+                return Err(RoadieError::Unsupported(format!("{key} can't be used on Windows: its name {why}")));
+            }
+        }
+        let library = scan::is_library_key(key);
+        scan::check_library_choice(key, &archive.payload_file(&key.to_string()))?;
         let mut policy = o.policies.get(&key.to_string()).copied().unwrap_or(o.default_policy);
         if key.root == Root::Prefs && Platform::current() != Platform::Macos {
             return Err(RoadieError::Unsupported("Preferences can only be imported on a Mac.".into()));
@@ -335,6 +434,8 @@ pub fn plan(
                         existing_only_bytes: 0,
                         policy: ConflictPolicy::Skip,
                         placement: Some(ExternalPlacement::Skip),
+                        library: false,
+                        stale: vec![],
                     });
                     continue;
                 }
@@ -342,11 +443,14 @@ pub fn plan(
         } else {
             (engine.locations.safe_path_for(key)?, None)
         };
-        if let Some(root) = engine.locations.root_dir(key.root) {
-            if scan::is_cloud_workspace(&base) || in_cloud_workspace(&base, root) {
+        if key.root != Root::External {
+            if scan::is_cloud_workspace(&base) {
                 return Err(RoadieError::UnsafePath(format!(
                     "{key} is a ProPresenter Cloud workspace on this computer, which Roadie never changes"
                 )));
+            }
+            if let Some(why) = place.problem(engine, key.root, &base) {
+                return Err(RoadieError::UnsafePath(format!("{key} {why}")));
             }
         }
         // Thumbnails chosen on their own come in; inside a workspace they
@@ -362,7 +466,7 @@ pub fn plan(
                 excluded.push(path);
                 continue;
             }
-            if !thumbs_wanted && is_thumbnail_payload(&path) {
+            if !thumbs_wanted && is_thumbnail_payload(&path) && !thumbs.iter().any(|t| path.starts_with(t)) {
                 thumbnails_left_out += 1;
                 continue;
             }
@@ -381,19 +485,40 @@ pub fn plan(
                 Some(p) => mapper.destination(&file_key, p)?,
                 None => engine.locations.safe_path_for(&file_key)?,
             };
-            if let Some(root) = engine.locations.root_dir(key.root) {
-                if in_cloud_workspace(&dest, root) {
-                    return Err(RoadieError::UnsafePath(format!(
-                        "{path} would go into a ProPresenter Cloud workspace on this computer, which Roadie never changes"
-                    )));
+            if let Some(why) = place.problem(engine, key.root, &dest) {
+                if key.root == Root::External {
+                    skipped_names.push((path, why));
+                    continue;
                 }
+                return Err(RoadieError::UnsafePath(format!("{path} {why}")));
             }
             incoming.insert(dest.clone());
-            let source = paths::join_rel(&archive.payload(), &path);
+            let source = archive.payload_file(&path);
             let size = std::fs::metadata(&source).map(|m| m.len()).unwrap_or(0);
             let stop = base.parent().unwrap_or(&base).to_path_buf();
             let state = file_state(&dest, size, &hash, &stop, progress, cancel)?;
             planned.push(PlannedFile { payload_path: path, source, destination: dest, size, sha256: hash, state });
+        }
+        // SQLite keeps recent changes in side files next to the database.
+        // One computer's side file must never meet the other's database.
+        let mut stale = Vec::new();
+        let here: Vec<(PathBuf, FileState)> = planned.iter().map(|f: &PlannedFile| (f.destination.clone(), f.state)).collect();
+        if policy == ConflictPolicy::KeepExisting {
+            for f in planned.iter_mut().filter(|f| f.state == FileState::New) {
+                let name = f.destination.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                if database_of(&name).is_some_and(|b| file_kind(&f.destination.with_file_name(b)) == FileKind::File) {
+                    f.state = FileState::Changed; // stays out with its database
+                }
+            }
+        }
+        for (dest, state) in here.iter().filter(|(_, s)| *s != FileState::New) {
+            let name = dest.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            for side in DATABASE_SIDES {
+                let p = dest.with_file_name(format!("{name}{side}"));
+                if *state != FileState::Blocked && !incoming.contains(&p) && file_kind(&p) == FileKind::File {
+                    stale.push(p);
+                }
+            }
         }
         let mut existing_only = Vec::new();
         let mut existing_only_bytes = 0;
@@ -405,7 +530,7 @@ pub fn plan(
                 }
             }
         }
-        groups.push(PlanGroup {
+        let mut group = PlanGroup {
             key: key.clone(),
             item,
             destination_exists: file_kind(&base) != FileKind::Missing,
@@ -415,10 +540,18 @@ pub fn plan(
             existing_only_bytes,
             policy,
             placement,
-        });
+            library,
+            stale,
+        };
+        // Clearing with nothing to put in its place would just empty it.
+        if group.effective() == ConflictPolicy::ClearAndReplace && group.files.is_empty() && group.anything_here() {
+            clear_refused.push(key.to_string());
+            group.policy = ConflictPolicy::Skip;
+        }
+        groups.push(group);
     }
     progress.finish_phase();
-    Ok(ImportPlan { groups, excluded_program_files: excluded, skipped_names, thumbnails_left_out, kept_private })
+    Ok(ImportPlan { groups, excluded_program_files: excluded, skipped_names, thumbnails_left_out, kept_private, clear_refused })
 }
 
 // MARK: - Space ----------------------------------------------------------------------
@@ -428,7 +561,7 @@ pub fn space_needs(engine: &Engine, plan: &ImportPlan, extra_backup: Option<&Pat
     let rp_store = engine.paths.restore_points();
     let rp_drive = space::drive_id(&rp_store);
     let mut needs = Vec::new();
-    for g in plan.groups.iter().filter(|g| g.policy != ConflictPolicy::Skip) {
+    for g in plan.groups.iter().filter(|g| g.effective() != ConflictPolicy::Skip) {
         let purpose = if g.key.root == Root::External { "Outside files" } else { "ProPresenter folders" };
         // New files land beside their destination before replacing it.
         let mut per_folder: BTreeMap<PathBuf, u64> = BTreeMap::new();
@@ -470,7 +603,7 @@ pub fn estimate(
     let mut files = 0u64;
     let mut cross = 0u64;
     let mut displaced = 0u64;
-    for g in plan.groups.iter().filter(|g| g.policy != ConflictPolicy::Skip) {
+    for g in plan.groups.iter().filter(|g| g.effective() != ConflictPolicy::Skip) {
         for f in g.files_to_write() {
             let parent = space::existing_ancestor(f.destination.parent().unwrap_or(&g.destination));
             let entry = targets.entry(space::drive_id(&parent)).or_insert((parent, 0));
@@ -563,6 +696,10 @@ fn run_inner(engine: &Engine, req: &ImportRequest, log: &RunLog, progress: &Prog
         log.warn(&format!("Skipped {p}: {why}"));
     }
 
+    if let Some(folder) = &req.extra_backup_folder {
+        export::check_destination(engine, folder)?;
+    }
+
     // Free space first, before anything else happens.
     progress.begin(Phase::Preflight, 0, 0);
     let space_report = check_space(engine, plan, req.extra_backup_folder.as_deref());
@@ -598,6 +735,20 @@ fn run_inner(engine: &Engine, req: &ImportRequest, log: &RunLog, progress: &Prog
 
     engine.preconditions()?;
     let _lock = RunLock::acquire(&engine.paths.lock_file())?;
+    // Other drives and shares may be read-only: find out before changing
+    // anything (a plan or dry run never writes a test file).
+    for g in plan.groups.iter().filter(|g| g.key.path.starts_with("volume/") && !g.files_to_write().is_empty()) {
+        let probe = space::existing_ancestor(&g.destination).join(format!(".roadie-write-test-{}", util::new_id()));
+        let written = std::fs::write(&probe, b"x");
+        let _ = std::fs::remove_file(&probe);
+        if let Err(e) = written {
+            return Err(RoadieError::Io(format!(
+                "Can't write to {} ({e}), so nothing was changed. Choose another folder for \"{}\", or skip it.",
+                g.destination.display(),
+                g.key.name()
+            )));
+        }
+    }
     let _awake = KeepAwake::start();
     let guard = engine.guard(TaskKind::Import, cancel, log);
 
@@ -707,9 +858,16 @@ fn apply(
     {
         let mut w = ChangeWriter { rp: &mut *rp, log, progress: Some(progress) };
         progress.begin(Phase::Applying, plan.write_count() as u64, plan.write_bytes());
-        for g in plan.groups.iter().filter(|g| g.policy != ConflictPolicy::Skip) {
+        for g in plan.groups.iter().filter(|g| g.effective() != ConflictPolicy::Skip) {
+            let policy = g.effective();
+            if policy == ConflictPolicy::Replace {
+                for p in g.stale.iter().filter(|p| file_kind(p) == FileKind::File) {
+                    w.displace(p, Op::Removed, cancel)?;
+                    counts.1 += 1;
+                }
+            }
             // Only ProPresenter's own item folders can ever be cleared.
-            if g.policy == ConflictPolicy::ClearAndReplace && matches!(g.key.root, Root::Docs | Root::Support) {
+            if policy == ConflictPolicy::ClearAndReplace && matches!(g.key.root, Root::Docs | Root::Support) {
                 counts.1 += w.clear_folder(&g.destination, cancel)?;
             }
             let is_fonts = g.key.path == "fonts" || g.key.path.starts_with("fonts/");
@@ -725,7 +883,7 @@ fn apply(
                 }
                 let existing = file_kind(&f.destination);
                 if existing != FileKind::Missing {
-                    if g.policy == ConflictPolicy::KeepExisting {
+                    if policy == ConflictPolicy::KeepExisting {
                         counts.2 += 1;
                         continue;
                     }
@@ -735,7 +893,7 @@ fn apply(
                     w.displace(&f.destination, Op::Replaced, cancel)?;
                     counts.1 += 1;
                 }
-                w.ensure_parents(&f.destination, g.policy != ConflictPolicy::KeepExisting, cancel)?;
+                w.ensure_parents(&f.destination, policy != ConflictPolicy::KeepExisting, cancel)?;
                 if existing == FileKind::Missing {
                     w.record_added(&f.destination, &f.sha256)?;
                 }
@@ -930,7 +1088,7 @@ fn make_extra_backup(
                 }
                 None => log.info(&format!("Extra backup leaves out {} (couldn't remove its passwords safely).", g.key)),
             }
-        } else if g.policy == ConflictPolicy::ClearAndReplace && g.key.root != Root::External {
+        } else if g.effective() == ConflictPolicy::ClearAndReplace && g.key.root != Root::External {
             let w = scan::walk(&g.destination);
             for f in w.files.into_iter().filter(|f| !crate::restore::is_private_pref(&f.path)) {
                 let p = if f.relative.is_empty() { g.key.to_string() } else { format!("{}/{}", g.key, f.relative) };
@@ -941,6 +1099,11 @@ fn make_extra_backup(
                 for f in scan::walk(&pf.destination).files {
                     let p = if f.relative.is_empty() { pf.payload_path.clone() } else { format!("{}/{}", pf.payload_path, f.relative) };
                     add(f.path, p, f.size);
+                }
+            }
+            for p in &g.stale {
+                if let Some(rel) = paths::relative_path(p, &g.destination) {
+                    add(p.clone(), format!("{}/{rel}", g.key), std::fs::metadata(p).map(|m| m.len()).unwrap_or(0));
                 }
             }
         }
@@ -996,16 +1159,43 @@ pub fn review_advisories(
     let mut v = advisories::versions(&m.source, local);
     v.extend(advisories::cross_platform(m.source.platform, local.platform, &cats));
     v.extend(advisories::categories(&cats, true));
+    let in_archive: BTreeSet<ItemCategory> = m.items.iter().map(|i| i.category).collect();
+    v.extend(advisories::macro_targets(&cats, &in_archive, true));
     v.extend(advisories::show_extras(m, here));
     v.extend(advisories::source(m, local, known));
     v.extend(advisories::program_files(&archive.program_files));
     let names: Vec<(String, &'static str)> = plan
         .skipped_names
         .iter()
-        .map(|(p, _)| (p.clone(), p.split('/').find_map(paths::windows_name_problem).unwrap_or("isn't allowed here")))
+        .map(|(p, _)| (p.clone(), p.split('/').find_map(paths::windows_name_problem).unwrap_or(PROTECTED_PLACE)))
         .collect();
     v.extend(advisories::windows_names_on_import(&names));
-    let incoming: Vec<&ItemKey> = plan.groups.iter().filter(|g| g.policy != ConflictPolicy::Skip).map(|g| &g.key).collect();
+    if !plan.clear_refused.is_empty() {
+        v.push(advisories::Advisory::new(
+            "import.clearRefused",
+            advisories::Severity::Caution,
+            "Some items won't be cleared",
+            format!(
+                "Nothing from the archive would take their place, so this computer's files stay: {}",
+                crate::error::short_list(&plan.clear_refused)
+            ),
+            false,
+        ));
+    }
+    for g in plan.groups.iter().filter(|g| g.library && g.effective() != g.policy) {
+        let (title, detail) = match g.effective() {
+            ConflictPolicy::Skip => (
+                "This computer's workspace library stays",
+                "It's a set of databases that only work together, so \"keep\" leaves it exactly as it is and nothing is added to it. Choose \"replace\" to use the archive's library instead.",
+            ),
+            _ => (
+                "The workspace library is swapped as a whole",
+                "It's a set of databases that only work together, so the archive's library takes the place of this computer's local workspaces. ProPresenter Cloud workspaces stay, and Undo brings the old library back.",
+            ),
+        };
+        v.push(advisories::Advisory::new("import.library", advisories::Severity::Info, title, detail, false));
+    }
+    let incoming: Vec<&ItemKey> = plan.groups.iter().filter(|g| g.effective() != ConflictPolicy::Skip).map(|g| &g.key).collect();
     v.extend(advisories::workspace_styles(&incoming, &engine.locations));
     v.extend(advisories::calendar_note(&incoming));
     if plan.thumbnails_left_out > 0 {
@@ -1013,7 +1203,7 @@ pub fn review_advisories(
             "import.thumbnails",
             advisories::Severity::Info,
             format!("{} thumbnail preview(s) left out", plan.thumbnails_left_out),
-            "ProPresenter makes them again by itself. To bring them anyway, switch on \"Bring thumbnail previews too\".",
+            "They're only preview images. To bring them anyway, choose the thumbnail previews too.",
             false,
         ));
     }

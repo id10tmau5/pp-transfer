@@ -7,7 +7,9 @@
 //               import is verified again. Repairs never weaken any check: a
 //               repaired export is rebuilt beside the old one and swapped in
 //               only after full verification; a repaired import gets its own
-//               restore point and rolls itself back if verification fails.
+//               restore point and rolls itself back if verification fails or
+//               it's cancelled. An archive is only ever repaired on the
+//               computer it was made on: its files are redone from there.
 // Author      : Rocky Cooper (id10tmau5)
 // Version     : 1.0.0
 // Created     : 2026-12-21
@@ -18,6 +20,8 @@ use crate::archive::{self, ChecksumList, Manifest};
 use crate::engine::Engine;
 use crate::error::{Result, RoadieError};
 use crate::export::{self, ExportRequest, PackageFile, PackageOptions};
+use crate::external::{ExternalReference, ExternalRootTag, ReferenceScanner};
+use crate::fonts;
 use crate::guard::{GuardReport, TaskKind};
 use crate::paths::{self, file_kind, FileKind};
 use crate::recovery::{self, ConflictKind};
@@ -106,10 +110,36 @@ pub struct ExportRepairCheck {
     pub full_estimate: Estimate,
 }
 
+/// Refuses an archive from another computer: a repair copies files from
+/// THIS computer, so it would swap that show for this one.
+fn require_same_computer(engine: &Engine, manifest: &Manifest) -> Result<()> {
+    let (there, here) = (&manifest.source, engine.snapshot());
+    let same = if there.hardware_id.is_empty() || here.hardware_id.is_empty() {
+        there.computer_name == here.computer_name && there.platform == here.platform
+    } else {
+        there.hardware_id == here.hardware_id
+    };
+    if same && manifest.kind == archive::ArchiveKind::Export {
+        return Ok(());
+    }
+    Err(RoadieError::Unsupported(if same {
+        "This archive is a backup made before an import, so there's nothing to redo it from.".into()
+    } else {
+        format!(
+            "This archive was made on \"{}\", so it can only be repaired there. Repairing it here would replace that show with this computer's files.",
+            there.computer_name
+        )
+    }))
+}
+
 /// Rebuilds an export request from an archive's manifest (when the app
 /// doesn't still have the original request, e.g. from the command line).
-pub fn request_from_archive(package: &Path, manifest: &Manifest) -> Result<ExportRequest> {
-    let folder = package.parent().ok_or_else(|| RoadieError::ArchiveInvalid("no parent folder".into()))?.to_path_buf();
+/// Outside files are only taken again if this computer's show still links
+/// to them: the archive's own list isn't trusted to name files here.
+pub fn request_from_archive(engine: &Engine, package: &Path, progress: &Progress, cancel: &Cancel) -> Result<ExportRequest> {
+    let manifest = &read_manifest(package)?;
+    require_same_computer(engine, manifest)?;
+    let folder = folder_of(package);
     let mut selection = Vec::new();
     for i in &manifest.items {
         // Outside files come back through external_references, never as
@@ -139,7 +169,23 @@ pub fn request_from_archive(package: &Path, manifest: &Manifest) -> Result<Expor
     req.package_name = stem;
     req.mode = TransferMode::Advanced;
     req.notes = manifest.notes.clone();
-    req.external_references = manifest.external_references.clone().unwrap_or_default();
+    let listed = manifest.external_references.clone().unwrap_or_default();
+    if listed.iter().any(|r| r.included) {
+        let mut scanner = ReferenceScanner::new(&engine.locations);
+        scanner.expand_compressed = true;
+        let found = scanner.scan(progress, cancel)?.references;
+        let linked = |r: &ExternalReference| found.iter().any(|f| f.original_path == r.original_path && f.key_path() == r.key_path());
+        let font = |r: &ExternalReference| r.root_tag == ExternalRootTag::Fonts && fonts::family_of(Path::new(&r.original_path)).is_some();
+        req.external_references = listed
+            .into_iter()
+            .map(|mut r| {
+                r.included = r.included && (linked(&r) || font(&r));
+                r
+            })
+            .collect();
+    } else {
+        req.external_references = listed;
+    }
     req.extras = manifest.extras.clone();
     req.also_zip = zip_beside(package).is_some();
     Ok(req)
@@ -151,8 +197,16 @@ fn zip_beside(package: &Path) -> Option<PathBuf> {
 }
 
 fn read_manifest(package: &Path) -> Result<Manifest> {
-    util::load_json(&package.join(archive::MANIFEST), 8 << 20)
-        .map_err(|e| RoadieError::ArchiveInvalid(format!("{} ({e})", package.display())))
+    let (manifest, _) = crate::validate::read_sealed(package)?;
+    serde_json::from_slice(&manifest).map_err(|e| RoadieError::ArchiveInvalid(format!("{} ({e})", package.display())))
+}
+
+/// The folder an archive is in ("." for a bare file name).
+fn folder_of(package: &Path) -> PathBuf {
+    match package.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
 }
 
 fn read_sums(package: &Path) -> Result<BTreeMap<String, String>> {
@@ -172,9 +226,10 @@ fn export_diff(
     if file_kind(package) != FileKind::Dir {
         return Err(RoadieError::ArchiveInvalid(format!("{} isn't a .roadie folder.", package.display())));
     }
+    require_same_computer(engine, &read_manifest(package)?)?;
     let sums = read_sums(package)?;
     let mut req = req.clone();
-    req.destination = package.parent().unwrap_or(package).to_path_buf();
+    req.destination = folder_of(package);
     req.dry_run = true; // preflight only reads
     let log = engine.log("repair-check");
     let mut pf = export::preflight(engine, &req, &log)?;
@@ -339,14 +394,14 @@ pub fn repair_export(
             _ => note,
         });
         let name = package.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let folder = package.parent().unwrap_or(package).to_path_buf();
+        let folder = folder_of(package);
         let opts = PackageOptions {
             kind: old.kind,
             name: &name,
             folder: &folder,
             mode: old.mode.clone(),
             notes,
-            external: old.external_references.clone(),
+            external: Some(req.external_references.clone()).filter(|r| !r.is_empty()),
             extras: old.extras.clone(),
             replace: Some(package),
         };
@@ -455,8 +510,7 @@ fn import_diff(
         if !matches!(c.problem, ConflictKind::ChangedSinceImport | ConflictKind::RemovedSinceImport) || !seen.insert(c.path.clone()) {
             continue;
         }
-        let source =
-            expected.get(&c.path).and_then(|sha| by_sha.get(sha.as_str()).map(|p| (paths::join_rel(&archive.package, p), sha.clone())));
+        let source = expected.get(&c.path).and_then(|sha| by_sha.get(sha.as_str()).map(|p| (archive.file_path(p), sha.clone())));
         let size = source.as_ref().and_then(|(p, _)| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
         if let Some(s) = &source {
             sources.insert(c.path.clone(), s.clone());
@@ -598,10 +652,17 @@ pub fn repair_import(
         if let Err(e) = verified {
             log.error(&format!("Repair didn't verify ({e}); undoing the repair."));
             let dir = rp.dir.clone();
+            let rp_title = rp.info.title.clone();
             rp.close()?;
             drop(rp);
-            let _ = restore::revert_locked(engine, &dir, RestoreReason::Rollback, None, &log, progress, cancel);
-            return Err(e);
+            let title = rp_title;
+            // Always finish putting things back, even after Cancel.
+            return Err(match restore::revert_locked(engine, &dir, RestoreReason::Rollback, None, &log, progress, &Cancel::new()) {
+                Ok(_) => RoadieError::RolledBack(if e == RoadieError::Cancelled { "cancelled".into() } else { e.to_string() }),
+                Err(rb) => RoadieError::Io(format!(
+                    "The repair failed ({e}) and couldn't be fully undone ({rb}). Open Restore Points and undo “{title}”. Nothing has been deleted."
+                )),
+            });
         }
         rp.set_status(RestoreStatus::Committed, None)?;
         let logs = rp.logs_dir();

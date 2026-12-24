@@ -304,14 +304,6 @@ pub fn categories(cats: &BTreeSet<ItemCategory>, importing: bool) -> Vec<Advisor
         .collect()
 }
 
-/// Content-category explanations for the review screen.
-pub fn content_notes(cats: &BTreeSet<ItemCategory>) -> Vec<Advisory> {
-    cats.iter()
-        .filter(|c| c.tier() == Tier::Content)
-        .map(|c| Advisory::new(&format!("content.{}", c.as_str()), Severity::Info, c.title(), c.import_implication(), true))
-        .collect()
-}
-
 // MARK: - Fonts, Bibles, hardware, cloud -----------------------------------------
 
 /// Whole-inventory comparison (archives without a "fonts used" list).
@@ -572,6 +564,39 @@ pub fn calendar_note(incoming: &[&ItemKey]) -> Vec<Advisory> {
     )]
 }
 
+/// Macros can trigger props, messages, timers, Looks and stage layouts.
+/// Names the kinds that exist but weren't chosen along with the macros.
+pub fn macro_targets(chosen: &BTreeSet<ItemCategory>, available: &BTreeSet<ItemCategory>, importing: bool) -> Vec<Advisory> {
+    const TARGETS: [ItemCategory; 6] = [
+        ItemCategory::Props,
+        ItemCategory::Messages,
+        ItemCategory::Timers,
+        ItemCategory::Looks,
+        ItemCategory::Stage,
+        ItemCategory::Organization,
+    ];
+    let missing: Vec<&str> = TARGETS.iter().filter(|c| available.contains(c) && !chosen.contains(c)).map(|c| c.title()).collect();
+    if !chosen.contains(&ItemCategory::Macros) || missing.is_empty() {
+        return vec![];
+    }
+    vec![Advisory::new(
+        "macros.targets",
+        Severity::Info,
+        "Do your macros use anything else?",
+        format!(
+            "Macros can trigger other parts of the show. {}: {}. If your macros use them, {}.",
+            if importing { "In the archive but not chosen" } else { "Not chosen" },
+            missing.join(", "),
+            if importing {
+                "bring them too, unless this computer already has the same ones"
+            } else {
+                "include them so the macros work the same on the other computer"
+            }
+        ),
+        true,
+    )]
+}
+
 /// The two ways ProPresenter 22 stores a show locally: classic workspaces
 /// (support/UserWorkspaces/<name>/Libraries...) and workspace databases
 /// (support/Workspaces/<id>/DocumentStore...). Coming in one way onto a
@@ -622,6 +647,18 @@ pub fn workspace_styles(incoming: &[&ItemKey], here: &crate::model::Locations) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn macros_get_a_reminder_only_when_something_is_missing() {
+        use super::macro_targets;
+        use crate::model::ItemCategory::{Libraries, Macros, Props, Timers};
+        let set = |c: &[crate::model::ItemCategory]| c.iter().copied().collect::<std::collections::BTreeSet<_>>();
+        let have = set(&[Macros, Props, Timers, Libraries]);
+        let a = macro_targets(&set(&[Macros, Props]), &have, false);
+        assert!(a.len() == 1 && a[0].detail.contains(Timers.title()) && !a[0].detail.contains(Libraries.title()));
+        assert!(macro_targets(&set(&[Macros, Props, Timers]), &have, false).is_empty());
+        assert!(macro_targets(&set(&[Libraries]), &have, true).is_empty());
+    }
+
     use super::*;
 
     #[test]

@@ -56,10 +56,13 @@ const PROBLEM: Record<Conflict["problem"], string> = {
 
 /** Opens the picker for one restore point. */
 export async function renderPicker(view: HTMLElement, id: string): Promise<void> {
+  const here = app.screen();
   let data: { info: RestorePointInfo; changes: ChangeItem[] };
   try {
     data = await api.restoreContents(id);
+    if (!here()) return;
   } catch (e) {
+    if (!here()) return;
     view.append(errorBox("Couldn't read this restore point", e));
     return;
   }
@@ -116,21 +119,38 @@ export async function renderPicker(view: HTMLElement, id: string): Promise<void>
   const seqs = () => [...chosen].sort((a, b) => a - b);
   const status = h("strong", {});
   const note = h("div", {});
-  const run = async (title: string, text: string, job: (p: ProgressPanel) => Promise<void>) => {
+  /** Runs a job with a progress panel. A failure is shown, and returned so
+   *  the next screen can show it too. */
+  const run = async (title: string, text: string, job: (p: ProgressPanel) => Promise<void>): Promise<HTMLElement | null> => {
+    if (app.busy) return null;
+    view.querySelectorAll(":scope > .error").forEach((e) => e.remove());
     const panel = new ProgressPanel(title, text, true);
     view.prepend(panel.el);
     app.busy = true;
-    try { await job(panel); } catch (e) { view.prepend(errorBox(`${title} didn't finish`, e)); } finally { app.busy = false; panel.el.remove(); }
+    try {
+      await job(panel);
+      return null;
+    } catch (e) {
+      const box = errorBox(`${title} didn't finish`, e);
+      view.prepend(box);
+      return box;
+    } finally {
+      app.busy = false;
+      panel.el.remove();
+    }
   };
-  const checkBtn = h("button", { class: "btn", onclick: () => run("Checking", "Comparing the selected files with how the import left them.", async (p) => { conflicts = await api.restoreCheck(id, seqs(), (u) => p.update(u)); draw(); }) }, "Check selected");
+  const check = () => run("Checking", "Comparing the selected files with how the import left them.", async (p) => { conflicts = await api.restoreCheck(id, seqs(), (u) => p.update(u)); draw(); });
+  const checkBtn = h("button", { class: "btn", onclick: check }, "Check selected");
   const undoBtn = h("button", { class: "btn primary", onclick: async () => {
-    if (!conflicts) conflicts = await api.restoreCheck(id, seqs(), () => undefined);
+    if (app.busy) return;
+    if (!conflicts) await check();
+    if (!conflicts || !here()) return;
     draw();
     const warn = conflicts.length ? ` ${plural(conflicts.length, "of them has", "of them have")} changed since the import; the current versions are saved first.` : "";
-    if (!(await pick.ask(`Undo ${plural(chosen.size, "selected change")} from “${info.title}”? Only these go back; everything else stays as it is. This undo gets its own restore point.${warn}${beforeChangesSentence()}`, "Partial undo", "Undo selected"))) return;
-    await run("Undoing selected changes", "Putting the chosen originals back.", async (p) => { await api.restoreUndo(id, (u) => p.update(u), seqs()); });
+    if (!(await app.confirm(`Undo ${plural(chosen.size, "selected change")} from “${info.title}”? Only these go back; everything else stays as it is. This undo gets its own restore point.${warn}${beforeChangesSentence()}`, "Partial undo", "Undo selected"))) return;
+    const failed = await run("Undoing selected changes", "Putting the chosen originals back.", async (p) => { await api.restoreUndo(id, (u) => p.update(u), seqs()); });
     await app.refresh();
-    app.go("restore");
+    void app.go("restore", failed ?? undefined);
   } }, "Undo selected…");
   const copyBtn = h("button", { class: "btn", onclick: async () => {
     const folder = await pick.folder("Copy the selected originals to…");
@@ -145,7 +165,7 @@ export async function renderPicker(view: HTMLElement, id: string): Promise<void>
 
   const groupSel = h("select", { "aria-label": "Group by" }, GROUPINGS.map((g) => h("option", { value: g.id }, g.label)));
   groupSel.addEventListener("change", () => { grouping = groupSel.value; draw(); });
-  const search = h("input", { type: "search", placeholder: "Filter by name or path", style: "flex:1;min-width:200px" });
+  const search = h("input", { type: "search", "aria-label": "Filter by name or path", placeholder: "Filter by name or path", style: "flex:1;min-width:200px" });
   search.addEventListener("input", () => { filter = search.value; draw(); });
   const selAll = h("button", { class: "btn small", onclick: () => { for (const c of visible().filter(selectable)) chosen.add(c.seq); conflicts = null; draw(); } }, "Select all shown");
   const selNone = h("button", { class: "btn small", onclick: () => { chosen.clear(); conflicts = null; draw(); } }, "Clear");
@@ -154,7 +174,7 @@ export async function renderPicker(view: HTMLElement, id: string): Promise<void>
     h("p", {}, h("button", { class: "btn small", onclick: () => app.go("restore") }, "← All restore points")),
     h("h1", {}, "Choose what to restore"),
     h("p", { class: "lead" }, `${info.title} · ${when(info.createdAt)}. Pick individual files, folders or whole groups. Undo puts only those back; Copy out puts copies in a folder of your choice so you can look first, without changing anything.`),
-    h("div", { class: "row", style: "gap:10px;flex-wrap:wrap" }, h("label", {}, "Group by "), groupSel, search, selAll, selNone),
+    h("div", { class: "row", style: "gap:10px;flex-wrap:wrap" }, h("span", {}, "Group by "), groupSel, search, selAll, selNone),
     h("div", { class: "row", style: "position:sticky;top:0;background:var(--bg);padding:10px 0;z-index:2;gap:10px" }, status, h("span", { style: "margin-left:auto" }), checkBtn, copyBtn, undoBtn),
     note, beforeChanges(), body);
   draw();

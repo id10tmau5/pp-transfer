@@ -666,9 +666,9 @@ mod tests {
         let r = checker.run(&ReadinessOptions::default());
         assert_eq!(r.item(ReadinessCheck::Backups).unwrap().status, ReadinessStatus::Ok);
         assert_eq!(r.item(ReadinessCheck::OsUpdates).unwrap().status, ReadinessStatus::Attention);
-        assert_eq!(cloud_provider(Path::new("/Users/a/Library/CloudStorage/Dropbox-Church/Shows")).as_deref(), Some("Dropbox"));
+        assert_eq!(cloud_provider(Path::new("/Users/a/Library/CloudStorage/Dropbox-Team/Shows")).as_deref(), Some("Dropbox"));
         assert_eq!(cloud_provider(Path::new("C:\\Users\\a\\Dropbox\\Shows")).as_deref(), Some("Dropbox"));
-        assert_eq!(cloud_provider(Path::new("D:\\OneDrive - Church\\x")).as_deref(), Some("OneDrive"));
+        assert_eq!(cloud_provider(Path::new("D:\\OneDrive - Team\\x")).as_deref(), Some("OneDrive"));
         assert!(cloud_provider(Path::new("/Users/a/Desktop")).is_none());
     }
 }
