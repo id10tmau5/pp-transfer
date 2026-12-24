@@ -239,6 +239,11 @@ export interface OpenedArchive {
   externalGroups: ExternalGroupInfo[];
   /** Thumbnail folders that travel inside another item. */
   nestedThumbnails: CatalogItem[];
+  /** Made on this very computer. */
+  sameComputer: boolean;
+  /** Connected screens on each computer, when known. */
+  screensThere: number | null;
+  screensHere: number | null;
 }
 
 export interface PlannedFile { payloadPath: string; destination: string; size: number; state: "new" | "changed" | "identical" | "blocked" }

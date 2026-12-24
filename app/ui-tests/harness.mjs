@@ -185,6 +185,9 @@ function actions(page) {
   return {
     section: (route) => page.click(`.nav[data-route=${route}]`),
     choose: (text) => view.locator("label.choice, label.switch").filter({ hasText: starts(text) }).first().click(),
+    /** One answer to the question that starts with this text. */
+    reply: (question, text) => view.locator("fieldset, .question").filter({ has: page.getByRole("heading", { name: starts(question) }) })
+      .locator("label.choice").filter({ hasText: starts(text) }).first().click(),
     press: (text) => view.locator("button", { hasText: text }).first().click(),
     next: (label = "Next") => view.locator(".footer button.primary", { hasText: label }).click(),
     tick: (label) => page.getByLabel(label, { exact: true }).check(),

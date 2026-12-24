@@ -5,6 +5,7 @@
 //               outside files -> existing files -> review (free space,
 //               warnings) -> import. Every change goes through a restore
 //               point and can be undone from the last screen.
+//               Guided asks about the situation instead (guide.ts).
 // Author      : Rocky Cooper (id10tmau5)
 // Version     : 1.0.0
 // Created     : 2026-12-21
@@ -12,8 +13,9 @@
 // =============================================================================
 
 import { api, ImportProfile, ImportResult, Mode, OpenedArchive, Placement, PlanArgs, PlanGroup, PlanView, Policy, pick, CatalogItem, ManifestItem } from "./api.js";
-import { advisoryList, bytes, checkQuestion, clear, dangerIds, errorBox, errorText, estimateBox, footer, plural, h, hasBlocker, profileNote, profileSaver, ProgressPanel, radioQuestion, redrawInPlace, spaceTable, startAtTop, steps, toggle, when } from "./dom.js";
+import { advisoryList, bytes, clear, dangerIds, errorBox, errorText, estimateBox, footer, plural, h, hasBlocker, profileNote, profileSaver, ProgressPanel, radioQuestion, redrawInPlace, spaceTable, startAtTop, steps, toggle, when } from "./dom.js";
 import { beforeChanges, beforeChangesSentence } from "./disclaimer.js";
+import { Answers, ask, asksSchedule, asksScreens, importVerdict, isOn, noAnswers, Part, partsPage, partTitle, shareQuestion, Verdict } from "./guide.js";
 import { repairCard } from "./repairui.js";
 import { app, Named } from "./state.js";
 import { SelectionTree } from "./tree.js";
@@ -32,18 +34,6 @@ async function loadRooms(): Promise<void> {
     : [{ label: "the drive with ProPresenter's data folder", free: docs.availableBytes, roots: ["docs"] }, { label: "the drive with ProPresenter's app-support folder", free: support.availableBytes, roots: ["support"] }];
 }
 
-const GROUPS = [
-  { id: "library", cats: ["workspace"], title: "Workspace library (ProPresenter 22)", detail: "The library database and its list of workspaces. It comes in as a whole: it can replace this computer's local workspaces, never merge with them. Cloud workspaces here are left alone." },
-  { id: "presentations", cats: ["libraries"], title: "Presentations (songs, sermons, announcements)", detail: "Everything in the archive's Libraries." },
-  { id: "playlists", cats: ["playlists"], title: "Playlists (service orders)", detail: "" },
-  { id: "themes", cats: ["themes"], title: "Themes / slide templates", detail: "" },
-  { id: "media", cats: ["media"], title: "Media (videos, backgrounds, images, audio)", detail: "" },
-  { id: "controls", cats: ["props", "macros", "messages", "timers", "presets", "organization"], title: "Show controls (props, macros, messages, timers, presets, groups)", detail: "" },
-  { id: "calendar", cats: ["calendar"], title: "Calendar (scheduled cues)", detail: "Runs presentations, macros or messages here at their set times. Include it if this computer should follow the same schedule." },
-  { id: "outside", cats: ["external"], title: "Files from outside ProPresenter's folders", detail: "You'll choose where they go next." },
-  { id: "other", cats: ["other"], title: "Other ProPresenter files", detail: "" },
-];
-
 const POLICIES: { id: Policy; title: string; detail: string }[] = [
   { id: "replace", title: "Replace changed files", detail: "Files that differ are replaced with the incoming ones. Identical files and files that only exist here stay. Replaced files are kept in the restore point." },
   { id: "keepExisting", title: "Keep this computer's files", detail: "Only files this computer doesn't have are added. Nothing here is changed." },
@@ -58,6 +48,11 @@ const LIBRARY_POLICIES: Partial<Record<Policy, string>> = {
 };
 
 const STEP_NAMES = ["Open", "About", "Choose", "Outside files", "Existing files", "Review", "Import"];
+const GUIDED_STEPS = ["Open", "About", "Your situation", "What we'll bring in", "Compare", "Review", "Import"];
+
+function stepNames(): string[] {
+  return f.mode === "basic" ? GUIDED_STEPS : STEP_NAMES;
+}
 
 interface Flow {
   step: number;
@@ -65,10 +60,8 @@ interface Flow {
   openError: unknown;
   openCancelled: boolean;
   mode: Mode | null;
-  groups: Set<string>;
-  groupsNotSure: boolean;
-  setup: string | null;
-  prefs: string | null;
+  /** Guided. */
+  answers: Answers;
   selected: Set<string>;
   everythingAcks: Set<string>;
   placements: Record<string, string>;
@@ -96,7 +89,7 @@ interface Flow {
 
 function newFlow(): Flow {
   return {
-    step: 0, archive: null, openError: null, openCancelled: false, mode: null, groups: new Set(), groupsNotSure: false, setup: null, prefs: null, selected: new Set(),
+    step: 0, archive: null, openError: null, openCancelled: false, mode: null, answers: noAnswers(), selected: new Set(),
     everythingAcks: new Set(), placements: {}, chosenFolder: null, relink: false, includeThumbnails: false, basicPolicy: null, policies: {}, backup: null, backupFolder: null,
     plan: null, planError: null, planning: null, profile: null, acks: new Set(), dryRun: false, screenshot: null, result: null, runError: null, undone: null, undoError: null,
   };
@@ -123,7 +116,7 @@ export function renderImport(): void {
 function render(): void {
   const view = app.view();
   clear(view);
-  view.append(h("h1", {}, "Import a show"), steps(STEP_NAMES, f.step));
+  view.append(h("h1", {}, "Import a show"), steps(stepNames(), f.step));
   if (f.profile && f.step < 6) view.append(profileNote(f.profile.name, dropProfile));
   [stepOpen, stepAbout, stepChoose, stepOutside, stepExisting, stepReview, stepRun][f.step](view);
 }
@@ -148,6 +141,12 @@ function items(): ManifestItem[] {
 /** Thumbnail folders inside another item in the archive. */
 function nestedThumbs(): CatalogItem[] {
   return f.archive?.nestedThumbnails ?? [];
+}
+
+/** The category of an item, or of something inside it. */
+function categoryOf(key: string): string {
+  if (nestedThumbs().some((t) => key === t.key || coveredBy(key, t.key))) return "thumbnails";
+  return items().find((i) => key === i.key || key.startsWith(`${i.key}/`))?.category ?? "other";
 }
 
 function tierOf(cat: string): string {
@@ -245,8 +244,8 @@ function stepAbout(view: HTMLElement): void {
     h("tbody", {}, a.versions.map((v) => h("tr", {}, h("td", {}, v.label), h("td", {}, v.sourceText), h("td", {}, v.localText),
       h("td", {}, h("span", { class: `tag ${v.difference === "same" ? "ok" : v.difference === "build" ? "" : "warn"}` }, v.difference)))))));
   if (a.advisories.length) view.append(h("h2", {}, "Good to know"), advisoryList(a.advisories));
-  view.append(radioQuestion("How do you want to choose what to import?", "Nothing is selected until you choose it.", [
-    { id: "basic", title: "Guided (recommended)", detail: "A few simple questions, each with a safe “Not sure” answer.", safe: true },
+  view.append(radioQuestion("How do you want to choose what to import?", null, [
+    { id: "basic", title: "Guided (recommended)", detail: "Tell Roadie what this computer is for, and it works out what to bring in. Every question has a safe “Not sure” answer.", safe: true },
     { id: "advanced", title: "Advanced", detail: "Tick exactly what you want, down to single files." },
     { id: "everything", title: "Everything", detail: "All of it in one step, with a warning for each risky kind of item." },
   ], f.mode, (id) => { f.mode = id as Mode; draw(); }));
@@ -269,21 +268,28 @@ function prefsAllowed(): boolean {
   return (app.i.platform === "macos" || app.i.platform === "windows") && from === app.i.platform;
 }
 
+/** Is this part ticked in Guided? */
+function brings(cat: string): boolean {
+  if (cat === "preferences" && !prefsAllowed()) return false;
+  return isOn(f.answers, cat, verdictOf(cat));
+}
+
+function verdictOf(cat: string): Verdict {
+  return importVerdict(cat, tierOf(cat), f.answers, { sameComputer: f.archive!.sameComputer, settingsAllowed: prefsAllowed() });
+}
+
+/** Thumbnail previews: a switch in Everything, a part of the list in Guided
+ * (Advanced has its own boxes for these). */
+function wantsThumbs(): boolean {
+  return f.mode === "basic" ? brings("thumbnails") : f.mode === "everything" && f.includeThumbnails;
+}
+
 function selection(): string[] {
-  // Thumbnails inside a chosen item come along only when asked for.
-  const withThumbs = (chosen: string[]) => (f.includeThumbnails ? [...chosen, ...nestedThumbs().map((t) => t.key).filter((t) => chosen.some((k) => t.startsWith(`${k}/`)))] : chosen);
-  if (f.mode === "everything") {
-    return withThumbs(items().filter((i) => (tierOf(i.category) !== "preferences" || prefsAllowed()) && (i.category !== "thumbnails" || f.includeThumbnails)).map((i) => i.key));
-  }
   if (f.mode === "advanced") return [...f.selected];
-  const groups = f.groupsNotSure ? GROUPS.filter((g) => g.id !== "outside" && g.id !== "calendar").map((g) => g.id) : [...f.groups];
-  const cats = new Set(GROUPS.filter((g) => groups.includes(g.id)).flatMap((g) => g.cats));
-  const keys = items().filter((i) => tierOf(i.category) === "content" && cats.has(i.category)).map((i) => i.key);
-  if (f.groupsNotSure && presentCats().has("external")) keys.push(...items().filter((i) => i.category === "external").map((i) => i.key));
-  if (f.setup === "yes") keys.push(...items().filter((i) => tierOf(i.category) === "setup").map((i) => i.key));
-  if (f.prefs === "yes") keys.push(...items().filter((i) => tierOf(i.category) === "preferences").map((i) => i.key));
-  if (f.includeThumbnails) keys.push(...items().filter((i) => i.category === "thumbnails").map((i) => i.key));
-  return withThumbs(keys);
+  const wanted = (cat: string) => f.mode === "basic" ? brings(cat) : (tierOf(cat) !== "preferences" || prefsAllowed()) && (cat !== "thumbnails" || f.includeThumbnails);
+  const keys = items().filter((i) => wanted(i.category)).map((i) => i.key);
+  // Thumbnails inside a chosen item come along only when asked for.
+  return wantsThumbs() ? [...keys, ...nestedThumbs().map((t) => t.key).filter((t) => keys.some((k) => t.startsWith(`${k}/`)))] : keys;
 }
 
 function chosenExternalGroups(): string[] {
@@ -293,7 +299,10 @@ function chosenExternalGroups(): string[] {
 
 function canLeaveChooser(): boolean {
   if (f.mode === "basic") {
-    return (f.groupsNotSure || f.groups.size > 0) && (!riskyTiers().includes("setup") || f.setup !== null) && (!riskyTiers().includes("preferences") || !prefsAllowed() || f.prefs !== null);
+    const a = f.answers;
+    const same = f.archive!.sameComputer;
+    if (a.purpose === null || a.changes === null || (a.purpose === "share" && !a.share.size)) return false;
+    return (!asksScreens(a, same) || !riskyTiers().includes("setup") || a.screens !== null) && (!asksSchedule(a, same) || !presentCats().has("calendar") || a.schedule !== null);
   }
   if (f.mode === "everything") return riskyTiers().every((t) => f.everythingAcks.has(t));
   return f.selected.size > 0;
@@ -302,51 +311,21 @@ function canLeaveChooser(): boolean {
 function nextFromChoose(): void {
   f.plan = null;
   f.planError = null;
-  go(chosenExternalGroups().length ? 3 : 4);
+  go(f.mode === "basic" || chosenExternalGroups().length ? 3 : 4);
 }
 
 function stepChoose(view: HTMLElement): void {
   const src = sourceName();
-  // Sizes without the thumbnails inside: those are counted on their own.
-  const sized = rememberSizes(items().map((i) => ({ key: i.key, category: i.category, bytes: i.bytes, fileCount: i.fileCount, isDirectory: true })));
+  rememberSizes([...nestedThumbs(), ...items().map((i) => ({ key: i.key, category: i.category, bytes: i.bytes, fileCount: i.fileCount, isDirectory: true }))]);
   if (!ppRooms) {
     const mine = current();
-    void loadRooms().then(() => { if (mine() && f.step === 2) swapFoot(app.view(), chooseFooter()); });
+    void loadRooms().then(() => { if (mine() && f.step === 2 && f.mode !== "basic") swapFoot(app.view(), chooseFooter()); else if (mine() && f.step === 3 && f.mode === "basic") draw(); });
   }
   if (f.mode === "basic") {
-    const groups = GROUPS.filter((g) => g.cats.some((c) => presentCats().has(c)));
-    view.append(checkQuestion(`What should this computer get from “${src}”?`, "Only what's in the archive is listed.",
-      [...groups.map((g) => ({ id: g.id, title: `${g.title} · ${bytes(sized.filter((i) => g.cats.includes(i.category)).reduce((t, i) => t + i.bytes, 0))}`, detail: g.detail || undefined })), { id: "notSure", title: "Not sure", detail: "Bring all show content (the calendar's scheduled cues only if you pick them), but no screen setup or app preferences.", safe: true }],
-      new Set(f.groupsNotSure ? ["notSure"] : f.groups), (id, on) => {
-        if (id === "notSure") {
-          f.groupsNotSure = on;
-          if (on) f.groups.clear();
-        } else {
-          f.groupsNotSure = false;
-          if (on) f.groups.add(id);
-          else f.groups.delete(id);
-        }
-        draw();
-      }));
-    if (riskyTiers().includes("setup")) {
-      const same = f.archive?.knownSource?.sameSetupAsThis ? " You've marked these computers as wired the same." : "";
-      view.append(radioQuestion(`Is this computer wired exactly like “${src}”?`, `Same projectors/TVs, outputs and audio devices. The archive includes that computer's screen, output, Look, stage and audio setup.${same}`, [
-        { id: "yes", title: "Yes, identical", detail: "Import the screen/output setup too. Only safe if the hardware really matches." },
-        { id: "no", title: "No, it's different", detail: "Keep this computer's own screen and output setup." },
-        { id: "notSure", title: "Not sure", detail: "Keep this computer's own setup (nothing about its screens changes).", safe: true },
-      ], f.setup, (id) => { f.setup = id; draw(); }));
-    }
-    if (riskyTiers().includes("preferences")) {
-      if (prefsAllowed()) {
-        view.append(radioQuestion(`Copy “${src}”'s ProPresenter app preferences?`, "Overwrites this computer's ProPresenter settings (network, sync and more). It keeps its own passwords, show-folder location and identity.", [
-          { id: "yes", title: "Yes, make them identical" },
-          { id: "no", title: "No" },
-          { id: "notSure", title: "Not sure", detail: "Keep this computer's preferences.", safe: true },
-        ], f.prefs, (id) => { f.prefs = id; draw(); }));
-      } else {
-        view.append(h("p", { class: "muted" }, "The archive has app preferences, but those only move between computers of the same kind (Mac to Mac, Windows to Windows). They'll be left out."));
-      }
-    }
+    askSituation(view);
+    view.append(footer([{ label: "Back", onClick: () => go(1) }, { label: "Next", primary: true, disabled: !canLeaveChooser(), onClick: nextFromChoose }],
+      canLeaveChooser() ? "Next: what Roadie suggests bringing in, and why." : "Answer each question to continue. “Not sure” is always fine."));
+    return;
   } else if (f.mode === "advanced") {
     view.append(h("p", { class: "lead" }, "Tick what to import. Expand folders to pick individual items. Nothing is ticked to start with."));
     const roots = [...items().map((i) => ({ key: i.key, category: i.category, bytes: i.bytes, fileCount: i.fileCount, isDirectory: i.fileCount > 1 || i.category !== "preferences" })), ...nestedThumbs()];
@@ -365,8 +344,81 @@ function stepChoose(view: HTMLElement): void {
       view.append(box);
     }
   }
-  if (f.mode !== "advanced") thumbnailsChoice(view);
+  if (f.mode === "everything") thumbnailsChoice(view);
   view.append(...chooseFooter());
+}
+
+function askSituation(view: HTMLElement): void {
+  const a = f.answers;
+  const src = sourceName();
+  const { sameComputer, screensHere, screensThere, knownSource } = f.archive!;
+  const has = presentCats();
+  view.append(h("p", { class: "lead" }, "Describe this computer's situation, and Roadie works out what to bring in. You'll see the list next, and can change it."));
+  view.append(ask(a, "purpose", "What is this computer for?", sameComputer ? "This archive was made on this very computer." : null, [
+    { id: "run", title: `Running the service from “${src}” here`, detail: "For example a portable rig, a second campus or an event." },
+    { id: "replace", title: `Taking over from “${src}”`, detail: "This computer replaces that one." },
+    { id: "restore", title: "Putting this computer back the way it was", detail: "From a safety copy made earlier." },
+    { id: "share", title: "I only need a few things from it" },
+    { id: "notSure", title: "Not sure", detail: "Treated as running the service here.", safe: true },
+  ], draw));
+  if (a.purpose === "share") {
+    if (a.changes === "match") a.changes = null; // not offered for a few things
+    view.append(shareQuestion(a, "What do you need?", has, draw));
+  }
+  if (a.purpose !== null) {
+    view.append(ask(a, "changes", "Has anyone changed songs or slides on this computer that you want to keep?",
+      has.has("workspace") ? "If this computer already has a ProPresenter 22 show library, it's either kept or swapped as a whole: two libraries can't be mixed." : null, [
+        { id: "keep", title: "Yes, keep this computer's versions", detail: "Only what's missing here is added." },
+        { id: "theirs", title: `No, “${src}” has the right versions`, detail: "Whatever is different is replaced. Things that only exist here stay." },
+        ...(a.purpose === "share" ? [] : [{ id: "match", title: "No, and this computer should match it exactly", detail: "Things that only exist here are moved out of the way too." }]),
+        { id: "notSure", title: "Not sure", detail: "Whatever is different is replaced. Undo brings everything back.", safe: true },
+      ], draw));
+  }
+  if (asksScreens(a, sameComputer) && riskyTiers().includes("setup")) {
+    const seen = screensHere && screensThere ? `Roadie sees ${plural(screensHere, "screen")} connected here now. “${src}” had ${screensThere} when the archive was made.` : "Think of projectors, TVs, stage screens, sound and other equipment.";
+    view.append(ask(a, "screens", `Are the screens and equipment here the same as at “${src}”?`, `${seen}${knownSource?.sameSetupAsThis ? " You've marked these computers as wired the same." : ""}`, [
+      { id: "same", title: "Yes, the same, connected the same way", detail: "Its screen, stage and sound setup comes in too." },
+      { id: "different", title: "No, something is different", detail: "This computer keeps its own setup." },
+      { id: "notSure", title: "Not sure", detail: "This computer keeps its own setup. Nothing about its screens changes.", safe: true },
+    ], draw));
+  }
+  if (asksSchedule(a, sameComputer) && has.has("calendar")) {
+    view.append(ask(a, "schedule", "Should this computer start things by itself at the same times?", `“${src}” has a schedule, for example for a countdown before the service.`, [
+      { id: "yes", title: "Yes, at the same times" },
+      { id: "no", title: "No" },
+      { id: "notSure", title: "Not sure", detail: "The schedule stays out.", safe: true },
+    ], draw));
+  }
+}
+
+/** "Here's what we'll bring in, and why", and where outside files go. */
+function stepBring(view: HTMLElement): void {
+  view.append(h("p", { class: "lead" }, "Here's what Roadie suggests, and why. Change anything you like. Nothing on this computer has changed yet."));
+  const thumbs = nestedThumbs();
+  const cats = new Set([...presentCats(), ...(thumbs.length ? ["thumbnails"] : [])]);
+  const parts: Part[] = [...cats].map((cat) => {
+    const t = totals([...items().filter((i) => i.category === cat).map((i) => i.key), ...(cat === "thumbnails" ? thumbs.map((x) => x.key) : [])]);
+    return { cat, bytes: t.bytes, files: t.files, verdict: verdictOf(cat) };
+  });
+  const changed = () => { f.plan = null; draw(); };
+  view.append(...partsPage(f.answers, parts, ["We'll bring in", "Staying out"], changed, (c) => c === "preferences" && !prefsAllowed()));
+  const groups = chosenExternalGroups();
+  // Files with a matching place here go there. Only the rest needs an answer.
+  const settled = groups.filter((k) => !f.placements[k] && f.archive!.externalGroups.find((g) => g.key === k)?.sameLocationAllowed);
+  if (settled.length) {
+    view.append(h("details", {}, h("summary", {}, `Outside files go to the matching place on this computer: ${settled.map(groupTitle).join(", ")}`),
+      h("p", { class: "muted small" }, "For example, Downloads goes to this user's Downloads."),
+      h("button", { class: "btn", onclick: () => { for (const k of settled) f.placements[k] = "same"; draw(); } }, "Choose other places…")));
+  }
+  const open = groups.filter((k) => !settled.includes(k));
+  if (open.length) view.append(h("h2", {}, "Where should these outside files go?"));
+  placementQuestions(view, open);
+  const answered = open.every((k) => f.placements[k]) && (!needsFolder() || !!f.chosenFolder);
+  const t = totals(selection());
+  view.append(sizeSummary(t, app.i.categories, { direction: "import", rooms: ppRooms ?? [] }), footer([
+    { label: "Back", onClick: () => go(2) },
+    { label: "Next", primary: true, disabled: !answered || !t.items, onClick: () => { f.plan = null; f.planError = null; go(4); } },
+  ], answered ? footNote(t) : "Choose where the outside files go."));
 }
 
 /** Thumbnail previews can travel inside the workspace library or on their
@@ -397,8 +449,19 @@ function placementFor(key: string): Placement {
 }
 
 function stepOutside(view: HTMLElement): void {
+  if (f.mode === "basic") return stepBring(view);
   view.append(h("p", { class: "lead" }, `These files lived outside ProPresenter's folders on “${sourceName()}”. Choose where each group goes on this computer. Folder structure is kept either way.`));
-  for (const key of chosenExternalGroups()) {
+  placementQuestions(view, chosenExternalGroups());
+  const answered = chosenExternalGroups().every((k) => f.placements[k]);
+  view.append(footer([{ label: "Back", onClick: () => go(2) }, { label: "Next", primary: true, disabled: !answered || (needsFolder() && !f.chosenFolder), onClick: () => { f.plan = null; f.planError = null; go(4); } }]));
+}
+
+function needsFolder(): boolean {
+  return chosenExternalGroups().some((k) => placementFor(k) === "chosenFolder");
+}
+
+function placementQuestions(view: HTMLElement, groups: string[]): void {
+  for (const key of groups) {
     const g = f.archive!.externalGroups.find((x) => x.key === key)!;
     view.append(radioQuestion(`${g.title} (${g.files} files, ${bytes(g.bytes)})`, null, [
       ...(g.sameLocationAllowed ? [{ id: "same", title: "The same place", detail: "The matching folder for this computer's user (or the same-named drive)." }] : []),
@@ -408,23 +471,29 @@ function stepOutside(view: HTMLElement): void {
       { id: "notSure", title: "Not sure", detail: g.sameLocationAllowed ? "The same place, adjusted for this computer's user." : "Into the folder you choose below.", safe: true },
     ], f.placements[key] ?? null, (id) => { f.placements[key] = id; draw(); }));
   }
-  const needsFolder = chosenExternalGroups().some((k) => placementFor(k) === "chosenFolder");
-  if (needsFolder) {
+  if (needsFolder()) {
     view.append(h("div", { class: "question" }, h("h3", {}, "Folder for outside files"), h("p", { class: "mono" }, f.chosenFolder ?? "None chosen yet"),
       h("button", { class: "btn", onclick: async () => { const p = await pick.folder("Choose where outside files go"); if (p) { f.chosenFolder = p; draw(); } } }, "Choose folder…")));
   }
-  if (app.isOn("updateLinks")) {
+  if (app.isOn("updateLinks") && chosenExternalGroups().length) {
     view.append(h("div", { class: "question" }, toggle("Update links in ProPresenter files to point at the new places", f.relink, (on) => { f.relink = on; }, true),
       h("p", { class: "help" }, "Each changed file is saved in the restore point first, so Undo puts it back. ProPresenter's workspace database is never edited.")));
   }
-  const answered = chosenExternalGroups().every((k) => f.placements[k]);
-  view.append(footer([{ label: "Back", onClick: () => go(2) }, { label: "Next", primary: true, disabled: !answered || (needsFolder && !f.chosenFolder), onClick: () => { f.plan = null; f.planError = null; go(4); } }]));
 }
 
 // MARK: - Existing files ---------------------------------------------------------------------------
 
 function defaultPolicy(): Policy {
+  if (f.mode === "basic") return f.answers.changes === "keep" ? "keepExisting" : f.answers.changes === "match" ? "clearAndReplace" : "replace";
   return f.basicPolicy === "notSure" || !f.basicPolicy ? "replace" : (f.basicPolicy as Policy);
+}
+
+/** Guided: "keep our songs and slides" isn't about setup, settings or the
+ * schedule. Those only come in when someone said so, and then they count. */
+function guidedPolicies(): Record<string, Policy> {
+  const out: Record<string, Policy> = {};
+  for (const i of items()) if (tierOf(i.category) !== "content" || i.category === "calendar") out[i.key] = "replace";
+  return out;
 }
 
 function planArgs(): PlanArgs {
@@ -434,10 +503,9 @@ function planArgs(): PlanArgs {
     archiveId: f.archive!.id,
     selection: selection(),
     defaultPolicy: defaultPolicy(),
-    policies: f.mode === "basic" ? {} : f.policies,
+    policies: f.mode === "basic" ? guidedPolicies() : f.policies,
     includeProgramFiles: false,
-    // Advanced has its own boxes for these.
-    includeThumbnails: f.mode !== "advanced" && f.includeThumbnails,
+    includeThumbnails: wantsThumbs(),
     placements,
     chosenFolder: f.chosenFolder,
     extraBackupFolder: wantsBackup() ? f.backupFolder : null,
@@ -518,37 +586,44 @@ function stepExisting(view: HTMLElement): void {
     view.append(h("div", { class: "success" }, missing.length ? "The rest doesn't exist on this computer yet, so it will simply be added." : "None of this exists on this computer yet. Everything will simply be added."));
   } else if (f.mode === "basic") {
     view.append(existingSummary(touching));
-    view.append(radioQuestion("Some of this already exists on this computer. What should happen?", touching.some((g) => g.library) ? "The workspace library can't be merged: it's either kept or swapped as a whole." : null,
-      [...POLICIES.filter((p) => p.id !== "skip").map((p) => ({ id: p.id, title: p.title, detail: p.detail })),
-        { id: "notSure", title: "Not sure", detail: "Replace changed files. Everything replaced is kept in the restore point.", safe: true }],
-      f.basicPolicy, (id) => { f.basicPolicy = id; replan(); }));
+    const kept = touching.filter((g) => g.policy === "keepExisting" && g.files.some((x) => x.state === "changed" || x.state === "blocked"));
+    if (kept.length) {
+      view.append(h("div", { class: "adv caution" }, h("strong", {}, "Some things stay the way they are here"),
+        h("p", { class: "detail" }, `You're keeping this computer's versions, so the archive's versions of these aren't used: ${[...new Set(kept.map((g) => partTitle(categoryOf(g.key))))].join("; ")}. To use the archive's instead, go Back and change that answer.`)));
+    }
   } else {
     for (const g of groups) view.append(groupEditor(g, plan.summaries[g.key] ?? "", plan.plan.clearRefused.includes(g.key)));
   }
   if (plan.displacedCount > 0) {
-    const q = radioQuestion(`Also save a backup copy of the ${plan.displacedCount} file(s) that will be replaced or cleared?`, "The restore point already keeps them on this computer. An extra copy can go to Dropbox or a drive as well.", [
-      { id: "yes", title: "Yes, also save a backup copy" },
-      { id: "no", title: "No, the restore point is enough" },
-      { id: "notSure", title: "Not sure", detail: "Save a backup copy.", safe: true },
-    ], f.backup, (id) => { f.backup = id; backupChanged(); });
-    if (f.backup === "yes" || f.backup === "notSure") {
-      q.append(h("p", { class: "mono" }, f.backupFolder ?? "No folder chosen yet"),
-        h("button", { class: "btn", onclick: async () => { const p = await pick.folder("Where should the backup copy go?"); if (p) { f.backupFolder = p; backupChanged(); } } }, "Choose folder…"));
+    const what = `the ${plan.displacedCount} file(s) that will be replaced or cleared`;
+    const folder = () => [h("p", { class: "mono" }, f.backupFolder ?? "No folder chosen yet"),
+      h("button", { class: "btn", onclick: async () => { const p = await pick.folder("Where should the backup copy go?"); if (p) { f.backupFolder = p; backupChanged(); } } }, "Choose folder…")];
+    let q: HTMLElement;
+    if (f.mode === "basic") {
+      // The restore point covers this already, so it's a switch, not a question.
+      q = h("div", { class: "question" }, toggle(`Also save a backup copy of ${what}`, f.backup === "yes", (on) => { f.backup = on ? "yes" : null; backupChanged(); }),
+        h("p", { class: "help" }, "Optional: the restore point already keeps them on this computer. A second copy can go to Dropbox or a drive."));
+    } else {
+      q = radioQuestion(`Also save a backup copy of ${what}?`, "The restore point already keeps them on this computer. An extra copy can go to Dropbox or a drive as well.", [
+        { id: "yes", title: "Yes, also save a backup copy" },
+        { id: "no", title: "No, the restore point is enough" },
+        { id: "notSure", title: "Not sure", detail: "Save a backup copy.", safe: true },
+      ], f.backup, (id) => { f.backup = id; backupChanged(); });
     }
+    if (f.backup === "yes" || f.backup === "notSure") q.append(...folder());
     view.append(q);
   }
-  const policyOk = !touching.length || f.mode !== "basic" || f.basicPolicy !== null;
-  const backupOk = plan.displacedCount === 0 || f.backup === "no" || ((f.backup === "yes" || f.backup === "notSure") && !!f.backupFolder);
+  const backupOk = plan.displacedCount === 0 || f.backup === "no" || (f.mode === "basic" && f.backup === null) || ((f.backup === "yes" || f.backup === "notSure") && !!f.backupFolder);
   view.append(footer([
-    { label: "Back", onClick: () => go(chosenExternalGroups().length ? 3 : 2) },
-    { label: "Review", primary: true, disabled: !policyOk || !backupOk, onClick: () => { f.acks.clear(); go(5); } },
+    { label: "Back", onClick: () => go(f.mode === "basic" || chosenExternalGroups().length ? 3 : 2) },
+    { label: "Review", primary: true, disabled: !backupOk, onClick: () => { f.acks.clear(); go(5); } },
   ]));
 }
 
 function existingSummary(groups: PlanGroup[]): HTMLElement {
   return h("div", { class: "card" }, h("h3", {}, "Already on this computer"), h("ul", {}, groups.map((g) => {
     const c = (s: string) => g.files.filter((x) => x.state === s).length;
-    return h("li", {}, h("span", { class: "mono" }, g.key), ` · ${c("changed")} different, ${c("identical")} identical, ${g.existingOnly.length} only here, ${c("new")} new`);
+    return h("li", {}, f.mode === "basic" ? h("strong", {}, partTitle(categoryOf(g.key))) : h("span", { class: "mono" }, g.key), ` · ${c("changed")} different, ${c("identical")} identical, ${g.existingOnly.length} only here, ${c("new")} new`);
   })));
 }
 

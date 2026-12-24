@@ -264,7 +264,10 @@ impl<'a> ReferenceScanner<'a> {
                     });
                     if let Some(resolved) = resolved {
                         let list = referenced_by.entry(resolved).or_default();
-                        if list.len() < 20 && !list.contains(label) {
+                        // Twenty are enough to show, but every kind of item
+                        // that uses the file is listed at least once.
+                        let kind = |l: &str| ItemKey::parse(l).map(|k| crate::scan::category_for(&k)).ok();
+                        if !list.contains(label) && (list.len() < 20 || !list.iter().any(|l| kind(l) == kind(label))) {
                             list.push(label.clone());
                         }
                     }

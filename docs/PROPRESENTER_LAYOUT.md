@@ -50,7 +50,7 @@ Elsewhere on Windows: `%ProgramData%\RenewedVision\ProPresenter\Bibles` holds Bi
 |---|---|---|---|
 | `Props`, `Macros`, `Messages`, `Timers` | Props, macros, messages, timers & clocks | Their own categories | Show content |
 | `Groups`, `ClearGroups`, `Labels`, `KeyMappings`, `CCLI` | Song section groups and colors, clear groups, slide labels, keyboard shortcuts, CCLI license details | Groups, labels & shortcuts | Show content |
-| `Calendar` | Scheduled cues (presentations, macros, messages started at set times) | Calendar (scheduled cues) | Show content; its own Guided choice, with a heads-up on import |
+| `Calendar` | Scheduled cues (presentations, macros, messages started at set times) | Calendar (scheduled cues) | Show content; its own Guided question, with a heads-up on import |
 | `Stage` | Stage display layouts | Stage layouts | Setup |
 | `Workspace` | Screens and outputs | Screens & outputs | Setup |
 | `TestPatterns` | Test pattern settings for lining up screens | Screens & outputs | Setup |

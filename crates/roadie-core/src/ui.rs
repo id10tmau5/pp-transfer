@@ -240,6 +240,11 @@ pub struct OpenedArchive {
     external_groups: Vec<ExternalGroupInfo>,
     /// Thumbnail folders that travel inside another item.
     nested_thumbnails: Vec<CatalogItem>,
+    /// Made on this very computer (by its hardware ID).
+    same_computer: bool,
+    /// How many screens each computer had connected, when that's known.
+    screens_there: Option<usize>,
+    screens_here: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -264,7 +269,9 @@ pub fn open_archive(e: &Engine, path: &Path, p: &Progress, cancel: &Cancel) -> R
     let cats: BTreeSet<ItemCategory> = m.items.iter().map(|i| i.category).collect();
     let mut adv = advisories::versions(&m.source, local);
     adv.extend(advisories::cross_platform(m.source.platform, local.platform, &cats));
-    adv.extend(advisories::show_extras(m, &facts::local(e, v.original.parent().map(Path::to_path_buf))));
+    let here = facts::local(e, v.original.parent().map(Path::to_path_buf));
+    adv.extend(advisories::show_extras(m, &here));
+    let screens = |h: &crate::hardware::HardwareSummary| Some(h.displays.len()).filter(|n| *n > 0);
     adv.extend(advisories::source(m, local, known.as_ref()));
     adv.extend(advisories::program_files(&v.program_files));
     let options = ExternalOptions::new(e.locations.home.clone());
@@ -295,6 +302,9 @@ pub fn open_archive(e: &Engine, path: &Path, p: &Progress, cancel: &Cancel) -> R
         known_source: known,
         external_groups,
         nested_thumbnails: v.nested_thumbnail_items(),
+        same_computer: !local.hardware_id.is_empty() && m.source.hardware_id == local.hardware_id,
+        screens_there: m.extras.as_ref().and_then(|x| x.hardware.as_ref()).and_then(screens),
+        screens_here: here.hardware.as_ref().and_then(screens),
     };
     Ok((out, v))
 }

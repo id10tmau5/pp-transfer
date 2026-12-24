@@ -2,8 +2,9 @@
 // File        : export.ts
 // Project     : Roadie for ProPresenter (https://github.com/id10tmau5/roadie-pp)
 // Description : Export flow: mode -> choose -> outside files -> destination
-//               -> review (free space, warnings) -> run. Nothing is selected
-//               to start with; every guided question has a safe "Not sure".
+//               -> review (free space, warnings) -> run. Guided asks about
+//               the situation instead (guide.ts) and shows what it'll take.
+//               No answer is picked for anyone.
 // Author      : Rocky Cooper (id10tmau5)
 // Version     : 1.0.0
 // Created     : 2026-12-21
@@ -11,39 +12,31 @@
 // =============================================================================
 
 import { api, CatalogItem, Destination, DestinationInfo, Estimate, ExportArgs, ExportPreflight, ExportResult, ExternalReference, ExternalScanResult, FontPreview, Mode, pick } from "./api.js";
-import { advisoryList, bytes, estimateBox, plural, checkQuestion, clear, dangerIds, errorBox, footer, h, hasBlocker, profileNote, profileSaver, ProgressPanel, radioQuestion, redrawInPlace, spaceTable, startAtTop, steps, toggle } from "./dom.js";
+import { advisoryList, bytes, estimateBox, plural, clear, dangerIds, errorBox, footer, h, hasBlocker, profileNote, profileSaver, ProgressPanel, radioQuestion, redrawInPlace, spaceTable, startAtTop, steps, toggle } from "./dom.js";
+import { Answers, ask, asksSchedule, asksScreens, exportVerdict, isOn, noAnswers, Part, partsPage, shareQuestion } from "./guide.js";
 import { repairCard } from "./repairui.js";
 import { app } from "./state.js";
 import { SelectionTree } from "./tree.js";
-import { fits, footNote, learnSizes, Outside, rememberSizes, sizeSummary, startSizes, swapFoot, totals } from "./sizehint.js";
-
-/** Content groups offered in guided mode. */
-const GROUPS = [
-  { id: "library", cats: ["workspace"], title: "Workspace library (ProPresenter 22)", detail: "Presentations, playlists, media and themes kept in ProPresenter's library database. Cloud workspaces are never included." },
-  { id: "presentations", cats: ["libraries"], title: "Presentations (songs, sermons, announcements)", detail: "Everything in your Libraries." },
-  { id: "playlists", cats: ["playlists"], title: "Playlists (service orders)", detail: "You can pick specific playlists next." },
-  { id: "themes", cats: ["themes"], title: "Themes / slide templates", detail: "The look of your slides: fonts, colors, layouts." },
-  { id: "media", cats: ["media"], title: "Media (videos, backgrounds, images, audio)", detail: "Can be large. Needed if presentations or props use these files." },
-  { id: "controls", cats: ["props", "macros", "messages", "timers", "presets", "organization"], title: "Show controls (props, macros, messages, timers, presets, groups)", detail: "Lower thirds, one-click actions, nursery messages, countdowns, effect and transition presets, song section groups, labels, keyboard shortcuts and CCLI details." },
-  { id: "calendar", cats: ["calendar"], title: "Calendar (scheduled cues)", detail: "Presentations, macros or messages ProPresenter starts by itself at set times. Include it if the other computer should run the same schedule." },
-  { id: "other", cats: ["other"], title: "Other ProPresenter files", detail: "Files Roadie doesn't recognize. Usually safe." },
-];
+import { above, fits, footNote, learnSizes, Outside, rememberSizes, sizeSummary, startSizes, swapFoot, totals } from "./sizehint.js";
 
 const STEP_NAMES = ["How", "Choose", "Outside files", "Destination", "Review", "Export"];
+const GUIDED_STEPS = ["How", "Your situation", "What we'll take", "Destination", "Review", "Export"];
+
+function stepNames(): string[] {
+  return f.mode === "basic" ? GUIDED_STEPS : STEP_NAMES;
+}
 
 interface Flow {
   step: number;
   mode: Mode | null;
   catalog: CatalogItem[];
-  // guided answers
-  purpose: string | null;
-  groups: Set<string>;
-  groupsNotSure: boolean;
+  // guided
+  answers: Answers;
+  /** Outside files unticked on the "What we'll take" page. */
+  outsideOff: Set<string>;
   playlistScope: string | null;
   playlists: Set<string>;
   playlistOptions: CatalogItem[] | null;
-  setup: string | null;
-  prefs: string | null;
   // advanced
   selected: Set<string>;
   /** Saved choices (from a profile) that don't exist here any more. */
@@ -52,7 +45,6 @@ interface Flow {
   // outside files
   scan: ExternalScanResult | null;
   scanError: string | null;
-  externalAnswer: string | null;
   includeThumbnails: boolean;
   notOffered: string[] | null;
   externalPicked: Set<string>;
@@ -69,7 +61,6 @@ interface Flow {
   destInfo: DestinationInfo | null;
   name: string;
   notes: string;
-  format: string | null;
   zip: boolean;
   dryRun: boolean;
   // review
@@ -86,12 +77,11 @@ interface Flow {
 
 function newFlow(): Flow {
   return {
-    step: 0, mode: null, catalog: [], purpose: null, groups: new Set(), groupsNotSure: false, playlistScope: null, playlists: new Set(),
-    playlistOptions: null, setup: null, prefs: null, selected: new Set(), gone: [], everythingAcks: new Set(), scan: null, scanError: null,
-    externalAnswer: null,
+    step: 0, mode: null, catalog: [], answers: noAnswers(), outsideOff: new Set(), playlistScope: null, playlists: new Set(),
+    playlistOptions: null, selected: new Set(), gone: [], everythingAcks: new Set(), scan: null, scanError: null,
     includeThumbnails: false,
     notOffered: null, externalPicked: new Set(), pickOutside: null, scanning: null, profile: null, fonts: null, includeFonts: false, destinations: [], destination: null, destInfo: null,
-    name: "", notes: "", format: null, zip: false, dryRun: false, preflight: null, acks: new Set(),
+    name: "", notes: "", zip: false, dryRun: false, preflight: null, acks: new Set(),
     result: null, error: null, rough: null, replacePackage: null, replaced: null,
   };
 }
@@ -149,7 +139,7 @@ export async function renderExport(view: HTMLElement): Promise<void> {
 function render(): void {
   const view = app.view();
   clear(view);
-  view.append(h("h1", {}, "Export a show"), steps(STEP_NAMES, f.step));
+  view.append(h("h1", {}, "Export a show"), steps(stepNames(), f.step));
   if (f.profile && f.step < 5) view.append(profileNote(f.profile, () => void app.go("export")));
   if (f.gone.length && (f.step === 1 || f.step === 2)) {
     view.append(h("div", { class: "adv caution" }, h("strong", {}, `${plural(f.gone.length, "saved choice")} no longer here or no longer used`),
@@ -179,9 +169,9 @@ function choiceTime(): [number, number] {
 }
 
 function stepMode(view: HTMLElement): void {
-  view.append(h("p", { class: "lead" }, "Nothing is selected until you choose it. Pick how you'd like to choose."));
+  view.append(h("p", { class: "lead" }, "Pick how you'd like to choose what goes along."));
   view.append(radioQuestion("How do you want to choose what to export?", null, [
-    { id: "basic", title: "Guided (recommended)", detail: "Answer a few simple questions. Every question has a safe “Not sure” answer.", safe: true },
+    { id: "basic", title: "Guided (recommended)", detail: "Tell Roadie what you're trying to do, and it works out what to take. Every question has a safe “Not sure” answer.", safe: true },
     { id: "advanced", title: "Advanced", detail: "See everything that exists and tick exactly what you want, down to single files." },
     { id: "everything", title: "Everything", detail: "Select it all in one step, with a warning for each kind of risky item." },
   ], f.mode, (id) => {
@@ -215,19 +205,19 @@ function present(cat: string): boolean {
   return f.catalog.some((i) => i.category === cat);
 }
 
+/** Is this part ticked in Guided? */
+function takes(cat: string): boolean {
+  return isOn(f.answers, cat, exportVerdict(cat, tierOf(cat), f.answers));
+}
+
+/** Playlists can be picked one by one when someone shares a service. */
+function picksPlaylists(): boolean {
+  return f.answers.purpose === "share" && f.answers.share.has("service") && present("playlists");
+}
+
 function guidedKeys(): string[] {
-  const keys: string[] = [];
-  const groups = f.groupsNotSure ? GROUPS.map((g) => g.id) : [...f.groups];
-  const cats = new Set(GROUPS.filter((g) => groups.includes(g.id)).flatMap((g) => g.cats));
-  for (const i of f.catalog) {
-    if (tierOf(i.category) !== "content" || !cats.has(i.category)) continue;
-    if (i.category === "playlists" && f.playlistScope === "some") keys.push(...f.playlists);
-    else keys.push(i.key);
-  }
-  // "Not sure" exports setup too: harmless here, and it stays OFF on import.
-  if (f.setup === "identical" || f.setup === "notSure") keys.push(...f.catalog.filter((i) => tierOf(i.category) === "setup").map((i) => i.key));
-  if (f.prefs === "include") keys.push(...f.catalog.filter((i) => tierOf(i.category) === "preferences").map((i) => i.key));
-  keys.push(...thumbnailKeys());
+  const keys = f.catalog.filter((i) => takes(i.category)).flatMap((i) =>
+    i.category === "playlists" && picksPlaylists() && f.playlistScope === "some" ? [...f.playlists] : [i.key]);
   return [...new Set(keys)];
 }
 
@@ -272,20 +262,30 @@ function riskyTiers(): string[] {
 
 function canLeaveChooser(): boolean {
   if (f.mode === "basic") {
-    const playlistsOk = !(f.groupsNotSure || f.groups.has("playlists")) || !present("playlists") || (f.playlistScope !== null && (f.playlistScope !== "some" || f.playlists.size > 0));
-    const setupOk = !riskyTiers().includes("setup") || f.setup !== null;
-    const prefsOk = !riskyTiers().includes("preferences") || f.prefs !== null;
-    return f.purpose !== null && (f.groupsNotSure || f.groups.size > 0) && playlistsOk && setupOk && prefsOk;
+    const a = f.answers;
+    if (a.purpose === null || a.travel === null) return false;
+    if (a.purpose === "share" && !a.share.size) return false;
+    if (picksPlaylists() && (f.playlistScope === null || (f.playlistScope === "some" && !f.playlists.size))) return false;
+    return (!asksScreens(a) || !riskyTiers().includes("setup") || a.screens !== null) && (!asksSchedule(a) || !present("calendar") || a.schedule !== null);
   }
   if (f.mode === "everything") return riskyTiers().every((t) => f.everythingAcks.has(t));
   return f.selected.size > 0;
 }
 
 function stepChoose(view: HTMLElement): void {
-  if (f.mode === "basic") chooseGuided(view);
-  else if (f.mode === "advanced") chooseAdvanced(view);
-  else chooseEverything(view);
-  if (f.mode !== "advanced") thumbnailsChoice(view);
+  if (f.mode === "basic") {
+    askSituation(view);
+    view.append(footer([
+      { label: "Back", onClick: () => go(0) },
+      { label: "Next", primary: true, disabled: !canLeaveChooser(), onClick: () => go(2) },
+    ], canLeaveChooser() ? "Next: what Roadie suggests taking, and why." : "Answer each question to continue. “Not sure” is always fine."));
+    return;
+  }
+  if (f.mode === "advanced") chooseAdvanced(view);
+  else {
+    chooseEverything(view);
+    thumbnailsChoice(view);
+  }
   notOfferedNote(view);
   view.append(...chooseFooter());
 }
@@ -298,10 +298,6 @@ function chooseFooter(): [HTMLElement, HTMLElement] {
     { label: "Back", onClick: () => go(0) },
     { label: "Next", primary: true, disabled: !canLeaveChooser(), onClick: () => go(2) },
   ], footNote(t))];
-}
-
-function groupBytes(cats: string[]): number {
-  return f.catalog.filter((i) => cats.includes(i.category)).reduce((s, i) => s + i.bytes, 0);
 }
 
 /** Which folder f.destInfo describes (the engine may tidy the path it returns). */
@@ -318,36 +314,25 @@ function exportBytes(): number {
   return totals(selection(), outsideTotals()).bytes;
 }
 
-function chooseGuided(view: HTMLElement): void {
-  view.append(radioQuestion("What is this export for?", "This only shapes the advice you see. You still choose everything yourself.", [
-    { id: "service", title: `Run the same service on another ${app.osWord()}`, detail: "For example, the portable or secondary location." },
-    { id: "backup", title: "A backup of this computer", detail: "Keep a copy somewhere safe." },
-    { id: "replace", title: "Setting up a replacement computer", detail: "The other computer will take this one's place." },
-    { id: "notSure", title: "Not sure", detail: "Treated as “same service on another computer”, the most cautious setup.", safe: true },
-  ], f.purpose, (id) => { f.purpose = id; draw(); }));
-
-  const groups = GROUPS.filter((g) => g.cats.some(present));
-  const sel = new Set(f.groupsNotSure ? ["notSure"] : f.groups);
-  view.append(checkQuestion("Which parts of the show should be included?",
-    "Tick everything the other computer needs. Exporting more is harmless: the receiving computer chooses what to actually import.",
-    [...groups.map((g) => ({ id: g.id, title: `${g.title} · ${bytes(groupBytes(g.cats))}`, detail: g.detail })), { id: "notSure", title: "Not sure", detail: "Include all show content, the calendar too (but not screen setup or app preferences). The receiving computer picks what to import.", safe: true }],
-    sel, (id, on) => {
-      if (id === "notSure") {
-        f.groupsNotSure = on;
-        if (on) f.groups.clear();
-      } else {
-        f.groupsNotSure = false;
-        if (on) f.groups.add(id);
-        else f.groups.delete(id);
-      }
-      draw();
-    }));
-
-  if ((f.groupsNotSure || f.groups.has("playlists")) && present("playlists")) {
-    const q = radioQuestion("Which playlists?", null, [
-      { id: "all", title: "All playlists" },
-      { id: "some", title: "Only some playlists", detail: "Pick them below." },
-      { id: "notSure", title: "Not sure", detail: "Include all playlists.", safe: true },
+function askSituation(view: HTMLElement): void {
+  const a = f.answers;
+  const other = `another ${app.osWord()}`;
+  const safe = a.purpose === "backup";
+  view.append(h("p", { class: "lead" }, "You don't need to know how ProPresenter stores things. Describe your situation, and Roadie works out what to take. You'll see the list next, and can change it."));
+  view.append(ask(a, "purpose", "What are you trying to do?", null, [
+    { id: "run", title: "Run our service on another computer", detail: "For example a portable rig, a second campus or an event." },
+    { id: "update", title: "Send the latest changes to a computer that already runs our show", detail: "It skips whatever it already has." },
+    { id: "replace", title: "Move to a new computer that replaces this one", detail: "The new one should end up just like this one." },
+    { id: "backup", title: "Keep a safety copy of this computer", detail: "In case something goes wrong here." },
+    { id: "share", title: "Share just a few things", detail: "Such as some songs, videos or the look of your slides." },
+    { id: "notSure", title: "Not sure", detail: `Treated as running your service on ${other}.`, safe: true },
+  ], draw));
+  if (a.purpose === "share") view.append(shareQuestion(a, "What do you want to share?", new Set(f.catalog.map((i) => i.category)), draw));
+  if (picksPlaylists()) {
+    const q = radioQuestion("Which services?", "ProPresenter calls these playlists.", [
+      { id: "all", title: "All of them" },
+      { id: "some", title: "Only some", detail: "Pick them below." },
+      { id: "notSure", title: "Not sure", detail: "All of them.", safe: true },
     ], f.playlistScope, async (id) => {
       f.playlistScope = id;
       draw();
@@ -370,20 +355,60 @@ function chooseGuided(view: HTMLElement): void {
     }
     view.append(q);
   }
-  if (riskyTiers().includes("setup")) {
-    view.append(radioQuestion(`Is the other computer wired exactly like this one?`, "Same projectors/TVs, same outputs, same audio devices, connected the same way.", [
-      { id: "identical", title: "Yes, identical setup", detail: "Include screen, output, Look, stage and audio setup." },
-      { id: "different", title: "No, it's different", detail: "Leave screen and output setup out of the archive." },
-      { id: "notSure", title: "Not sure", detail: "Include it in the archive, but it stays switched OFF on the other computer unless someone deliberately turns it on.", safe: true },
-    ], f.setup, (id) => { f.setup = id; draw(); }));
+  if (asksScreens(a) && riskyTiers().includes("setup")) {
+    view.append(ask(a, "screens", "What will the other computer be plugged into?", "Think of projectors, TVs, stage screens, sound and other equipment.", [
+      { id: "same", title: "The same screens and equipment as this one", detail: "Or an identical set, connected the same way." },
+      { id: "different", title: "Different screens or equipment" },
+      { id: "notSure", title: "Not sure", detail: "Roadie packs this computer's screen setup, but it stays off over there.", safe: true },
+    ], draw));
   }
-  if (riskyTiers().includes("preferences")) {
-    view.append(radioQuestion("Include ProPresenter's app preferences?", "Machine-wide settings such as folder locations, network and sync options.", [
-      { id: "include", title: "Yes", detail: "Only useful when the other computer should match this one exactly." },
-      { id: "exclude", title: "No" },
-      { id: "notSure", title: "Not sure", detail: "Leave preferences out.", safe: true },
-    ], f.prefs, (id) => { f.prefs = id; draw(); }));
+  if (asksSchedule(a) && present("calendar")) {
+    view.append(ask(a, "schedule", "Does ProPresenter start anything by itself here, such as a countdown before the service?", "If so, should the other computer do that too, at the same times?", [
+      { id: "yes", title: "Yes, the other computer should too" },
+      { id: "no", title: "No, or only this computer should" },
+      { id: "notSure", title: "Not sure", detail: "Roadie packs the schedule, and the other computer asks before using it.", safe: true },
+    ], draw));
   }
+  if (a.purpose !== null) {
+    view.append(ask(a, "travel", safe ? "Where will you keep the copy?" : "How will you get it to the other computer?", null, [
+      { id: "cloud", title: "Dropbox or another cloud folder" },
+      { id: "drive", title: "A USB stick or external drive" },
+      ...(safe ? [] : [{ id: "file", title: "Upload it, or send it as one file", detail: "Roadie also makes a .zip, which takes about the same space again." }]),
+      { id: "notSure", title: "Not sure", detail: "Roadie shows every place it finds.", safe: true },
+    ], () => { f.zip = a.travel === "file"; draw(); }));
+  }
+}
+
+/** "Here's what we'll take, and why": the parts, with outside files. */
+function stepTake(view: HTMLElement): void {
+  view.append(h("p", { class: "lead" }, "Here's what Roadie suggests, and why. Change anything you like."));
+  const outside = outsideCandidates();
+  const parts: Part[] = [...new Set(f.catalog.map((i) => i.category))].map((cat) => {
+    const of = f.catalog.filter((i) => i.category === cat);
+    const some = cat === "playlists" && picksPlaylists() && f.playlistScope === "some";
+    const t = some ? totals([...f.playlists]) : { bytes: of.reduce((s, i) => s + i.bytes, 0), files: of.reduce((s, i) => s + i.fileCount, 0) };
+    return { cat, bytes: t.bytes, files: t.files, verdict: exportVerdict(cat, tierOf(cat), f.answers) };
+  });
+  parts.push({ cat: "external", bytes: outside.reduce((s, r) => s + r.size, 0), files: outside.reduce((s, r) => s + Math.max(1, r.fileCount), 0), verdict: exportVerdict("external", "content", f.answers) });
+  view.append(...partsPage(f.answers, parts, ["We'll take", "Staying behind"], draw));
+  if (outside.length && takes("external")) {
+    view.append(h("details", {}, h("summary", {}, `See the outside files (${outside.length})`), h("div", { class: "card" }, outside.map((r) =>
+      h("div", { style: "margin:6px 0" }, toggle(`${r.originalPath}  (${bytes(r.size)})`, !f.outsideOff.has(r.originalPath), (on) => {
+        if (on) f.outsideOff.delete(r.originalPath);
+        else f.outsideOff.add(r.originalPath);
+        swapFoot(app.view(), takeFooter());
+      }), h("div", { class: "muted small" }, `Used by ${r.referencedBy.slice(0, 3).join(", ")}`))))));
+  }
+  const programs = f.scan?.references.filter((r) => r.exists && r.isProgram) ?? [];
+  if (programs.length) view.append(h("p", { class: "muted small" }, `Left out because ${programs.length === 1 ? "it looks" : "they look"} like a program: ${programs.map((r) => r.originalPath).join(", ")}`));
+}
+
+function takeFooter(): [HTMLElement, HTMLElement] {
+  const t = totals(selection(), outsideTotals());
+  return [sizeSummary(t, app.i.categories, { direction: "export", zip: f.zip }), footer([
+    { label: "Back", onClick: () => go(1) },
+    { label: "Next", primary: true, disabled: !selection().length && !t.files, onClick: () => go(3) },
+  ], footNote(t))];
 }
 
 function chooseAdvanced(view: HTMLElement): void {
@@ -418,17 +443,26 @@ function chooseEverything(view: HTMLElement): void {
 
 // MARK: - Step 3: outside files ---------------------------------------------------------------
 
+/** Outside files the chosen parts use (or all, when videos were asked for). */
+function outsideCandidates(): ExternalReference[] {
+  const a = f.answers;
+  const all = a.purpose !== "share" || a.share.has("videos") || a.share.has("notSure");
+  const chosen = new Set(selection());
+  const used = (r: ExternalReference) => r.referencedBy.some((k) => chosen.has(k) || above(k).some((p) => chosen.has(p)));
+  return f.scan?.references.filter((r) => r.exists && !r.isProgram && (all || used(r))) ?? [];
+}
+
 function externalRefs(): ExternalReference[] {
   if (!f.scan) return [];
-  const all = f.mode === "everything" || f.externalAnswer === "all" || f.externalAnswer === "notSure";
+  const guided = new Set(f.mode === "basic" && takes("external") ? outsideCandidates().map((r) => r.originalPath).filter((p) => !f.outsideOff.has(p)) : []);
   return f.scan.references.map((r) => ({
     ...r,
-    included: r.exists && (all && f.mode !== "advanced" ? !r.isProgram : (f.externalAnswer === "pick" || f.mode === "advanced") && f.externalPicked.has(r.originalPath)),
+    included: r.exists && (f.mode === "basic" ? guided.has(r.originalPath) : f.mode === "everything" ? !r.isProgram : f.externalPicked.has(r.originalPath)),
   }));
 }
 
 function stepOutside(view: HTMLElement): void {
-  view.append(h("p", { class: "lead" }, "ProPresenter files can point at media stored outside its own folders (Dropbox, Desktop, Downloads, other drives). Roadie can bring those along and document where they came from."));
+  if (f.mode !== "basic") view.append(h("p", { class: "lead" }, "ProPresenter files can point at media stored outside its own folders (Dropbox, Desktop, Downloads, other drives). Roadie can bring those along and document where they came from."));
   if (!f.scan && !f.scanError) {
     // Already looking: another redraw shows the same panel, not a second scan.
     if (f.scanning) return view.append(f.scanning.el);
@@ -455,20 +489,13 @@ function stepOutside(view: HTMLElement): void {
       h("div", { class: "row" }, h("button", { class: "btn", onclick: () => { f.scanError = null; draw(); } }, "Scan again"),
         h("span", { class: "muted small" }, "You can also continue without outside files.")));
   }
+  if (f.mode === "basic") stepTake(view);
   const found = f.scan?.references.filter((r) => r.exists) ?? [];
   const missing = f.scan?.references.filter((r) => !r.exists) ?? [];
-  if (f.scan) view.append(h("p", {}, `Scanned ${f.scan.scannedFiles} ProPresenter files: ${found.length} outside file(s) or folder(s) found${missing.length ? `, ${missing.length} already missing on this computer` : ""}.`));
-  if (f.scan && !found.length) view.append(h("div", { class: "success" }, "The show doesn't use anything outside ProPresenter's folders, so there's nothing extra to bring."));
-  if (found.length) {
-    if (f.mode === "basic") {
-      view.append(radioQuestion("Bring the files the show uses from outside ProPresenter's folders?", "Each is documented in the archive either way.", [
-        { id: "all", title: `Yes, all of them (${bytes(found.reduce((s, r) => s + r.size, 0))})` },
-        { id: "pick", title: "Let me pick" },
-        { id: "none", title: "No, only document them" },
-        { id: "notSure", title: "Not sure", detail: "Bring all of them. The other computer decides where they go.", safe: true },
-      ], f.externalAnswer, (id) => { f.externalAnswer = id; draw(); }));
-    }
-    if (f.mode === "advanced" || f.externalAnswer === "pick") {
+  if (f.scan && f.mode !== "basic") view.append(h("p", {}, `Scanned ${f.scan.scannedFiles} ProPresenter files: ${found.length} outside file(s) or folder(s) found${missing.length ? `, ${missing.length} already missing on this computer` : ""}.`));
+  if (f.scan && !found.length && f.mode !== "basic") view.append(h("div", { class: "success" }, "The show doesn't use anything outside ProPresenter's folders, so there's nothing extra to bring."));
+  if (found.length && f.mode !== "basic") {
+    if (f.mode === "advanced") {
       const list = h("div", { class: "card" });
       for (const r of found) {
         list.append(h("div", { style: "margin:6px 0" }, toggle(`${r.originalPath}  (${bytes(r.size)})`, f.externalPicked.has(r.originalPath), (on) => {
@@ -491,8 +518,8 @@ function stepOutside(view: HTMLElement): void {
     view.append(box);
   }
   const ready = !!f.scan || !!f.scanError;
-  const answered = !found.length || f.mode !== "basic" || f.externalAnswer !== null;
-  view.append(footer([{ label: "Back", onClick: () => go(1) }, { label: "Next", primary: true, disabled: !ready || !answered, onClick: () => go(3) }]));
+  if (f.mode === "basic") return view.append(...takeFooter());
+  view.append(footer([{ label: "Back", onClick: () => go(1) }, { label: "Next", primary: true, disabled: !ready, onClick: () => go(3) }]));
 }
 
 // MARK: - Step 4: destination -----------------------------------------------------------------
@@ -543,7 +570,11 @@ function fillDestinations(view: HTMLElement): void {
   const need = exportBytes() * (f.zip ? 2 : 1);
   const tooSmall = (free: number | null) => !fits(need, free);
   view.append(h("p", { class: "muted" }, `Your selection is about ${bytes(exportBytes())}${f.zip ? `, or ${bytes(need)} with the .zip copy` : ""}.`));
-  const choices = f.destinations.filter((d) => d.info.path).map((d) => ({
+  // Guided shows the kind of place the person has in mind first.
+  const travel = f.mode === "basic" ? f.answers.travel : null;
+  const fitting = (d: Destination) => travel === "cloud" ? !!d.info.cloudProvider : travel === "drive" ? !d.info.cloudProvider && d.title !== "Desktop" : true;
+  const places = f.destinations.filter((d) => d.info.path);
+  const choices = places.filter((d) => fitting(d) || d.info.path === f.destination).map((d) => ({
     id: d.info.path,
     title: d.title,
     detail: `${d.info.path} · ${bytes(d.info.availableBytes)} free${d.info.cloudProvider ? ` · ${d.info.cloudProvider}` : ""}${d.info.maxFileBytes ? " · FAT32 (4 GB file limit)" : ""}${tooSmall(d.info.availableBytes) ? " · not enough room for this selection" : ""}`,
@@ -564,6 +595,11 @@ function fillDestinations(view: HTMLElement): void {
     q.append(h("div", { class: "size-warn", role: "status" },
       `Your selection (about ${bytes(need)}) won't fit here with the safety margin (${bytes(f.destInfo.availableBytes)} free). Pick a bigger destination, or go Back and leave something out; the Choose step lists parts you may not need.`));
   }
+  if (!places.some(fitting)) {
+    q.append(h("p", { class: "help" }, travel === "cloud" ? "Roadie didn't find a cloud folder on this computer. If you have one, choose it below."
+      : travel === "drive" ? "No USB stick or external drive is connected. Plug one in, then look again." : "Choose a folder below."));
+  }
+  q.append(h("button", { class: "btn", onclick: () => { f.destinations = []; draw(); } }, "Look again"), " ");
   q.append(h("button", { class: "btn", onclick: async () => {
     const p = await pick.folder("Choose where to save the archive");
     if (p) choose(p);
@@ -578,17 +614,10 @@ function nameAndOptions(view: HTMLElement): void {
   notesIn.addEventListener("input", () => { f.notes = notesIn.value; });
   view.append(h("div", { class: "question" }, h("h3", {}, "Name and notes"), h("div", { class: "row" }, h("span", {}, "Archive name "), nameIn), h("br", {}), notesIn));
 
-  if (f.mode === "basic") {
-    view.append(radioQuestion("Also make a single-file .zip copy?", "Easier to send or to keep on drives that don't like folders. Uses about twice the space.", [
-      { id: "package", title: "Just the archive" },
-      { id: "zip", title: "Archive and a .zip copy" },
-      { id: "notSure", title: "Not sure", detail: "Just the archive.", safe: true },
-    ], f.format, (id) => { f.format = id; f.zip = id === "zip"; draw(); }));
-  } else {
-    view.append(h("div", { class: "question" }, toggle("Also make a single-file .zip copy", f.zip, (on) => { f.zip = on; draw(); })));
-  }
+  view.append(h("div", { class: "question" }, toggle("Also make a single-file .zip copy", f.zip, (on) => { f.zip = on; draw(); }),
+    h("p", { class: "help" }, "Easier to upload or send. It takes about the same space again.")));
   view.append(h("div", { class: "question" }, toggle("Dry run: check and plan everything, but write nothing", f.dryRun, (on) => { f.dryRun = on; })));
-  const ok = !!f.destination && (f.mode !== "basic" || f.format !== null);
+  const ok = !!f.destination;
   view.append(footer([{ label: "Back", onClick: () => go(2) }, { label: "Review", primary: true, disabled: !ok, onClick: () => { f.preflight = null; go(4); } }]));
 }
 
@@ -615,7 +644,7 @@ function stepReview(view: HTMLElement): void {
     api.exportPreflight(args()).then((p) => { if (mine() && f.step === 4) { f.preflight = p; f.acks.clear(); draw(); } }).catch((e) => {
       if (!mine() || f.step !== 4) return;
       clear(view);
-      view.append(h("h1", {}, "Export a show"), steps(STEP_NAMES, 4), errorBox("Can't export yet", e), footer([{ label: "Back", onClick: () => go(3) }]));
+      view.append(h("h1", {}, "Export a show"), steps(stepNames(), 4), errorBox("Can't export yet", e), footer([{ label: "Back", onClick: () => go(3) }]));
     });
     return;
   }
@@ -633,7 +662,8 @@ function stepReview(view: HTMLElement): void {
   view.append(profileSaver("Re-use the same choices next time, here or on another computer.", async (name) => {
     const backup = await pick.folder("Optionally also save a copy (Cancel to skip)");
     const outside = externalRefs().filter((r) => r.included).map((r) => r.originalPath);
-    const byHand = f.mode === "advanced" || f.externalAnswer === "pick";
+    const usable = f.scan?.references.filter((r) => r.exists && !r.isProgram).length ?? 0;
+    const byHand = f.mode === "advanced" || outside.length !== usable;
     await api.profileSave({
       schemaVersion: 1, id: "", name, kind: "export", createdAt: "", createdOn: "",
       export: { mode: f.mode, selection: selection(), categories: null, destination: f.destination, alsoZip: f.zip, notes: f.notes || null,
