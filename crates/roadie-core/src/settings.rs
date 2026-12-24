@@ -243,6 +243,8 @@ pub struct ExportProfile {
     pub also_zip: bool,
     pub notes: Option<String>,
     pub include_external: bool,
+    /// The outside files picked by hand (None: all of them).
+    pub outside_files: Option<Vec<String>>,
 }
 
 /// A saved import setup, by category so it works with any archive.

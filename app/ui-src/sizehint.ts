@@ -61,6 +61,18 @@ export async function learnSizes(keys: string[], load: (key: string) => Promise<
   return gone;
 }
 
+/** Every folder above a key: "docs/A/b" -> "docs/A", "docs". */
+export function above(key: string): string[] {
+  const out: string[] = [];
+  for (let at = key.lastIndexOf("/"); at > 0; at = key.lastIndexOf("/", at - 1)) out.push(key.slice(0, at));
+  return out;
+}
+
+/** True when something in `chosen` above `key` already brings it. */
+export function isCovered(key: string, chosen: Set<string>): boolean {
+  return above(key).some((p) => chosen.has(p) && coveredBy(key, p));
+}
+
 /** True when choosing `parent` also brings `key`. Thumbnails only come
  * along when they're chosen themselves. */
 export function coveredBy(key: string, parent: string): boolean {
@@ -70,7 +82,7 @@ export function coveredBy(key: string, parent: string): boolean {
 function isThumbnails(key: string): boolean {
   const own = known.get(key);
   if (own) return own.category === "thumbnails";
-  return [...known.values()].some((i) => i.category === "thumbnails" && key.startsWith(`${i.key}/`));
+  return above(key).some((p) => known.get(p)?.category === "thumbnails");
 }
 
 /** Outside files that aren't part of the selection keys (exports). */
@@ -79,8 +91,8 @@ export interface Totals { items: number; files: number; bytes: number; byCategor
 
 /** Adds up a selection. A key inside another selected key is counted once. */
 export function totals(keys: string[], outside: Outside = { files: 0, bytes: 0 }): Totals {
-  const all = [...new Set(keys)];
-  const top = all.filter((k) => !all.some((p) => coveredBy(k, p)));
+  const all = new Set(keys);
+  const top = [...all].filter((k) => !isCovered(k, all));
   const t: Totals = { items: top.length, files: outside.files, bytes: outside.bytes, byCategory: new Map(), byRoot: new Map() };
   if (outside.files) {
     t.items += 1;
@@ -128,13 +140,11 @@ export interface Room { label: string; free: number | null; roots?: string[] }
 export interface SizeOptions {
   direction: Direction;
   rooms?: Room[];
-  outside?: Outside;
   /** A .zip copy is written next to the archive, so everything counts twice. */
   zip?: boolean;
 }
 
-export function sizeSummary(keys: string[], categories: CategoryInfo[], o: SizeOptions): HTMLElement {
-  const t = totals(keys, o.outside);
+export function sizeSummary(t: Totals, categories: CategoryInfo[], o: SizeOptions): HTMLElement {
   const box = h("div", { class: "size-summary" });
   if (!t.items) return box;
   box.append(h("div", { class: "size-total" }, h("strong", {}, `Selected: ${plural(t.items, "item")} · ${plural(t.files, "file")} · about ${bytes(t.bytes)}`),
@@ -166,8 +176,7 @@ export function sizeSummary(keys: string[], categories: CategoryInfo[], o: SizeO
 }
 
 /** Short footer note: "7 items · about 9.4 GB selected". */
-export function footNote(keys: string[], outside?: Outside): string {
-  const t = totals(keys, outside);
+export function footNote(t: Totals): string {
   return t.items ? `${plural(t.items, "item")} · about ${bytes(t.bytes)} selected` : "Nothing selected yet";
 }
 

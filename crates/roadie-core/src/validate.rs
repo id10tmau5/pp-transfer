@@ -25,12 +25,15 @@ use crate::space::{self, SpaceNeed};
 use crate::support::{self, Cancel, Phase, Progress, RunLog};
 use crate::util;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// Hard limits for untrusted zips.
 pub const MAX_ZIP_ENTRIES: usize = 500_000;
 pub const MAX_ZIP_TOTAL: u64 = 2 << 40;
+/// Most items one archive may list (a real one has a few dozen, or one per
+/// file picked by hand).
+pub const MAX_ITEMS: usize = 100_000;
 
 /// An archive that passed every check.
 #[derive(Debug)]
@@ -47,6 +50,9 @@ pub struct ValidatedArchive {
     /// Listed name -> name on disk, where they're spelled with different
     /// Unicode forms (a USB stick or share can change that on the way).
     pub respelled: BTreeMap<String, String>,
+    /// Files the system added to the archive's folders by itself
+    /// (.DS_Store and such). Ignored, never imported.
+    pub clutter: Vec<String>,
 }
 
 impl ValidatedArchive {
@@ -90,7 +96,7 @@ impl ValidatedArchive {
     pub fn children(&self, key: &ItemKey) -> Vec<CatalogItem> {
         let prefix = format!("{}/{key}/", archive::PAYLOAD);
         let mut found: BTreeMap<&str, (u64, u64, bool)> = BTreeMap::new();
-        for path in self.checksums.keys().filter(|p| p.starts_with(&prefix)) {
+        for (path, _) in self.checksums.range(prefix.clone()..).take_while(|(p, _)| p.starts_with(&prefix)) {
             let (name, dir) = path[prefix.len()..].split_once('/').map_or((&path[prefix.len()..], false), |(n, _)| (n, true));
             let e = found.entry(name).or_insert((0, 0, dir));
             e.0 += std::fs::metadata(self.file_path(path)).map(|m| m.len()).unwrap_or(0);
@@ -111,12 +117,11 @@ impl ValidatedArchive {
 
     /// Files at or under `key`: (path below payload/, hash).
     pub fn files_under(&self, key: &ItemKey) -> Vec<(String, String)> {
-        let prefix = format!("{}/{}", archive::PAYLOAD, key);
-        self.checksums
-            .iter()
-            .filter(|(p, _)| **p == prefix || p.starts_with(&format!("{prefix}/")))
-            .map(|(p, h)| (p[archive::PAYLOAD.len() + 1..].to_string(), h.clone()))
-            .collect()
+        let own = format!("{}/{key}", archive::PAYLOAD);
+        let below = format!("{own}/");
+        let inside = self.checksums.range(below.clone()..).take_while(|(p, _)| p.starts_with(&below));
+        let all = self.checksums.get_key_value(&own).into_iter().chain(inside);
+        all.map(|(p, h)| (p[archive::PAYLOAD.len() + 1..].to_string(), h.clone())).collect()
     }
 
     pub fn cleanup(&self) {
@@ -178,27 +183,45 @@ pub const PROGRAM_EXTENSIONS: [&str; 41] = [
 ];
 
 /// A script, shortcut, installer or program, judged by its extension and
-/// its first bytes ("#!", Mach-O, Windows "MZ", ELF). The executable
-/// permission isn't used: Macs can report it for every file on a FAT or
-/// exFAT USB stick and on some network shares.
+/// its header. The executable permission isn't used: Macs can report it for
+/// every file on a FAT or exFAT USB stick and on some network shares.
 pub fn looks_like_program(path: &Path) -> bool {
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    if PROGRAM_EXTENSIONS.contains(&ext.as_str()) {
-        return true;
+    PROGRAM_EXTENSIONS.contains(&ext.as_str()) || std::fs::File::open(path).is_ok_and(|mut f| has_program_header(&mut f))
+}
+
+/// Checks the whole header, not just its first two letters: ProPresenter's
+/// databases start with checksum bytes, which can be anything.
+fn has_program_header(f: &mut (impl Read + Seek)) -> bool {
+    let mut head = Vec::new();
+    if f.by_ref().take(256).read_to_end(&mut head).is_err() || head.len() < 4 {
+        return false;
     }
-    let mut head = [0u8; 8];
-    let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
-    let h = &head[..n];
-    const MAGIC: [[u8; 4]; 7] = [
-        [0xFE, 0xED, 0xFA, 0xCE],
-        [0xFE, 0xED, 0xFA, 0xCF],
-        [0xCE, 0xFA, 0xED, 0xFE],
-        [0xCF, 0xFA, 0xED, 0xFE],
-        [0xCA, 0xFE, 0xBA, 0xBE],
-        [0xCA, 0xFE, 0xBA, 0xBF],
-        [0x7F, b'E', b'L', b'F'],
-    ];
-    h.starts_with(b"#!") || h.starts_with(b"MZ") || MAGIC.iter().any(|m| h.starts_with(m))
+    let big = |at: usize| head.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let little = |at: usize| big(at).map(u32::swap_bytes);
+    match (head[0], head[1], big(0).unwrap_or(0)) {
+        // Script: "#!" and an interpreter, in plain text up to the line's end.
+        (b'#', b'!', _) => {
+            let line = head[2..].split(|b| *b == b'\n').next().unwrap_or_default();
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            line.iter().any(|b| !b.is_ascii_whitespace()) && !line.iter().any(|b| *b < 0x20 && *b != b'\t')
+        }
+        // Windows: "MZ", then "PE" where the header says it is.
+        (b'M', b'Z', _) => {
+            let mut sig = [0u8; 4];
+            little(0x3C)
+                .is_some_and(|at| f.seek(SeekFrom::Start(u64::from(at))).is_ok() && f.read_exact(&mut sig).is_ok() && &sig == b"PE\0\0")
+        }
+        // Mac: one processor type (either byte order), with a known file type.
+        (_, _, 0xFEED_FACE | 0xFEED_FACF) => big(12).is_some_and(|t| (1..=12).contains(&t)),
+        (_, _, 0xCEFA_EDFE | 0xCFFA_EDFE) => little(12).is_some_and(|t| (1..=12).contains(&t)),
+        // Mac: several processor types. (Java classes start the same way,
+        // with a version above 30 here; ".jar" is caught by its extension.)
+        (_, _, 0xCAFE_BABE | 0xCAFE_BABF) => big(4).is_some_and(|n| (1..=30).contains(&n)),
+        // Linux
+        (_, _, 0x7F45_4C46) => head.len() > 6 && (1..=2).contains(&head[4]) && (1..=2).contains(&head[5]) && head[6] == 1,
+        _ => false,
+    }
 }
 
 /// A real property list: binary ("bplist0") or XML with a <plist> root.
@@ -295,15 +318,22 @@ pub fn safe_unzip(zip_path: &Path, work: &Path, log: &RunLog, progress: &Progres
         if total > MAX_ZIP_TOTAL {
             return Err(RoadieError::ArchiveInvalid("The .zip file is unreasonably large.".into()));
         }
+        // Finder's "Compress" adds a __MACOSX folder, and other tools a "._"
+        // file, with extra details Roadie doesn't use.
+        let top = name.split('/').next().unwrap_or_default();
+        if top == "__MACOSX" || (!name.contains('/') && top.starts_with("._")) || name.ends_with("/.DS_Store") || name == ".DS_Store" {
+            continue;
+        }
         tops.insert(name.split('/').next().unwrap_or_default().to_string());
         plan.push((i, name, entry.is_dir()));
     }
     let packages: Vec<&String> = tops.iter().filter(|t| t.to_lowercase().ends_with(&format!(".{}", archive::EXTENSION))).collect();
     if packages.len() != 1 || tops.len() != 1 {
         return Err(RoadieError::ArchiveInvalid(format!(
-            "Expected exactly one .{} package inside the zip, found {}.",
+            "Expected one .{} folder and nothing else inside the .zip, found {} and {} other item(s).",
             archive::EXTENSION,
-            packages.len()
+            packages.len(),
+            tops.len() - packages.len()
         )));
     }
     // 2. Room to unpack, before writing anything.
@@ -315,7 +345,8 @@ pub fn safe_unzip(zip_path: &Path, work: &Path, log: &RunLog, progress: &Progres
     let mut written: u64 = 0;
     for (i, name, is_dir) in plan {
         cancel.check()?;
-        let target = paths::safe_destination(work, &name)?;
+        // A new folder: other spellings of a name are matched up later.
+        let target = paths::safe_destination_with(work, &name, None)?;
         if is_dir {
             std::fs::create_dir_all(&target).map_err(RoadieError::from)?;
             continue;
@@ -420,16 +451,22 @@ pub fn validate_package(
     let checksums = ChecksumList::parse(&text)?.entries;
 
     // 2. Items are unique and don't overlap; every file belongs to one.
+    if manifest.items.len() > MAX_ITEMS {
+        return Err(RoadieError::ArchiveInvalid("The manifest lists too many items.".into()));
+    }
     let keys: Vec<ItemKey> = manifest.items.iter().map(|i| i.key.clone()).collect();
     let unique: BTreeSet<&ItemKey> = keys.iter().collect();
     if unique.len() != keys.len() || ItemKey::normalize(&keys).len() != keys.len() {
         return Err(RoadieError::ArchiveInvalid("The manifest lists duplicate or overlapping items.".into()));
     }
+    let mut counts: std::collections::HashMap<ItemKey, u64> = keys.into_iter().map(|k| (k, 0)).collect();
     for path in checksums.keys() {
+        cancel.check()?;
         let below = &path[archive::PAYLOAD.len() + 1..];
         let key = ItemKey::parse(below).map_err(|_| RoadieError::ArchiveInvalid(format!("Bad file entry {path}")))?;
-        if manifest.item_containing(&key).is_none() {
-            return Err(RoadieError::ArchiveInvalid(format!("File {path} isn't part of any listed item.")));
+        match key.containing().find(|k| counts.contains_key(k)) {
+            Some(item) => *counts.entry(item).or_default() += 1,
+            None => return Err(RoadieError::ArchiveInvalid(format!("File {path} isn't part of any listed item."))),
         }
         check_place(&key, true)?;
     }
@@ -444,10 +481,7 @@ pub fn validate_package(
         if item.category != crate::scan::category_for(&item.key) {
             return Err(RoadieError::ArchiveInvalid(format!("{} is labelled as something it isn't.", item.key)));
         }
-        let count =
-            checksums.keys().filter(|p| ItemKey::parse(&p[archive::PAYLOAD.len() + 1..]).is_ok_and(|k| item.key.contains(&k))).count()
-                as u64;
-        if count != item.file_count {
+        if counts.get(&item.key) != Some(&item.file_count) {
             return Err(RoadieError::ArchiveTampered);
         }
     }
@@ -482,7 +516,13 @@ pub fn validate_package(
             None => missing.push(listed.clone()),
         }
     }
-    let extra: Vec<String> = by_form.into_values().cloned().collect();
+    // Clutter that the system adds when someone browses the folder is
+    // ignored: only listed files are ever read or imported.
+    let (clutter, extra): (Vec<String>, Vec<String>) =
+        by_form.into_values().cloned().partition(|p| crate::scan::is_system_clutter(&paths::join_rel(package, p)));
+    if !clutter.is_empty() {
+        log.info(&format!("Ignored files the system added to the archive: {}", clutter.join(", ")));
+    }
     if !extra.is_empty() {
         return Err(RoadieError::UnexpectedFiles(extra));
     }
@@ -491,8 +531,8 @@ pub fn validate_package(
     }
 
     // 4. Re-hash everything.
-    let total: u64 = on_disk.values().sum();
-    progress.begin(Phase::Validating, on_disk.len() as u64, total);
+    let total: u64 = on_disk.iter().filter(|(p, _)| !clutter.contains(p)).map(|(_, size)| size).sum();
+    progress.begin(Phase::Validating, checksums.len() as u64, total);
     let mut bad = Vec::new();
     let mut programs = Vec::new();
     for (path, expected) in &checksums {
@@ -531,6 +571,7 @@ pub fn validate_package(
         program_files: programs,
         extracted_to,
         respelled,
+        clutter,
     })
 }
 
@@ -562,6 +603,25 @@ pub fn open(engine: &Engine, path: &Path, progress: &Progress, cancel: &Cancel) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_are_told_from_databases_by_their_whole_header() {
+        let is = |b: &[u8]| has_program_header(&mut std::io::Cursor::new(b.to_vec()));
+        let mut pe = b"MZ".to_vec();
+        pe.resize(0x40, 0);
+        pe[0x3C] = 0x80;
+        pe.resize(0x80, 0);
+        pe.extend(b"PE\0\0rest");
+        assert!(is(&pe));
+        assert!(is(b"#!/bin/sh\necho hi") && is(b"#! /usr/bin/env python3\r\n"));
+        assert!(is(&[0xCF, 0xFA, 0xED, 0xFE, 7, 0, 0, 1, 3, 0, 0, 0, 2, 0, 0, 0]), "Mac program");
+        assert!(is(&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 2]), "Mac program for two processors");
+        assert!(is(b"\x7fELF\x02\x01\x01"));
+        // LevelDB records: 4 checksum bytes, length, type, data.
+        assert!(!is(b"MZ\x90\x00\x05\x00\x01hello") && !is(b"#!\x41\x42\x05\x00\x01hello\n"));
+        assert!(!is(&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 65]), "a Java class");
+        assert!(!is(b"MZ") && !is(b""));
+    }
 
     #[test]
     fn zip_names_and_plists() {

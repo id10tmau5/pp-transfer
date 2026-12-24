@@ -175,7 +175,7 @@ pub fn category_for(key: &ItemKey) -> ItemCategory {
     }
     let all = key.components();
     if key.root == Root::Support && all[0].eq_ignore_ascii_case(WORKSPACE_DATABASES) {
-        return if all.len() == 3 && all[2].eq_ignore_ascii_case("Thumbnails") {
+        return if all.len() >= 3 && all[2].eq_ignore_ascii_case("Thumbnails") {
             ItemCategory::Thumbnails
         } else {
             ItemCategory::Workspace
@@ -289,6 +289,43 @@ fn visit(path: &Path, rel: &str, w: &mut Walk) {
         FileKind::Missing if !rel.is_empty() => w.unreadable.push(path.display().to_string()),
         FileKind::Missing => {}
     }
+}
+
+/// The show's own files, for reading or updating the links in them: never
+/// ProPresenter's program, license or Bible folders, its caches, or this
+/// computer's private settings. Returns (root, file).
+pub fn show_files(loc: &Locations) -> Vec<(Root, WalkedFile)> {
+    let mut out = Vec::new();
+    for (root, base) in [(Root::Docs, &loc.docs), (Root::Support, &loc.support)] {
+        for name in entries(base).into_iter().filter(|n| !is_never_offered(root, n) && !is_ignored_at_top(n)) {
+            let path = base.join(&name);
+            if is_cloud_workspace(&path) {
+                continue;
+            }
+            for mut f in walk(&path).files {
+                f.relative = if f.relative.is_empty() { name.clone() } else { format!("{name}/{}", f.relative) };
+                if !crate::restore::is_private_pref(Path::new(&f.relative)) {
+                    out.push((root, f));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Files that Macs, Windows and Dropbox add to folders by themselves. An
+/// archive may hold them without being refused; they're never imported.
+pub fn is_system_clutter(path: &Path) -> bool {
+    const NAMES: [&str; 8] = [".DS_Store", ".localized", "Icon\r", "Thumbs.db", "desktop.ini", ".dropbox", ".dropbox.attr", ".apdisk"];
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if NAMES.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+        return true;
+    }
+    // "._Song.pro": extra details a Mac keeps beside a file on exFAT and
+    // network drives. They start with a fixed marker (AppleDouble).
+    let mut head = [0u8; 4];
+    let read = |head: &mut [u8]| fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, head)).is_ok();
+    name.starts_with("._") && read(&mut head) && head == [0x00, 0x05, 0x16, 0x07]
 }
 
 /// Visible, non-ignored, validly named entries of a folder, sorted.

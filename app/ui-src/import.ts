@@ -11,26 +11,25 @@
 // License     : MIT
 // =============================================================================
 
-import { api, ImportResult, Mode, OpenedArchive, Placement, PlanArgs, PlanGroup, PlanView, Policy, pick, CatalogItem, ManifestItem } from "./api.js";
-import { advisoryList, bytes, checkQuestion, clear, dangerIds, errorBox, errorText, estimateBox, footer, plural, h, hasBlocker, ProgressPanel, radioQuestion, redrawInPlace, spaceTable, startAtTop, steps, toggle, when } from "./dom.js";
+import { api, ImportProfile, ImportResult, Mode, OpenedArchive, Placement, PlanArgs, PlanGroup, PlanView, Policy, pick, CatalogItem, ManifestItem } from "./api.js";
+import { advisoryList, bytes, checkQuestion, clear, dangerIds, errorBox, errorText, estimateBox, footer, plural, h, hasBlocker, profileNote, profileSaver, ProgressPanel, radioQuestion, redrawInPlace, spaceTable, startAtTop, steps, toggle, when } from "./dom.js";
 import { beforeChanges, beforeChangesSentence } from "./disclaimer.js";
 import { repairCard } from "./repairui.js";
-import { app } from "./state.js";
+import { app, Named } from "./state.js";
 import { SelectionTree } from "./tree.js";
-import { coveredBy, footNote, rememberSizes, Room, sizeSummary, startSizes, swapFoot } from "./sizehint.js";
+import { coveredBy, footNote, rememberSizes, Room, sizeSummary, startSizes, swapFoot, totals } from "./sizehint.js";
 
 /** Free space where ProPresenter keeps its files on this computer, looked up
  * once for each opened archive. */
 let ppRooms: Room[] | null = null;
 async function loadRooms(): Promise<void> {
-  const loc = app.i.locations;
-  const [docs, support] = await Promise.all([loc.docs, loc.support].map((p) => api.destinationInfo(p).catch(() => null)));
-  const d = docs?.availableBytes ?? null;
-  const s = support?.availableBytes ?? null;
+  const rooms = await api.importRooms().catch(() => null);
+  if (!rooms) { ppRooms = []; return; }
+  const [docs, support] = rooms;
   // On the same drive, both count together.
-  ppRooms = docs && docs.driveId === support?.driveId
-    ? [{ label: "this computer's ProPresenter drive", free: d, roots: ["docs", "support"] }]
-    : [{ label: "the drive with ProPresenter's data folder", free: d, roots: ["docs"] }, { label: "the drive with ProPresenter's app-support folder", free: s, roots: ["support"] }];
+  ppRooms = docs.driveId === support.driveId
+    ? [{ label: "this computer's ProPresenter drive", free: docs.availableBytes, roots: ["docs", "support"] }]
+    : [{ label: "the drive with ProPresenter's data folder", free: docs.availableBytes, roots: ["docs"] }, { label: "the drive with ProPresenter's app-support folder", free: support.availableBytes, roots: ["support"] }];
 }
 
 const GROUPS = [
@@ -82,7 +81,10 @@ interface Flow {
   backupFolder: string | null;
   plan: PlanView | null;
   planError: unknown;
-  planning: boolean;
+  /** The comparison's progress, while it runs. */
+  planning: ProgressPanel | null;
+  /** A profile to start from, and its name once it's in use. */
+  profile: Named<ImportProfile> | null;
   acks: Set<string>;
   dryRun: boolean;
   screenshot: string | null;
@@ -96,7 +98,7 @@ function newFlow(): Flow {
   return {
     step: 0, archive: null, openError: null, openCancelled: false, mode: null, groups: new Set(), groupsNotSure: false, setup: null, prefs: null, selected: new Set(),
     everythingAcks: new Set(), placements: {}, chosenFolder: null, relink: false, includeThumbnails: false, basicPolicy: null, policies: {}, backup: null, backupFolder: null,
-    plan: null, planError: null, planning: false, acks: new Set(), dryRun: false, screenshot: null, result: null, runError: null, undone: null, undoError: null,
+    plan: null, planError: null, planning: null, profile: null, acks: new Set(), dryRun: false, screenshot: null, result: null, runError: null, undone: null, undoError: null,
   };
 }
 
@@ -112,6 +114,8 @@ function current(): () => boolean {
 export function renderImport(): void {
   if (f.archive) void api.closeArchive(f.archive.id);
   f = newFlow();
+  f.profile = app.importProfile;
+  app.importProfile = null; // for this one start only
   showing = app.screen();
   render();
 }
@@ -120,6 +124,7 @@ function render(): void {
   const view = app.view();
   clear(view);
   view.append(h("h1", {}, "Import a show"), steps(STEP_NAMES, f.step));
+  if (f.profile && f.step < 6) view.append(profileNote(f.profile.name, dropProfile));
   [stepOpen, stepAbout, stepChoose, stepOutside, stepExisting, stepReview, stepRun][f.step](view);
 }
 
@@ -158,7 +163,7 @@ function sourceName(): string {
 function stepOpen(view: HTMLElement): void {
   view.append(h("p", { class: "lead" }, "Choose an archive made by Roadie: a .roadie folder, or its .zip copy. It's fully verified before anything else happens."));
   const open = async (path: string | null) => {
-    if (!path) return;
+    if (!path || app.busy) return; // a double click opens it once
     clear(view);
     view.append(h("h1", {}, "Import a show"), steps(STEP_NAMES, 0));
     const panel = new ProgressPanel("Verifying the archive", "Every file's checksum is checked. Nothing on this computer is changed.");
@@ -187,10 +192,17 @@ function stepOpen(view: HTMLElement): void {
     h("button", { class: "btn", onclick: async () => open(await pick.file("Choose a Roadie .zip archive", ["zip"], "Roadie archive")) }, "Open a .zip…")));
 }
 
+/** Starts over without the profile, keeping the opened archive. */
+function dropProfile(): void {
+  const { archive } = f;
+  f = newFlow();
+  f.archive = archive;
+  go(archive ? 1 : 0);
+}
+
 function applyProfile(): void {
-  const p = app.importProfile;
+  const p = f.profile?.choices;
   if (!p || !f.archive) return;
-  app.importProfile = null;
   f.mode = "advanced";
   for (const i of items()) {
     const t = tierOf(i.category);
@@ -202,7 +214,15 @@ function applyProfile(): void {
     const pol = p.policiesByCategory[i.category];
     if (pol) f.policies[i.key] = pol;
   }
-  for (const [k, v] of Object.entries(p.externalPlacements)) f.placements[k] = v === "sameLocation" ? "same" : v === "chosenFolder" ? "folder" : "skip";
+  const thumbs = p.policiesByCategory["thumbnails"];
+  if (thumbs) for (const t of nestedThumbs()) f.policies[t.key] = thumbs;
+  for (const g of f.archive.externalGroups) {
+    const v = p.externalPlacements[g.key];
+    // "The same place" only counts where it's offered here too.
+    if (v === "sameLocation" && (g.sameLocationAllowed || g.networkShare)) f.placements[g.key] = "same";
+    else if (v === "chosenFolder") f.placements[g.key] = "folder";
+    else if (v === "skip") f.placements[g.key] = "skip";
+  }
   f.chosenFolder = p.externalFolder;
   if (p.extraBackupFolder) {
     f.backup = "yes";
@@ -287,7 +307,8 @@ function nextFromChoose(): void {
 
 function stepChoose(view: HTMLElement): void {
   const src = sourceName();
-  rememberSizes(items().map((i) => ({ key: i.key, category: i.category, bytes: i.bytes, fileCount: i.fileCount, isDirectory: true })));
+  // Sizes without the thumbnails inside: those are counted on their own.
+  const sized = rememberSizes(items().map((i) => ({ key: i.key, category: i.category, bytes: i.bytes, fileCount: i.fileCount, isDirectory: true })));
   if (!ppRooms) {
     const mine = current();
     void loadRooms().then(() => { if (mine() && f.step === 2) swapFoot(app.view(), chooseFooter()); });
@@ -295,7 +316,7 @@ function stepChoose(view: HTMLElement): void {
   if (f.mode === "basic") {
     const groups = GROUPS.filter((g) => g.cats.some((c) => presentCats().has(c)));
     view.append(checkQuestion(`What should this computer get from “${src}”?`, "Only what's in the archive is listed.",
-      [...groups.map((g) => ({ id: g.id, title: `${g.title} · ${bytes(items().filter((i) => g.cats.includes(i.category)).reduce((t, i) => t + i.bytes, 0))}`, detail: g.detail || undefined })), { id: "notSure", title: "Not sure", detail: "Bring all show content (the calendar's scheduled cues only if you pick them), but no screen setup or app preferences.", safe: true }],
+      [...groups.map((g) => ({ id: g.id, title: `${g.title} · ${bytes(sized.filter((i) => g.cats.includes(i.category)).reduce((t, i) => t + i.bytes, 0))}`, detail: g.detail || undefined })), { id: "notSure", title: "Not sure", detail: "Bring all show content (the calendar's scheduled cues only if you pick them), but no screen setup or app preferences.", safe: true }],
       new Set(f.groupsNotSure ? ["notSure"] : f.groups), (id, on) => {
         if (id === "notSure") {
           f.groupsNotSure = on;
@@ -334,7 +355,7 @@ function stepChoose(view: HTMLElement): void {
     });
     view.append(h("div", { class: "card" }, tree.el));
   } else {
-    view.append(h("p", { class: "lead" }, `Everything in the archive: ${items().length} items, ${bytes(f.archive!.manifest.totalBytes)}.`));
+    view.append(h("p", { class: "lead" }, `Everything in the archive: ${items().length} items, ${bytes(totals(selection()).bytes)}.`));
     for (const t of riskyTiers()) {
       const text = t === "setup"
         ? `This replaces this computer's screens, outputs, Looks, stage layouts and audio routing with “${src}”'s. Only right when the hardware matches. A restore point lets you undo it.`
@@ -360,7 +381,8 @@ function thumbnailsChoice(view: HTMLElement): void {
 }
 
 function chooseFooter(): [HTMLElement, HTMLElement] {
-  return [sizeSummary(selection(), app.i.categories, { direction: "import", rooms: ppRooms ?? [] }), footer([{ label: "Back", onClick: () => go(1) }, { label: "Next", primary: true, disabled: !canLeaveChooser(), onClick: nextFromChoose }], footNote(selection()))];
+  const t = totals(selection());
+  return [sizeSummary(t, app.i.categories, { direction: "import", rooms: ppRooms ?? [] }), footer([{ label: "Back", onClick: () => go(1) }, { label: "Next", primary: true, disabled: !canLeaveChooser(), onClick: nextFromChoose }], footNote(t))];
 }
 
 // MARK: - Outside files ----------------------------------------------------------------------------
@@ -414,7 +436,8 @@ function planArgs(): PlanArgs {
     defaultPolicy: defaultPolicy(),
     policies: f.mode === "basic" ? {} : f.policies,
     includeProgramFiles: false,
-    includeThumbnails: f.includeThumbnails,
+    // Advanced has its own boxes for these.
+    includeThumbnails: f.mode !== "advanced" && f.includeThumbnails,
     placements,
     chosenFolder: f.chosenFolder,
     extraBackupFolder: wantsBackup() ? f.backupFolder : null,
@@ -425,6 +448,42 @@ function wantsBackup(): boolean {
   return (f.backup === "yes" || f.backup === "notSure") && !!f.backupFolder;
 }
 
+/** Another backup choice only changes the space and time needed. */
+function backupChanged(): void {
+  const flow = f;
+  const plan = f.plan;
+  const mine = current();
+  draw();
+  if (!plan) return;
+  const folder = wantsBackup() ? f.backupFolder : null;
+  api.importCost(f.archive!.id, folder).then((c) => {
+    if (flow.plan !== plan || folder !== (wantsBackup() ? flow.backupFolder : null)) return;
+    Object.assign(plan, c);
+    if (mine() && f.step === 5) draw();
+  }).catch((e) => { flow.planError = e; if (mine()) draw(); });
+}
+
+function linksToUpdate(): boolean {
+  return f.relink && app.isOn("updateLinks") && chosenExternalGroups().length > 0;
+}
+
+/** What was chosen but can't come in, and why. */
+function leftOut(plan: PlanView): HTMLElement[] {
+  const note = (title: string, text: string, list: string[], ...extra: HTMLElement[]) => list.length
+    ? [h("div", { class: "adv danger" }, h("div", {}, h("span", { class: "sev" }, "Warning"), h("strong", {}, title)), h("p", { class: "detail" }, `${text}: ${list.slice(0, 5).join(", ")}${list.length > 5 ? ` and ${list.length - 5} more` : ""}`), ...extra)] : [];
+  return [
+    ...note("Some outside files won't be imported", "Roadie can't reach the drive, share or folder they should go to", plan.plan.unplaced,
+      h("div", { class: "row" }, h("button", { class: "btn", onclick: () => { for (const k of chosenExternalGroups()) if (plan.plan.unplaced.includes(groupTitle(k))) f.placements[k] = "folder"; go(3); } }, "Choose a folder instead"),
+        h("button", { class: "btn", onclick: replan }, "I've connected it, compare again"))),
+    ...note("Some files won't be imported", "A folder with the same name is already here, and a file never replaces a folder", plan.plan.inTheWay),
+    ...note("The workspace library won't be imported", "Its files only work together, and part of it would be left out", plan.plan.libraryIncomplete),
+  ];
+}
+
+function groupTitle(key: string): string {
+  return f.archive?.externalGroups.find((g) => g.key === key)?.title ?? key;
+}
+
 function replan(): void {
   f.plan = null;
   f.planError = null;
@@ -433,16 +492,16 @@ function replan(): void {
 
 function stepExisting(view: HTMLElement): void {
   if (!f.plan && !f.planError) {
-    if (!f.planning) {
-      f.planning = true;
-      const panel = new ProgressPanel("Comparing with this computer", "Reading only. Nothing is changed.");
-      view.append(panel.el);
-      const flow = f;
-      api.importPlan(planArgs(), (u) => panel.update(u))
-        .then((p) => { flow.plan = p; })
-        .catch((e) => { flow.planError = e; })
-        .finally(() => { flow.planning = false; if (f === flow) draw(); });
-    }
+    // Already comparing: another redraw shows the same panel.
+    if (f.planning) return view.append(f.planning.el);
+    const panel = new ProgressPanel("Comparing with this computer", "Reading only. Nothing is changed.");
+    f.planning = panel;
+    view.append(panel.el);
+    const flow = f;
+    api.importPlan(planArgs(), (u) => panel.update(u))
+      .then((p) => { flow.plan = p; })
+      .catch((e) => { flow.planError = e; })
+      .finally(() => { flow.planning = null; if (f === flow) draw(); });
     return;
   }
   if (f.planError) {
@@ -453,8 +512,10 @@ function stepExisting(view: HTMLElement): void {
   const groups = plan.plan.groups;
   const touching = groups.filter((g) => g.files.some((x) => x.state !== "new") || g.existingOnly.length > 0);
   view.append(h("p", { class: "lead" }, "A restore point is always made first, so every change here can be undone."));
+  const missing = leftOut(plan);
+  view.append(...missing);
   if (!touching.length) {
-    view.append(h("div", { class: "success" }, "None of this exists on this computer yet. Everything will simply be added."));
+    view.append(h("div", { class: "success" }, missing.length ? "The rest doesn't exist on this computer yet, so it will simply be added." : "None of this exists on this computer yet. Everything will simply be added."));
   } else if (f.mode === "basic") {
     view.append(existingSummary(touching));
     view.append(radioQuestion("Some of this already exists on this computer. What should happen?", touching.some((g) => g.library) ? "The workspace library can't be merged: it's either kept or swapped as a whole." : null,
@@ -469,10 +530,10 @@ function stepExisting(view: HTMLElement): void {
       { id: "yes", title: "Yes, also save a backup copy" },
       { id: "no", title: "No, the restore point is enough" },
       { id: "notSure", title: "Not sure", detail: "Save a backup copy.", safe: true },
-    ], f.backup, (id) => { f.backup = id; replan(); });
+    ], f.backup, (id) => { f.backup = id; backupChanged(); });
     if (f.backup === "yes" || f.backup === "notSure") {
       q.append(h("p", { class: "mono" }, f.backupFolder ?? "No folder chosen yet"),
-        h("button", { class: "btn", onclick: async () => { const p = await pick.folder("Where should the backup copy go?"); if (p) { f.backupFolder = p; replan(); } } }, "Choose folder…"));
+        h("button", { class: "btn", onclick: async () => { const p = await pick.folder("Where should the backup copy go?"); if (p) { f.backupFolder = p; backupChanged(); } } }, "Choose folder…"));
     }
     view.append(q);
   }
@@ -517,7 +578,7 @@ function stepReview(view: HTMLElement): void {
     h("div", {}, "Will write"), h("div", {}, `${plan.writeCount} file(s), ${bytes(plan.writeBytes)}`),
     h("div", {}, "Kept in restore point"), h("div", {}, `${plan.displacedCount} existing file(s) or folder(s)`),
     h("div", {}, "Extra backup"), h("div", {}, wantsBackup() ? f.backupFolder! : "No"),
-    h("div", {}, "Update links"), h("div", {}, f.relink ? "Yes (experimental)" : "No"))));
+    h("div", {}, "Update links"), h("div", {}, linksToUpdate() ? "Yes (experimental)" : "No"))));
   view.append(h("h2", {}, "Plan"), h("ul", {}, plan.plan.groups.map((g) => h("li", {}, h("span", { class: "mono" }, g.key), ` · ${plan.summaries[g.key] ?? ""}`))));
   view.append(estimateBox(plan.estimate));
   view.append(h("h2", {}, "Free space"), spaceTable(plan.space));
@@ -534,7 +595,7 @@ function stepReview(view: HTMLElement): void {
   saveProfileBox(view);
   const blocked = hasBlocker(plan.advisories) && !f.dryRun;
   const unacked = dangerIds(plan.advisories).some((id) => !f.acks.has(id)) && !f.dryRun;
-  const nothing = !plan.writeCount && !plan.displacedCount && !f.dryRun;
+  const nothing = !plan.writeCount && !plan.displacedCount && !f.dryRun && !linksToUpdate();
   if (!f.dryRun) view.append(beforeChanges());
   view.append(footer([
     { label: "Back", onClick: () => go(4) },
@@ -549,25 +610,34 @@ function stepReview(view: HTMLElement): void {
   ], blocked ? "Fix the items marked “Can't continue” first." : unacked ? "Tick “I understand” on each warning." : nothing ? "There's nothing to import: with these choices, everything stays as it is." : "ProPresenter must be closed while importing."));
 }
 
+/** Most careful first. */
+const CAREFUL: Policy[] = ["keepExisting", "replace", "clearAndReplace", "skip"];
+
 function saveProfileBox(view: HTMLElement): void {
-  const nameIn = h("input", { "aria-label": "Profile name", placeholder: "Profile name" });
-  view.append(h("details", {}, h("summary", {}, "Save these choices as a profile"), h("div", { class: "question" },
-    h("p", { class: "help" }, "Saved by category, so it works with future archives too."), nameIn, " ",
-    h("button", { class: "btn", onclick: async () => {
-      if (!nameIn.value.trim()) return;
-      const sel = selection();
-      const cats = [...new Set(items().filter((i) => sel.some((k) => k === i.key || k.startsWith(`${i.key}/`))).map((i) => i.category))];
-      if (nestedThumbs().some((t) => sel.some((k) => k === t.key || coveredBy(t.key, k)))) cats.push("thumbnails");
-      const placements: Record<string, Placement> = {};
-      for (const k of chosenExternalGroups()) placements[k] = placementFor(k);
-      const byCat: Record<string, Policy> = {};
-      for (const [k, v] of Object.entries(f.policies)) { const c = items().find((i) => i.key === k)?.category; if (c) byCat[c] = v; }
-      const backup = await pick.folder("Optionally also save a copy (Cancel to skip)");
-      await api.profileSave({ schemaVersion: 1, id: "", name: nameIn.value.trim(), kind: "import", createdAt: "", createdOn: "", export: null,
-        import: { mode: f.mode, categories: [...new Set(cats)].filter((c) => tierOf(c) === "content"), includeSetup: cats.some((c) => tierOf(c) === "setup"), includePreferences: cats.some((c) => tierOf(c) === "preferences"),
-          defaultPolicy: defaultPolicy(), policiesByCategory: byCat, extraBackupFolder: wantsBackup() ? f.backupFolder : null, includeExternal: cats.includes("external"), externalPlacements: placements, externalFolder: f.chosenFolder } }, backup);
-      nameIn.value = "";
-    } }, "Save profile"))));
+  view.append(profileSaver("Saved by category, so it works with future archives too.", async (name) => {
+    const sel = selection();
+    const cats = new Set(items().filter((i) => sel.some((k) => k === i.key || k.startsWith(`${i.key}/`))).map((i) => i.category));
+    const isThumbs = (k: string) => nestedThumbs().some((t) => k === t.key || coveredBy(k, t.key));
+    if (nestedThumbs().some((t) => sel.some((k) => k === t.key || coveredBy(t.key, k)))) cats.add("thumbnails");
+    const placements: Record<string, Placement> = {};
+    for (const k of chosenExternalGroups()) placements[k] = placementFor(k);
+    // One answer per category. If its parts have different ones, the most
+    // careful counts ("skip" only when all of it is skipped).
+    const byCat: Record<string, Policy> = {};
+    if (f.mode !== "basic") {
+      for (const { key } of f.plan?.plan.groups ?? []) {
+        const cat = isThumbs(key) ? "thumbnails" : items().find((i) => key === i.key || key.startsWith(`${i.key}/`))?.category;
+        if (!cat) continue;
+        const now = f.policies[key] ?? defaultPolicy();
+        const before = byCat[cat];
+        byCat[cat] = before && CAREFUL.indexOf(before) < CAREFUL.indexOf(now) ? before : now;
+      }
+    }
+    const backup = await pick.folder("Optionally also save a copy (Cancel to skip)");
+    await api.profileSave({ schemaVersion: 1, id: "", name, kind: "import", createdAt: "", createdOn: "", export: null,
+      import: { mode: f.mode, categories: [...cats].filter((c) => tierOf(c) === "content"), includeSetup: [...cats].some((c) => tierOf(c) === "setup"), includePreferences: [...cats].some((c) => tierOf(c) === "preferences"),
+        defaultPolicy: defaultPolicy(), policiesByCategory: byCat, extraBackupFolder: wantsBackup() ? f.backupFolder : null, includeExternal: cats.has("external"), externalPlacements: placements, externalFolder: f.chosenFolder } }, backup);
+  }));
 }
 
 // MARK: - Run --------------------------------------------------------------------------------------
@@ -583,7 +653,7 @@ function stepRun(view: HTMLElement): void {
     .withOutline(f.plan?.plan.groups.map((g) => ({ ...g.item, note: f.plan?.summaries[g.key] })) ?? [], f.plan?.estimate.steps ?? []);
   view.append(panel.el);
   app.busy = true;
-  api.importRun({ archiveId: f.archive!.id, mode: f.mode ?? "advanced", extraBackupFolder: wantsBackup() ? f.backupFolder : null, dryRun: f.dryRun, relinkLinks: f.relink }, (u) => panel.update(u))
+  api.importRun({ archiveId: f.archive!.id, extraBackupFolder: wantsBackup() ? f.backupFolder : null, dryRun: f.dryRun, relinkLinks: linksToUpdate() }, (u) => panel.update(u))
     .then((r) => { f.result = r; })
     .catch((e) => { f.runError = e; })
     .finally(() => { app.busy = false; draw(); });
@@ -664,5 +734,9 @@ function done(view: HTMLElement, r: ImportResult): void {
     } }, "Undo this import") : null,
     h("button", { class: "btn", onclick: () => api.reveal(r.log) }, "Show the log"),
     r.backupPackage ? h("button", { class: "btn", onclick: () => api.reveal(r.backupPackage!) }, "Show the backup copy") : null));
-  view.append(footer([{ label: "Done", primary: true, onClick: () => { if (f.archive) void api.closeArchive(f.archive.id); app.go("home"); } }]));
+  view.append(footer([{ label: "Done", primary: true, onClick: () => {
+    if (app.busy) return; // a check still needs the archive
+    if (f.archive) void api.closeArchive(f.archive.id);
+    void app.go("home");
+  } }]));
 }

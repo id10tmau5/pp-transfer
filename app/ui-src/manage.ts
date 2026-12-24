@@ -97,10 +97,8 @@ export async function renderReadiness(view: HTMLElement): Promise<void> {
   view.append(h("h1", {}, "Readiness"), h("p", { class: "lead" }, "Roadie only reads these settings. It never changes them; each item says where you can change it yourself."));
   const busy = h("p", { class: "muted" }, "Checking…");
   view.append(busy);
-  const cloud: string[] = [];
-  if (app.i.settings.defaultExportFolder) cloud.push(app.i.settings.defaultExportFolder);
   const here = app.screen();
-  const r = await api.readiness(cloud);
+  const r = await api.readiness();
   if (!here()) return;
   busy.remove();
   const tag = (s: string) => ({ attention: "bad", unknown: "warn", info: "", ok: "ok", skipped: "" } as Record<string, string>)[s] ?? "";
@@ -234,8 +232,8 @@ export async function renderProfiles(view: HTMLElement): Promise<void> {
 
 function profileCard(p: Profile): HTMLElement {
   return h("div", { class: "card" }, h("div", { class: "row" }, h("h3", { style: "margin:0" }, p.name), h("span", { class: "tag" }, p.kind), h("span", { class: "spacer" }),
-    p.export ? h("button", { class: "btn primary", onclick: () => { app.exportProfile = p.export; app.go("export"); } }, "Export with this") : null,
-    p.import ? h("button", { class: "btn primary", onclick: () => { app.importProfile = p.import; app.go("import"); } }, "Import with this") : null,
+    p.export ? h("button", { class: "btn primary", onclick: () => { app.exportProfile = { name: p.name, choices: p.export! }; app.go("export"); } }, "Export with this") : null,
+    p.import ? h("button", { class: "btn primary", onclick: () => { app.importProfile = { name: p.name, choices: p.import! }; app.go("import"); } }, "Import with this") : null,
     h("button", { class: "btn", onclick: async () => { const f = await pick.folder("Save a copy where?"); if (f) { const out = await api.profileSave(p, f); if (out) api.reveal(out); } } }, "Save a copy…"),
     h("button", { class: "btn danger", onclick: async () => { if (await app.confirm(`Delete the profile “${p.name}”?`, "Delete profile", "Delete")) { await api.profileDelete(p); app.go("profiles"); } } }, "Delete")),
     h("p", { class: "muted small" }, `Created ${when(p.createdAt)} on ${p.createdOn}`),

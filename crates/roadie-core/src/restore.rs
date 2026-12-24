@@ -11,9 +11,12 @@
 //
 //               Every change is recorded before it happens and every step is
 //               safe to replay, so a crash or power loss at any moment can be
-//               rolled back. Undo replays the journal backwards and gets its
-//               own restore point, so an undo can itself be undone. Undo
-//               checks free space first, puts each original beside its place
+//               rolled back. Undo works per file: each chosen file goes back
+//               to how it was before the import, however many journal lines
+//               it has. An undo gets its own restore point, so it can itself
+//               be undone, and the points it affects are corrected too. Undo
+//               checks free space first (on the same drive it can move the
+//               originals back, which needs none), puts each original beside its place
 //               and verifies it before the current file moves aside, and
 //               carries on past a file it can't change (listed at the end,
 //               and the undo can be tried again). Moves
@@ -122,6 +125,27 @@ impl Op {
     }
 }
 
+/// What a change is about: all changes with the same key are undone together.
+/// Names that the file system treats as the same file count as one.
+pub(crate) fn undo_key(e: &JournalEntry) -> String {
+    if let (Some(unit), true) = (&e.unit, !matches!(e.op, Op::Mkdir | Op::Prefs | Op::FontRegistration)) {
+        return format!("unit:{unit}");
+    }
+    match e.op {
+        Op::Prefs => format!("prefs:{}", e.domain.as_deref().unwrap_or(&e.path)),
+        Op::FontRegistration => format!("font:{}", e.value_name.as_deref().unwrap_or(&e.path)),
+        Op::Rmdir | Op::Mkdir => format!("dir:{}", e.path),
+        _ => format!("file:{}", paths::name_key(&e.path)),
+    }
+}
+
+/// The chosen changes plus every other change to the same files: a file is
+/// always undone as a whole.
+pub fn whole_files(entries: &[JournalEntry], seqs: &BTreeSet<u64>) -> BTreeSet<u64> {
+    let keys: BTreeSet<String> = entries.iter().filter(|e| seqs.contains(&e.seq)).map(undo_key).collect();
+    entries.iter().filter(|e| e.op.is_change() && keys.contains(&undo_key(e))).map(|e| e.seq).collect()
+}
+
 /// What a file or folder looked like when it was saved (for grouping and
 /// review in partial restores).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +203,9 @@ pub struct JournalEntry {
     /// FontRegistration: what the value held before, if it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous: Option<String>,
+    /// Files that only work together share a value here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
     /// Replaced/Removed: details of the original when it was saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<FileMeta>,
@@ -233,19 +260,22 @@ impl RestorePoint {
             chosen_seqs: None,
         };
         let mut rp = RestorePoint { dir, info, journal: None, seq: 0, saved_counter: 0 };
-        rp.save_info()?;
+        // The empty journal first: a folder without Info.json isn't listed,
+        // so a crash between the two leaves nothing that needs undoing.
         let f = OpenOptions::new().create_new(true).append(true).open(rp.journal_path()).map_err(RoadieError::from)?;
+        f.sync_all().map_err(RoadieError::from)?;
         rp.journal = Some(f);
+        rp.save_info()?;
         Ok(rp)
     }
 
     pub fn open(dir: &Path) -> Result<RestorePoint> {
-        let info: RestorePointInfo = util::load_json(&dir.join("Info.json"), 1 << 20)
+        let info: RestorePointInfo = util::load_json(&dir.join("Info.json"), 64 << 20)
             .map_err(|e| RoadieError::RestorePointInvalid(format!("{} ({e})", dir.display())))?;
         Ok(RestorePoint { dir: dir.to_path_buf(), info, journal: None, seq: 0, saved_counter: 0 })
     }
 
-    fn save_info(&self) -> Result<()> {
+    pub fn save_info(&self) -> Result<()> {
         util::save_json(&self.info, &self.info_path())
     }
 
@@ -255,6 +285,12 @@ impl RestorePoint {
             self.info.reverted_by = reverted_by;
         }
         self.save_info()
+    }
+
+    /// Start of the name of every temporary file made next to its
+    /// destination, so exactly these can be cleaned up after a crash.
+    fn temp_prefix(&self) -> String {
+        format!(".roadie-{}-", self.info.id)
     }
 
     fn new_saved(&mut self) -> (String, PathBuf) {
@@ -273,7 +309,7 @@ impl RestorePoint {
         line.push(b'\n');
         f.write_all(&line).map_err(RoadieError::from)?;
         f.sync_all().map_err(RoadieError::from)?;
-        if e.op != Op::Mkdir {
+        if e.op.is_change() {
             self.info.change_count += 1;
         }
         Ok(())
@@ -290,6 +326,7 @@ impl RestorePoint {
             prefs_existed: None,
             value_name: None,
             previous: None,
+            unit: None,
             meta: None,
         }
     }
@@ -368,6 +405,30 @@ fn copy_tree(from: &Path, to: &Path, cancel: &Cancel) -> Result<()> {
     }
 }
 
+/// Removes temporary files that a crash left behind: only names `owner`
+/// made, only in the folders `entries` touched, and in its own folder.
+fn clean_temps(owner: &RestorePoint, entries: &[JournalEntry], log: &RunLog) {
+    let mut folders: BTreeSet<PathBuf> = entries
+        .iter()
+        .filter(|e| !matches!(e.op, Op::Prefs | Op::FontRegistration))
+        .filter_map(|e| Path::new(&e.path).parent().map(Path::to_path_buf))
+        .collect();
+    let own = owner.dir.join("originals");
+    folders.insert(own.clone());
+    let prefix = owner.temp_prefix();
+    for folder in folders {
+        for e in fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with(&prefix) || (folder == own && name.starts_with(".roadie-move-")) {
+                match remove_any(&e.path()) {
+                    Ok(()) => log.info(&format!("Removed the unfinished copy {}", e.path().display())),
+                    Err(err) => log.warn(&format!("Couldn't remove the unfinished copy {}: {err}", e.path().display())),
+                }
+            }
+        }
+    }
+}
+
 fn remove_any(p: &Path) -> std::io::Result<()> {
     match file_kind(p) {
         FileKind::Dir => fs::remove_dir_all(p),
@@ -403,21 +464,38 @@ pub struct ChangeWriter<'a> {
     pub log: &'a RunLog,
     /// Where to say what's happening while originals are saved (can take a while for big files).
     pub progress: Option<&'a Progress>,
+    /// Set while writing files that only work together (the workspace
+    /// library): they're undone together too.
+    pub unit: Option<String>,
 }
 
-impl ChangeWriter<'_> {
+impl<'a> ChangeWriter<'a> {
+    pub fn new(rp: &'a mut RestorePoint, log: &'a RunLog, progress: Option<&'a Progress>) -> Self {
+        ChangeWriter { rp, log, progress, unit: None }
+    }
+
+    fn record(&mut self, mut e: JournalEntry) -> Result<()> {
+        e.unit = self.unit.clone();
+        self.rp.record(e)
+    }
+
     /// Moves an existing file or folder into the restore point.
     pub fn displace(&mut self, path: &Path, op: Op, cancel: &Cancel) -> Result<()> {
+        self.displace_known(path, op, None, cancel)
+    }
+
+    /// The same, when the file's checksum was just read (`sha`).
+    pub fn displace_known(&mut self, path: &Path, op: Op, sha: Option<String>, cancel: &Cancel) -> Result<()> {
         if let Some(p) = self.progress {
             p.set_item(&format!("Saving the original {} in the restore point", path.file_name().unwrap_or_default().to_string_lossy()));
         }
         let (rel, saved) = self.rp.new_saved();
-        let sha = if file_kind(path) == FileKind::File { Some(support::sha256_file(path, cancel)?) } else { None };
+        let sha = if file_kind(path) == FileKind::File && sha.is_none() { Some(support::sha256_file(path, cancel)?) } else { sha };
         let mut e = RestorePoint::entry(op, path);
         e.saved = Some(rel.clone());
         e.sha256 = sha;
         e.meta = Some(FileMeta::capture(path));
-        self.rp.record(e)?;
+        self.record(e)?;
         move_item(path, &saved, cancel)?;
         self.log.info(&format!("Saved original {} -> {rel}", path.display()));
         Ok(())
@@ -440,6 +518,9 @@ impl ChangeWriter<'_> {
                             dir.display()
                         )));
                     }
+                    if is_private_pref(&dir) {
+                        return Err(RoadieError::UnsafePath(dir.display().to_string()));
+                    }
                     self.displace(&dir, Op::Removed, cancel)?;
                 }
             }
@@ -447,7 +528,7 @@ impl ChangeWriter<'_> {
             current = dir.parent().map(Path::to_path_buf);
         }
         for dir in missing.into_iter().rev() {
-            self.rp.record(RestorePoint::entry(Op::Mkdir, &dir))?;
+            self.record(RestorePoint::entry(Op::Mkdir, &dir))?;
             fs::create_dir(&dir).map_err(|e| RoadieError::Io(format!("Couldn't create \"{}\": {e}", dir.display())))?;
         }
         Ok(())
@@ -457,7 +538,7 @@ impl ChangeWriter<'_> {
     pub fn record_wrote(&mut self, path: &Path, sha: &str) -> Result<()> {
         let mut e = RestorePoint::entry(Op::Wrote, path);
         e.sha256 = Some(sha.to_string());
-        self.rp.record(e)
+        self.record(e)
     }
 
     /// Empties a folder file by file (each saved into the restore point, so
@@ -493,7 +574,7 @@ impl ChangeWriter<'_> {
         dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
         for d in dirs {
             if fs::read_dir(&d).is_ok_and(|mut it| it.next().is_none()) {
-                self.rp.record(RestorePoint::entry(Op::Rmdir, &d))?;
+                self.record(RestorePoint::entry(Op::Rmdir, &d))?;
                 fs::remove_dir(&d).map_err(|e| RoadieError::Io(format!("Couldn't remove the empty folder \"{}\": {e}", d.display())))?;
             }
         }
@@ -503,7 +584,7 @@ impl ChangeWriter<'_> {
     pub fn record_added(&mut self, path: &Path, sha: &str) -> Result<()> {
         let mut e = RestorePoint::entry(Op::Added, path);
         e.sha256 = Some(sha.to_string());
-        self.rp.record(e)
+        self.record(e)
     }
 
     /// Copies `source` beside `destination`, checks its hash, then renames
@@ -525,14 +606,14 @@ impl ChangeWriter<'_> {
     ) -> Result<PathBuf> {
         let parent = destination.parent().ok_or_else(|| RoadieError::InvalidPath(destination.display().to_string()))?;
         if file_kind(source) == FileKind::Dir {
-            let temp = parent.join(format!(".roadie-{}", util::new_id()));
+            let temp = parent.join(format!("{}{}", self.rp.temp_prefix(), &util::new_id()[..8]));
             if let Err(e) = copy_tree(source, &temp, cancel) {
                 let _ = remove_any(&temp);
                 return Err(e);
             }
             return Ok(temp);
         }
-        let temp = parent.join(format!(".roadie-{}.tmp", util::new_id()));
+        let temp = parent.join(format!("{}{}.tmp", self.rp.temp_prefix(), &util::new_id()[..8]));
         let (digest, _) = match support::copy_hashing(source, &temp, progress, cancel) {
             Ok(v) => v,
             Err(e) => {
@@ -573,7 +654,7 @@ impl ChangeWriter<'_> {
         e.saved = existed.then_some(rel);
         e.domain = Some(domain.into());
         e.prefs_existed = Some(existed);
-        self.rp.record(e)?;
+        self.record(e)?;
         // This computer keeps its own passwords, identity and updater state
         // (defaults import replaces the whole domain). Merged next to the
         // saved copy so a failure leaves nothing behind but the restore point.
@@ -609,15 +690,28 @@ impl ChangeWriter<'_> {
         let mut e = RestorePoint::entry(Op::FontRegistration, font_path);
         e.value_name = Some(value_name.into());
         e.previous = registered_font(value_name);
-        self.rp.record(e)?;
-        let reg = crate::platform::windows_system32().join("reg.exe");
-        support::require_tool(
-            &reg.to_string_lossy(),
-            &["add", FONTS_KEY, "/v", value_name, "/t", "REG_SZ", "/d", &font_path.to_string_lossy(), "/f"],
-        )?;
+        self.record(e)?;
+        set_registered_font(value_name, Some(&font_path.to_string_lossy()))?;
         self.log.info(&format!("Registered font \"{value_name}\" for this user"));
         Ok(())
     }
+}
+
+/// SQLite keeps recent changes in side files next to a database. A side file
+/// that meets another computer's database corrupts it, so they always move
+/// together.
+pub const DATABASE_SIDES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// "folder/x.db" + "-wal" -> "folder/x.db-wal".
+pub fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+/// The side files `path` has now, if it's (or was) a database.
+pub fn database_sides(path: &Path) -> Vec<PathBuf> {
+    DATABASE_SIDES.iter().map(|s| with_suffix(path, s)).filter(|p| file_kind(p) == FileKind::File).collect()
 }
 
 pub const FONTS_KEY: &str = r"HKCU\Software\Microsoft\Windows NT\CurrentVersion\Fonts";
@@ -629,9 +723,25 @@ fn registered_font(value_name: &str) -> Option<String> {
     out.stdout.lines().find_map(|l| l.split_once("REG_SZ").map(|(_, v)| v.trim().to_string())).filter(|v| !v.is_empty())
 }
 
+/// Points a per-user font value at a file, or removes the value (Windows).
+fn set_registered_font(value_name: &str, file: Option<&str>) -> Result<()> {
+    let reg = crate::platform::windows_system32().join("reg.exe");
+    let args: Vec<&str> = match file {
+        Some(f) => vec!["add", FONTS_KEY, "/v", value_name, "/t", "REG_SZ", "/d", f, "/f"],
+        None if registered_font(value_name).is_none() => return Ok(()),
+        None => vec!["delete", FONTS_KEY, "/v", value_name, "/f"],
+    };
+    support::require_tool(&reg.to_string_lossy(), &args).map(|_| ())
+}
+
 /// A Windows preference file this computer keeps for itself
-/// (Preferences/NetworkPreferences.proPref and friends).
+/// (Preferences/NetworkPreferences.proPref and friends), or anything that
+/// would need such a file to be a folder.
 pub fn is_private_pref(path: &Path) -> bool {
+    path.ancestors().any(is_private_pref_name)
+}
+
+fn is_private_pref_name(path: &Path) -> bool {
     let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else { return false };
     if name.eq_ignore_ascii_case("PathSettings.proPaths") {
         return true;
@@ -687,13 +797,26 @@ pub fn delete(store: &Path, id: &str) -> Result<()> {
 
 // MARK: - Undo -------------------------------------------------------------------
 
-/// Undoes a restore point (user action, or recovery of an interrupted import).
-pub fn revert(engine: &Engine, id: &str, progress: &Progress, cancel: &Cancel) -> Result<RestorePointInfo> {
-    revert_selected(engine, id, None, progress, cancel)
+/// The undo to run for `id`: an undo that was cut off is finished (its own
+/// target and choice), anything else is undone as asked. Returns the restore
+/// point to work on and the chosen changes (None: everything left).
+pub fn undo_scope(store: &Path, id: &str, seqs: Option<&BTreeSet<u64>>) -> Result<(String, Option<BTreeSet<u64>>)> {
+    let point = RestorePoint::open(&dir_for(store, id)?)?;
+    let unfinished = point.info.status == RestoreStatus::InProgress && point.info.reason != RestoreReason::Import;
+    match point.info.reverts {
+        Some(target) if unfinished => {
+            if seqs.is_some() {
+                return Err(RoadieError::Unsupported("This undo was interrupted, so it can only be finished as a whole.".into()));
+            }
+            Ok((target, point.info.chosen_seqs))
+        }
+        _ => Ok((id.to_string(), seqs.cloned())),
+    }
 }
 
 /// Undoes only the chosen journal entries (`seqs`), or everything left
-/// when `seqs` is None. The rest can be undone later.
+/// when `seqs` is None. A file is always undone as a whole. The rest can be
+/// undone later.
 pub fn revert_selected(
     engine: &Engine,
     id: &str,
@@ -705,24 +828,33 @@ pub fn revert_selected(
     let r = (|| {
         engine.preconditions()?;
         let _lock = RunLock::acquire(&engine.paths.lock_file())?;
-        let dir = dir_for(&engine.paths.restore_points(), id)?;
-        let mut point = RestorePoint::open(&dir)?;
-        let reason = if point.info.status == RestoreStatus::InProgress { RestoreReason::Rollback } else { RestoreReason::Undo };
+        let store = engine.paths.restore_points();
+        let mut point = RestorePoint::open(&dir_for(&store, id)?)?;
+        let (target, chosen) = undo_scope(&store, id, seqs)?;
         let _guard = engine.guard(crate::guard::TaskKind::Undo, cancel, &log);
+        if target == id {
+            let reason = if point.info.status == RestoreStatus::InProgress { RestoreReason::Rollback } else { RestoreReason::Undo };
+            return revert_locked(engine, &point.dir, reason, chosen.as_ref(), &log, progress, cancel);
+        }
         // An undo that was cut off (power loss): undoing IT would put the
         // imported files back, so finish what it started instead.
-        if point.info.status == RestoreStatus::InProgress && point.info.reason != RestoreReason::Import {
-            log.info(&format!("{id} is an undo that was interrupted; finishing it."));
-            let original = point.info.reverts.clone().map(|t| dir_for(&engine.paths.restore_points(), &t)).transpose()?;
-            let unfinished = original.filter(|d| RestorePoint::open(d).is_ok_and(|t| t.info.status.undoable()));
-            let finished = match unfinished {
-                Some(d) => revert_locked(engine, &d, point.info.reason, point.info.chosen_seqs.as_ref(), &log, progress, cancel)?,
-                None => point.info.clone(),
-            };
-            point.set_status(RestoreStatus::Committed, None)?;
-            return Ok(finished);
+        log.info(&format!("{id} is an undo that was interrupted; finishing it."));
+        let dir = dir_for(&store, &target)?;
+        let mut finished = point.info.clone();
+        if let Ok(t) = RestorePoint::open(&dir) {
+            let entries = t.entries()?;
+            clean_temps(&point, &entries, &log);
+            let wanted = chosen.as_ref().map(|c| whole_files(&entries, c));
+            let left = entries
+                .iter()
+                .any(|e| e.op.is_change() && !t.info.reverted_seqs.contains(&e.seq) && wanted.as_ref().is_none_or(|w| w.contains(&e.seq)));
+            if left && t.info.status.undoable() {
+                finished = revert_locked(engine, &dir, point.info.reason, chosen.as_ref(), &log, progress, cancel)?;
+            }
         }
-        revert_locked(engine, &dir, reason, seqs, &log, progress, cancel)
+        point.info.change_count = point.entries()?.iter().filter(|e| e.op.is_change()).count() as u64;
+        point.set_status(RestoreStatus::Committed, None)?;
+        Ok(finished)
     })();
     if let Err(e) = &r {
         log.error(&format!("Undo failed: {e}"));
@@ -731,8 +863,9 @@ pub fn revert_selected(
 }
 
 /// What an undo writes, per drive: originals going back, and current files
-/// moving to a restore point on another drive.
-fn undo_space(engine: &Engine, dir: &Path, entries: &[JournalEntry]) -> Vec<SpaceNeed> {
+/// moving to a restore point on another drive. With `moving`, originals on
+/// the destination's own drive are moved back, which needs no space.
+fn undo_space(engine: &Engine, dir: &Path, entries: &[&JournalEntry], moving: bool) -> Vec<SpaceNeed> {
     let store = engine.paths.restore_points();
     let store_drive = space::drive_id(&store);
     let size = |p: &Path| crate::scan::walk(p).total_bytes();
@@ -740,7 +873,14 @@ fn undo_space(engine: &Engine, dir: &Path, entries: &[JournalEntry]) -> Vec<Spac
     for e in entries {
         let dest = PathBuf::from(&e.path);
         let back = match (e.op, &e.saved) {
-            (Op::Replaced | Op::Removed, Some(s)) => size(&paths::join_rel(dir, s)),
+            (Op::Replaced | Op::Removed, Some(s)) => {
+                // Already back from an earlier try: nothing to write.
+                let there = moving && e.sha256.as_deref().is_some_and(|h| is_file_with(&dest, h, &Cancel::new()));
+                if there {
+                    continue;
+                }
+                size(&paths::join_rel(dir, s))
+            }
             (Op::Added, _) => 0,
             _ => continue,
         };
@@ -750,17 +890,114 @@ fn undo_space(engine: &Engine, dir: &Path, entries: &[JournalEntry]) -> Vec<Spac
     }
     let mut needs = Vec::new();
     for (folder, (back, aside)) in per_folder {
-        needs.push(SpaceNeed::new("Putting the originals back", &folder, back));
-        if space::drive_id(&folder) != store_drive {
+        let same_drive = space::drive_id(&folder) == store_drive;
+        if !(moving && same_drive) {
+            needs.push(SpaceNeed::new("Putting the originals back", &folder, back));
+        }
+        if !same_drive {
             needs.push(SpaceNeed::new("Restore point (current files from another drive)", &store, aside));
         }
     }
     needs
 }
 
-/// Replays the journal backwards (caller holds the run lock). A file that
-/// can't be changed doesn't stop the rest: it's listed in the error, the
-/// restore point becomes "partly undone", and the undo can be tried again.
+/// Whether the originals must be moved back rather than copied, because
+/// there's no room for copies. An error if there's no room either way.
+fn must_move(engine: &Engine, dir: &Path, steps: &[&JournalEntry]) -> Result<bool> {
+    if space::check(&undo_space(engine, dir, steps, false)).ok() {
+        return Ok(false);
+    }
+    space::require(&undo_space(engine, dir, steps, true))?;
+    Ok(true)
+}
+
+/// For a dry run: fails if an undo would be refused for lack of space.
+pub fn check_undo_space(engine: &Engine, id: &str, seqs: Option<&BTreeSet<u64>>) -> Result<()> {
+    let target = RestorePoint::open(&dir_for(&engine.paths.restore_points(), id)?)?;
+    let entries = target.entries()?;
+    let (steps, _) = undo_steps(&entries, &target.info.reverted_seqs, seqs);
+    must_move(engine, &target.dir, &steps).map(|_| ())
+}
+
+fn is_file_with(p: &Path, sha: &str, cancel: &Cancel) -> bool {
+    file_kind(p) == FileKind::File && support::sha256_file(p, cancel).is_ok_and(|d| d == sha)
+}
+
+/// What to do, last change first: for each chosen file only its FIRST entry,
+/// because that one holds how the file was before. Also returns the changes
+/// each file accounts for (by `undo_key`).
+pub(crate) fn undo_steps<'a>(
+    all: &'a [JournalEntry],
+    done: &BTreeSet<u64>,
+    seqs: Option<&BTreeSet<u64>>,
+) -> (Vec<&'a JournalEntry>, std::collections::BTreeMap<String, BTreeSet<u64>>) {
+    let chosen = seqs.map(|s| whole_files(all, s));
+    let mut files: std::collections::BTreeMap<String, BTreeSet<u64>> = Default::default();
+    for e in all.iter().filter(|e| e.op.is_change()) {
+        files.entry(undo_key(e)).or_default().insert(e.seq);
+    }
+    files.retain(|_, s| !s.is_subset(done) && chosen.as_ref().is_none_or(|c| s.is_subset(c)));
+    let existed: BTreeSet<&str> = all.iter().filter(|e| e.op == Op::Rmdir).map(|e| e.path.as_str()).collect();
+    let mut seen: BTreeSet<(String, &str)> = BTreeSet::new();
+    let mut steps: Vec<&JournalEntry> = all
+        .iter()
+        .filter(|e| match e.op {
+            // Removed only if it ends up empty and wasn't there before.
+            Op::Mkdir => !existed.contains(e.path.as_str()),
+            Op::Wrote => false,
+            _ => {
+                let key = undo_key(e);
+                files.contains_key(&key) && seen.insert((key, e.path.as_str()))
+            }
+        })
+        .collect();
+    steps.reverse();
+    (steps, files)
+}
+
+/// Notes on a restore point which files are back as they were before it
+/// (`undone`), or changed again (an undo was itself undone). An undo's own
+/// target gets the opposite note, all the way down.
+fn mark(store: &Path, id: &str, keys: &BTreeSet<String>, undone: bool, full: RestoreStatus, by: Option<&str>) -> Result<()> {
+    let mut p = RestorePoint::open(&dir_for(store, id)?)?;
+    let (entries, damaged) = p.read_journal()?;
+    for e in entries.iter().filter(|e| e.op.is_change() && keys.contains(&undo_key(e))) {
+        if undone {
+            p.info.reverted_seqs.insert(e.seq);
+        } else {
+            p.info.reverted_seqs.remove(&e.seq);
+        }
+    }
+    let left = damaged || entries.iter().any(|e| e.op.is_change() && !p.info.reverted_seqs.contains(&e.seq));
+    let status = if !left {
+        full
+    } else if keys.is_empty() {
+        p.info.status // nothing was undone
+    } else if p.info.reverted_seqs.is_empty() {
+        RestoreStatus::Committed
+    } else {
+        RestoreStatus::PartlyReverted
+    };
+    if p.info.reverted_seqs.is_empty() {
+        p.info.reverted_by = None;
+    }
+    p.set_status(status, by.filter(|_| undone && !keys.is_empty()).map(String::from))?;
+    if let (Some(target), false) = (&p.info.reverts, keys.is_empty()) {
+        // Folders this undo had put back are gone again too.
+        let mut keys = keys.clone();
+        keys.extend(entries.iter().filter(|e| e.op == Op::Mkdir && file_kind(Path::new(&e.path)) == FileKind::Missing).map(undo_key));
+        // Its target may have been deleted since: then there's nothing to note.
+        if dir_for(store, target)?.exists() {
+            mark(store, target, &keys, !undone, RestoreStatus::Reverted, None)?;
+        }
+    }
+    Ok(())
+}
+
+/// Puts each chosen file back to how it was before (caller holds the run
+/// lock). A file that can't be changed doesn't stop the rest: it's listed in
+/// the error, the restore point becomes "partly undone", and the undo can be
+/// tried again.
 pub fn revert_locked(
     engine: &Engine,
     dir: &Path,
@@ -770,31 +1007,30 @@ pub fn revert_locked(
     progress: &Progress,
     cancel: &Cancel,
 ) -> Result<RestorePointInfo> {
-    let mut target = RestorePoint::open(dir)?;
+    let store = engine.paths.restore_points();
+    let target = RestorePoint::open(dir)?;
     if !target.info.status.undoable() {
         return Err(RoadieError::RestorePointInvalid(format!("it was already undone ({:?})", target.info.status)));
     }
     let was_interrupted = target.info.status == RestoreStatus::InProgress;
-    let done = target.info.reverted_seqs.clone();
-    let wanted = |e: &JournalEntry| match e.op {
-        Op::Mkdir => true, // removed only if it ends up empty
-        Op::Wrote => false,
-        _ => !done.contains(&e.seq) && seqs.is_none_or(|s| s.contains(&e.seq)),
-    };
     let (all, damaged) = target.read_journal()?;
-    let mut entries: Vec<JournalEntry> = all.iter().filter(|e| wanted(e)).cloned().collect();
-    if seqs.is_some() && !entries.iter().any(|e| e.op.is_change()) {
+    if was_interrupted {
+        clean_temps(&target, &all, log);
+    }
+    let (steps, files) = undo_steps(&all, &target.info.reverted_seqs, seqs);
+    if seqs.is_some() && files.is_empty() {
         return Err(RoadieError::NothingSelected);
     }
-    entries.reverse();
     // Room for everything before anything moves. A rollback always goes
     // ahead: it can move originals back without needing more space.
-    if reason != RestoreReason::Rollback {
-        space::require(&undo_space(engine, &target.dir, &entries))?;
-    }
+    let moving = match must_move(engine, &target.dir, &steps) {
+        Ok(m) => m,
+        Err(_) if reason == RestoreReason::Rollback => true,
+        Err(e) => return Err(e),
+    };
     let partial = seqs.is_some();
     let mut undo = RestorePoint::create(
-        &engine.paths.restore_points(),
+        &store,
         reason,
         &format!("{}: {}", if partial { "Partial undo of" } else { "Undo of" }, target.info.title),
         &target.info.system_name,
@@ -803,19 +1039,40 @@ pub fn revert_locked(
     undo.info.reverts = Some(target.info.id.clone());
     undo.info.chosen_seqs = seqs.cloned();
     undo.save_info()?;
-    progress.begin(if reason == RestoreReason::Rollback { Phase::RollingBack } else { Phase::Restoring }, entries.len() as u64, 0);
+    progress.begin(if reason == RestoreReason::Rollback { Phase::RollingBack } else { Phase::Restoring }, steps.len() as u64, 0);
     let mut problems = Vec::new();
     let mut cancelled = false;
-    let mut done_now: BTreeSet<u64> = BTreeSet::new();
+    // Files with a step that hasn't run or failed.
+    let mut open: BTreeSet<String> = files.keys().cloned().collect();
+    let mut failed: BTreeSet<String> = BTreeSet::new();
+    let mut todo: std::collections::BTreeMap<String, usize> = Default::default();
+    for e in steps.iter().filter(|e| e.op.is_change()) {
+        *todo.entry(undo_key(e)).or_default() += 1;
+    }
     {
-        let mut w = ChangeWriter { rp: &mut undo, log, progress: Some(progress) };
-        for e in &entries {
+        let how = HowToUndo { store: &store, dir: &target.dir, was_interrupted, moving };
+        let mut w = ChangeWriter::new(&mut undo, log, Some(progress));
+        // Files ProPresenter added since, next to files being put back.
+        if let Err(e) = set_aside_newcomers(&mut w, &all, &steps, cancel) {
+            if e != RoadieError::Cancelled {
+                problems.push(e.to_string());
+            }
+            cancelled = true;
+        }
+        for e in steps.iter().filter(|_| !cancelled) {
             let name = Path::new(&e.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             progress.advance(1, &name);
-            let step = cancel.check().and_then(|_| undo_entry(&mut w, &target.dir, e, reason, was_interrupted, cancel));
-            match step {
+            let key = undo_key(e);
+            w.unit = e.unit.clone();
+            match cancel.check().and_then(|_| undo_entry(&mut w, &how, e, cancel)) {
                 Ok(()) if e.op.is_change() => {
-                    done_now.insert(e.seq);
+                    let n = todo.get_mut(&key).map(|n| {
+                        *n -= 1;
+                        *n
+                    });
+                    if n == Some(0) && !failed.contains(&key) {
+                        open.remove(&key);
+                    }
                 }
                 Ok(()) => {}
                 Err(RoadieError::Cancelled) => {
@@ -825,6 +1082,7 @@ pub fn revert_locked(
                 Err(err) => {
                     log.error(&format!("Couldn't undo {}: {err}", e.path));
                     problems.push(format!("{}: {err}", e.path));
+                    failed.insert(key);
                 }
             }
         }
@@ -833,33 +1091,31 @@ pub fn revert_locked(
     if damaged {
         problems.push("part of this restore point's record is damaged, so some changes may be missing from it".into());
     }
-    let undo_info = undo.info.clone();
     undo.set_status(RestoreStatus::Committed, None)?;
     undo.close()?;
     if undo.info.change_count == 0 && (cancelled || !problems.is_empty()) {
         // Stopped before changing anything: no empty restore point.
         let _ = fs::remove_dir_all(&undo.dir);
     }
-    target.info.reverted_seqs.extend(&done_now);
-    let left = damaged || all.iter().any(|e| e.op.is_change() && !target.info.reverted_seqs.contains(&e.seq));
-    let status = if left && done_now.is_empty() {
-        target.info.status // nothing was undone
-    } else if left {
-        RestoreStatus::PartlyReverted
-    } else if reason == RestoreReason::Rollback {
-        RestoreStatus::RolledBack
-    } else {
-        RestoreStatus::Reverted
-    };
-    target.set_status(status, (!done_now.is_empty()).then(|| undo_info.id.clone()))?;
-    log.info(&format!("Reverted {} change(s) of {} via {}", done_now.len(), target.info.id, undo_info.id));
+    let finished: BTreeSet<String> = files.keys().filter(|k| !open.contains(*k)).cloned().collect();
+    let full = if reason == RestoreReason::Rollback { RestoreStatus::RolledBack } else { RestoreStatus::Reverted };
+    mark(&store, &target.info.id, &finished, true, full, Some(&undo.info.id))?;
+    log.info(&format!("{} of {} change(s) in {} are undone via {}", finished.len(), files.len(), target.info.id, undo.info.id));
     if cancelled {
-        return Err(RoadieError::Cancelled);
+        return Err(if finished.is_empty() {
+            RoadieError::Cancelled
+        } else {
+            RoadieError::Stopped(format!(
+                "Cancelled after undoing {} of {} change(s). Those stay undone. Undo it again to finish the rest.",
+                finished.len(),
+                files.len()
+            ))
+        });
     }
     if !problems.is_empty() {
         return Err(RoadieError::Io(format!(
             "{} change(s) were undone, but {} couldn't be: {}. Originals remain in restore point {}, and you can try the undo again.",
-            done_now.len(),
+            finished.len(),
             problems.len(),
             short_list(&problems),
             target.info.id
@@ -868,15 +1124,70 @@ pub fn revert_locked(
     Ok(undo.info.clone())
 }
 
-/// Undoes one journal entry. An error leaves the current file in place.
-fn undo_entry(
-    w: &mut ChangeWriter,
-    dir: &Path,
-    e: &JournalEntry,
-    reason: RestoreReason,
+/// Moves aside (into the undo's restore point) what ProPresenter wrote after
+/// the import and what must not mix with the originals: a database's new
+/// side files, and new files in the folders of the workspace library.
+fn set_aside_newcomers(w: &mut ChangeWriter, all: &[JournalEntry], steps: &[&JournalEntry], cancel: &Cancel) -> Result<()> {
+    let known: BTreeSet<String> = all.iter().filter(|e| !matches!(e.op, Op::Mkdir | Op::Rmdir)).map(|e| paths::name_key(&e.path)).collect();
+    let is_new = |p: &Path| !known.contains(&paths::name_key(&p.to_string_lossy()));
+    let files = steps.iter().filter(|e| matches!(e.op, Op::Added | Op::Replaced | Op::Removed));
+    let mut found: std::collections::BTreeMap<PathBuf, Option<String>> = Default::default();
+    let mut folders: BTreeSet<(PathBuf, String)> = BTreeSet::new();
+    for e in files {
+        let path = Path::new(&e.path);
+        for side in database_sides(path) {
+            found.insert(side, e.unit.clone());
+        }
+        if let (Some(unit), Some(folder)) = (&e.unit, path.parent()) {
+            folders.insert((folder.to_path_buf(), unit.clone()));
+        }
+    }
+    for (folder, unit) in folders {
+        for f in fs::read_dir(&folder).into_iter().flatten().flatten().map(|f| f.path()) {
+            let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            if file_kind(&f) == FileKind::File && !crate::scan::is_ignored(&name) {
+                found.insert(f, Some(unit.clone()));
+            }
+        }
+    }
+    for (path, unit) in found.into_iter().filter(|(p, _)| is_new(p)) {
+        cancel.check()?;
+        w.unit = unit;
+        w.displace(&path, Op::Removed, cancel)?;
+    }
+    w.unit = None;
+    Ok(())
+}
+
+/// What `undo_entry` needs to know about the undo it's part of.
+struct HowToUndo<'a> {
+    store: &'a Path,
+    /// The restore point being undone.
+    dir: &'a Path,
     was_interrupted: bool,
-    cancel: &Cancel,
-) -> Result<()> {
+    /// No room for copies: originals on the same drive are moved back.
+    moving: bool,
+}
+
+impl HowToUndo<'_> {
+    /// The saved original. If an earlier undo had to move it back (see
+    /// `moving`) and was undone itself, that undo's restore point has it.
+    fn original(&self, e: &JournalEntry) -> Option<PathBuf> {
+        let there = |p: &PathBuf| file_kind(p) != FileKind::Missing;
+        let own = paths::join_rel(self.dir, e.saved.as_ref()?);
+        if there(&own) || e.sha256.is_none() || self.was_interrupted {
+            return Some(own).filter(there);
+        }
+        list(self.store).iter().find_map(|i| {
+            let p = RestorePoint::open(&self.store.join(&i.id)).ok()?;
+            let same = |x: &JournalEntry| x.path == e.path && x.sha256 == e.sha256;
+            p.entries().ok()?.iter().filter(|x| same(x)).find_map(|x| Some(paths::join_rel(&p.dir, x.saved.as_ref()?)).filter(there))
+        })
+    }
+}
+
+/// Undoes one journal entry. An error leaves the current file in place.
+fn undo_entry(w: &mut ChangeWriter, how: &HowToUndo, e: &JournalEntry, cancel: &Cancel) -> Result<()> {
     let dest = PathBuf::from(&e.path);
     match e.op {
         Op::Mkdir => {
@@ -892,14 +1203,11 @@ fn undo_entry(
         Op::Replaced | Op::Removed => {
             let sha = e.sha256.as_deref();
             // Already the original (an earlier try, or never moved).
-            if let Some(sha) = sha {
-                if file_kind(&dest) == FileKind::File && support::sha256_file(&dest, cancel).is_ok_and(|d| d == sha) {
-                    return Ok(());
-                }
+            if sha.is_some_and(|sha| is_file_with(&dest, sha, cancel)) {
+                return Ok(());
             }
-            let saved = e.saved.as_ref().map(|s| paths::join_rel(dir, s)).filter(|p| file_kind(p) != FileKind::Missing);
-            let Some(saved) = saved else {
-                if was_interrupted {
+            let Some(saved) = how.original(e) else {
+                if how.was_interrupted {
                     return Ok(()); // journal-first: the move never happened
                 }
                 return Err(RoadieError::Io("its saved original is missing from the restore point".into()));
@@ -907,24 +1215,29 @@ fn undo_entry(
             w.ensure_parents(&dest, true, cancel)?;
             // The original is ready and verified beside its place before the
             // current file moves aside.
-            let staged = match w.stage(&saved, &dest, sha, &Progress::silent(), cancel) {
+            let same_drive = space::drive_id(&saved) == space::drive_id(&dest);
+            let staged =
+                if how.moving && same_drive { Err(None) } else { w.stage(&saved, &dest, sha, &Progress::silent(), cancel).map_err(Some) };
+            let staged = match staged {
                 Ok(t) => t,
-                Err(RoadieError::Cancelled) => return Err(RoadieError::Cancelled),
-                // No room for a copy: a rollback moves the original itself.
-                Err(err) if reason == RestoreReason::Rollback && space::drive_id(&saved) == space::drive_id(&dest) => {
-                    if sha.is_some_and(|s| support::sha256_file(&saved, cancel).is_ok_and(|d| d != s)) {
-                        return Err(err);
+                Err(Some(RoadieError::Cancelled)) => return Err(RoadieError::Cancelled),
+                Err(Some(err)) if !same_drive => return Err(err),
+                // No room for a copy, or something that can't be copied (a
+                // folder with links): move the original itself.
+                Err(why) => {
+                    if sha.is_some_and(|s| !is_file_with(&saved, s, cancel)) {
+                        cancel.check()?;
+                        return Err(why.unwrap_or_else(|| RoadieError::ChecksumMismatch(vec![saved.display().to_string()])));
                     }
                     saved.clone()
                 }
-                Err(err) => return Err(err),
             };
             let aside = if file_kind(&dest) != FileKind::Missing {
                 w.displace(&dest, Op::Replaced, cancel)
             } else {
                 let mut a = RestorePoint::entry(Op::Added, &dest);
                 a.sha256 = e.sha256.clone();
-                w.rp.record(a)
+                w.record(a)
             };
             if let Err(err) = aside {
                 if staged != saved {
@@ -963,25 +1276,27 @@ fn undo_entry(
             p.saved = exists_now.then_some(rel);
             p.domain = Some(domain.clone());
             p.prefs_existed = Some(exists_now);
-            w.rp.record(p)?;
+            w.record(p)?;
             match (e.prefs_existed, &e.saved) {
                 (Some(true), Some(old)) => {
-                    support::require_tool("/usr/bin/defaults", &["import", domain, &paths::join_rel(dir, old).to_string_lossy()])?;
+                    support::require_tool("/usr/bin/defaults", &["import", domain, &paths::join_rel(how.dir, old).to_string_lossy()])?;
                 }
                 (Some(true), None) => return Err(RoadieError::Io("the saved preferences are missing from the restore point".into())),
-                _ => {
-                    let _ = support::run_tool("/usr/bin/defaults", &["delete", domain]);
+                // There were none before: remove them, if there are any now.
+                _ if exists_now => {
+                    support::require_tool("/usr/bin/defaults", &["delete", domain])?;
                 }
+                _ => {}
             }
         }
         Op::FontRegistration => {
             if let (Platform::Windows, Some(name)) = (Platform::current(), &e.value_name) {
-                let reg = crate::platform::windows_system32().join("reg.exe");
-                let args: Vec<&str> = match &e.previous {
-                    Some(old) => vec!["add", FONTS_KEY, "/v", name, "/t", "REG_SZ", "/d", old, "/f"],
-                    None => vec!["delete", FONTS_KEY, "/v", name, "/f"],
-                };
-                let _ = support::run_tool(&reg.to_string_lossy(), &args);
+                // Recorded like any change, so undoing this undo registers it again.
+                let mut a = RestorePoint::entry(Op::FontRegistration, &dest);
+                a.value_name = Some(name.clone());
+                a.previous = registered_font(name);
+                w.record(a)?;
+                set_registered_font(name, e.previous.as_deref())?;
             }
         }
     }
@@ -991,6 +1306,35 @@ fn undo_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Undo without room for copies: originals move back, links and all.
+    #[cfg(unix)]
+    #[test]
+    fn originals_move_back_when_there_is_no_room_for_copies() {
+        let tmp = std::env::temp_dir().join(format!("roadie-mv-{}", util::new_id()));
+        let (store, live) = (tmp.join("store"), tmp.join("live"));
+        fs::create_dir_all(live.join("Folder")).unwrap();
+        fs::create_dir_all(&store).unwrap();
+        fs::write(live.join("clip.mov"), b"mine").unwrap();
+        fs::write(live.join("Folder/a.txt"), b"a").unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", live.join("Folder/link")).unwrap();
+        let (log, cancel) = (RunLog::null(), Cancel::new());
+        let mut rp = RestorePoint::create(&store, RestoreReason::Import, "t", "pc", None).unwrap();
+        let mut w = ChangeWriter::new(&mut rp, &log, None);
+        w.displace(&live.join("clip.mov"), Op::Replaced, &cancel).unwrap();
+        w.displace(&live.join("Folder"), Op::Removed, &cancel).unwrap();
+        fs::write(live.join("clip.mov"), b"theirs").unwrap();
+        let mut undo = RestorePoint::create(&store, RestoreReason::Undo, "u", "pc", None).unwrap();
+        let how = HowToUndo { store: &store, dir: &rp.dir, was_interrupted: false, moving: true };
+        let mut w = ChangeWriter::new(&mut undo, &log, None);
+        for e in rp.entries().unwrap() {
+            undo_entry(&mut w, &how, &e, &cancel).unwrap();
+        }
+        assert_eq!(fs::read(live.join("clip.mov")).unwrap(), b"mine");
+        assert_eq!(fs::read_link(live.join("Folder/link")).unwrap(), Path::new("/etc/hosts"));
+        assert!(!crate::scan::walk(&rp.dir.join("originals")).files.iter().any(|f| f.size == 4), "moved, not copied");
+        fs::remove_dir_all(&tmp).unwrap();
+    }
 
     #[test]
     fn torn_journal_and_cross_move() {

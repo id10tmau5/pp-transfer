@@ -14,7 +14,7 @@
 
 use roadie_core::advisories::{self, Advisory};
 use roadie_core::engine::Engine;
-use roadie_core::error::{bytes, RoadieError};
+use roadie_core::error::{bytes, short_list, RoadieError};
 use roadie_core::export::{self, ExportRequest};
 use roadie_core::external::{ExternalPlacement, ExternalReference, ReferenceScanner};
 use roadie_core::fleet::{self, FleetSnapshot};
@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 const VALUE_FLAGS: [&str; 15] = [
     "--archive",
@@ -200,28 +201,38 @@ impl Args {
     }
 }
 
+/// Exit codes: 1 = it didn't work, 130 = stopped with Ctrl-C.
+const FAILED: u8 = 1;
+const STOPPED: u8 = 130;
+
 /// An error that should print and exit non-zero.
-struct CliError(String);
+struct CliError(String, u8);
+
+fn failure(text: impl Into<String>) -> CliError {
+    CliError(text.into(), FAILED)
+}
 
 impl From<RoadieError> for CliError {
     fn from(e: RoadieError) -> Self {
-        CliError(e.to_string())
+        let code = if matches!(e, RoadieError::Cancelled | RoadieError::Stopped(_)) { STOPPED } else { FAILED };
+        CliError(e.to_string(), code)
     }
 }
 impl From<std::io::Error> for CliError {
     fn from(e: std::io::Error) -> Self {
-        CliError(e.to_string())
+        failure(e.to_string())
     }
 }
 impl From<serde_json::Error> for CliError {
     fn from(e: serde_json::Error) -> Self {
-        CliError(e.to_string())
+        failure(e.to_string())
     }
 }
 
 type R<T> = Result<T, CliError>;
 
-/// True while Roadie waits for an answer: Ctrl-C then simply quits.
+/// True while Roadie waits for an answer with no task running: Ctrl-C then
+/// simply quits.
 static ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The stop signal shared by everything this run does.
@@ -235,20 +246,50 @@ fn stop() -> Cancel {
 fn stop_on_ctrl_c() {
     let _ = ctrlc::set_handler(|| {
         if ASKING.load(std::sync::atomic::Ordering::SeqCst) || stop().is_cancelled() {
-            std::process::exit(130);
+            std::process::exit(i32::from(STOPPED));
         }
         eprintln!("\nStopping safely and cleaning up… (press Ctrl-C again to quit right now)");
         stop().cancel();
     });
 }
 
-/// One line typed by the person.
+/// The next line typed by the person, or None after `wait` or once `quit`
+/// says so. One thread does all the reading, because a read can't be
+/// interrupted: an unanswered question never swallows the next one's answer.
+fn read_line(wait: Option<Duration>, quit: impl Fn() -> bool) -> Option<String> {
+    use std::sync::mpsc::{Receiver, RecvTimeoutError};
+    static LINES: std::sync::OnceLock<std::sync::Mutex<Receiver<String>>> = std::sync::OnceLock::new();
+    let lines = LINES.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                if tx.send(line.trim().to_string()).is_err() {
+                    break;
+                }
+            }
+        });
+        std::sync::Mutex::new(rx)
+    });
+    let lines = lines.lock().unwrap_or_else(|p| p.into_inner());
+    // Typed before the question was asked: not an answer to it.
+    while lines.try_recv().is_ok() {}
+    let start = std::time::Instant::now();
+    while !quit() && wait.is_none_or(|w| start.elapsed() < w) {
+        match lines.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) => return Some(line),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+    None
+}
+
+/// An answer to a question asked while no task is running.
 fn read_answer() -> String {
     ASKING.store(true, std::sync::atomic::Ordering::SeqCst);
-    let mut line = String::new();
-    let _ = std::io::stdin().lock().read_line(&mut line);
+    let line = read_line(None, || false);
     ASKING.store(false, std::sync::atomic::Ordering::SeqCst);
-    line.trim().to_string()
+    line.unwrap_or_default()
 }
 
 fn usage() -> String {
@@ -322,8 +363,9 @@ NOTES
   point, then verifies every imported file. --dry-run (or --check) only reports;
   otherwise type REPAIR (or pass --yes). An archive can only be repaired on the
   computer it was made on.
-  Ctrl-C stops safely: a partial archive is removed and a half-done import or
-  undo is put in order first.
+  Ctrl-C stops safely: a partial archive is removed, a half-done import is rolled
+  back, and a stopped undo can be finished later. Exit codes: 0 worked, 1 didn't,
+  130 stopped with Ctrl-C.
   If ProPresenter starts during an export, import or undo, it's frozen and the
   task pauses. In a terminal: Enter cancels the launch, or type OPEN and then
   I UNDERSTAND to let it open. Without a terminal the launch is cancelled.
@@ -456,20 +498,23 @@ fn confirm(word: &str, yes: bool) -> bool {
 struct TerminalPrompt;
 
 impl LaunchPrompt for TerminalPrompt {
-    fn ask(&self, task: TaskKind, timeout: std::time::Duration) -> LaunchDecision {
+    fn ask(&self, task: TaskKind, timeout: Duration) -> LaunchDecision {
         let w = task.word();
         eprintln!("\n\n!! ProPresenter was just opened while Roadie is running an {w}.");
         eprintln!("   Roadie froze it before it finished opening and paused the {w}. Opening it now isn't advised.");
         eprintln!("   Press Enter to CANCEL THE LAUNCH (recommended): ProPresenter closes and the {w} carries on.");
         eprintln!("   Type OPEN to open it anyway. (No answer in {} min cancels the launch.)", timeout.as_secs() / 60);
-        if read_answer() != "OPEN" {
+        // Ctrl-C here stops the task (and closes ProPresenter), as always.
+        let start = std::time::Instant::now();
+        let answer = || read_line(Some(timeout.saturating_sub(start.elapsed())), || stop().is_cancelled()).unwrap_or_default();
+        if answer() != "OPEN" {
             eprintln!("   Launch cancelled. Carrying on.");
             return LaunchDecision::CancelLaunch;
         }
         eprintln!("\n   At your own risk: {}", task.risk());
         eprintln!("   Any change made in ProPresenter now (presentations, playlists, settings, preferences) can corrupt the {w}, so it may have to be repeated from scratch, or the working setup may need a partial or full restore.");
         eprintln!("   Type I UNDERSTAND to open ProPresenter anyway, or press Enter to cancel the launch.");
-        if read_answer() == "I UNDERSTAND" {
+        if answer() == "I UNDERSTAND" {
             eprintln!("   Opening ProPresenter. The {w} carries on. Look, but don't change anything until it finishes.");
             LaunchDecision::OpenAnyway
         } else {
@@ -509,8 +554,8 @@ fn ensure_disclaimer(e: &mut Engine, a: &Args) -> R<()> {
     let ok = if a.has("--accept-disclaimer") {
         true
     } else if !std::io::stdin().is_terminal() {
-        return Err(CliError(
-            "The disclaimer above hasn't been accepted on this computer yet. Run `roadie-pp disclaimer --accept`, or pass --accept-disclaimer.".into(),
+        return Err(failure(
+            "The disclaimer above hasn't been accepted on this computer yet. Run `roadie-pp disclaimer --accept`, or pass --accept-disclaimer.",
         ));
     } else {
         eprint!("Type ACCEPT to accept and continue: ");
@@ -518,7 +563,7 @@ fn ensure_disclaimer(e: &mut Engine, a: &Args) -> R<()> {
         read_answer() == "ACCEPT"
     };
     if !ok {
-        return Err(CliError("Not accepted, so nothing was done.".into()));
+        return Err(failure("Not accepted, so nothing was done."));
     }
     e.settings.accept_disclaimer();
     e.settings.save(&e.paths)?;
@@ -555,7 +600,7 @@ fn selection(a: &Args, available: &[(ItemKey, ItemCategory)]) -> R<Vec<ItemKey>>
         keys.push(ItemKey::parse(&s)?);
     }
     for c in a.all("--category") {
-        let cat = ItemCategory::parse(&c).ok_or_else(|| CliError(format!("Unknown category {c}")))?;
+        let cat = ItemCategory::parse(&c).ok_or_else(|| failure(format!("Unknown category {c}")))?;
         keys.extend(available.iter().filter(|(_, k)| *k == cat).map(|(k, _)| k.clone()));
     }
     if a.has("--include-setup") {
@@ -576,7 +621,7 @@ fn selection(a: &Args, available: &[(ItemKey, ItemCategory)]) -> R<Vec<ItemKey>>
 }
 
 fn nothing_selected() -> CliError {
-    CliError("Nothing selected. Use --select, --category or --everything (see `roadie-pp scan`).".into())
+    failure("Nothing selected. Use --select, --category or --everything (see `roadie-pp scan`).")
 }
 
 // MARK: - Commands ------------------------------------------------------------------------
@@ -642,7 +687,7 @@ fn cmd_layout(e: &Engine, a: &Args) -> R<()> {
     let ext = scan_external(e, a).ok();
     let depth = match a.one("--depth") {
         None => 3,
-        Some(d) => d.parse().map_err(|_| CliError(format!("--depth needs a whole number, not \"{d}\".")))?,
+        Some(d) => d.parse().map_err(|_| failure(format!("--depth needs a whole number, not \"{d}\".")))?,
     };
     let report = layout::generate(&e.locations, e.snapshot(), depth, ext.as_ref(), a.has("--names"));
     match a.one("--out") {
@@ -656,7 +701,7 @@ fn cmd_layout(e: &Engine, a: &Args) -> R<()> {
 }
 
 fn cmd_export(e: &Engine, a: &Args) -> R<()> {
-    let to = a.one("--to").ok_or_else(|| CliError("export needs --to <folder>".into()))?;
+    let to = a.one("--to").ok_or_else(|| failure("export needs --to <folder>"))?;
     let catalog: Vec<(ItemKey, ItemCategory)> = scan::scan_live(&e.locations).into_iter().map(|i| (i.key, i.category)).collect();
     let keys = selection(a, &catalog)?;
     let with_external = a.has("--include-external") || a.has("--everything");
@@ -743,7 +788,7 @@ fn cmd_export(e: &Engine, a: &Args) -> R<()> {
 }
 
 fn open_archive(e: &Engine, path: Option<&str>) -> R<validate::ValidatedArchive> {
-    let p = path.ok_or_else(|| CliError("Give the archive path.".into()))?;
+    let p = path.ok_or_else(|| failure("Give the archive path."))?;
     let v = validate::open(e, Path::new(p), &reporter(), &stop())?;
     end_progress();
     Ok(v)
@@ -763,7 +808,9 @@ fn cmd_inspect(e: &Engine, a: &Args) -> R<()> {
     adv.extend(advisories::show_extras(&v.manifest, &facts::local(e, archive_folder(&v))));
     adv.extend(advisories::program_files(&v.program_files));
     if a.has("--json") {
-        return json(&serde_json::json!({ "manifest": v.manifest, "versions": comps, "advisories": adv, "verified": true }));
+        return json(
+            &serde_json::json!({ "manifest": v.manifest, "versions": comps, "advisories": adv, "ignoredSystemFiles": v.clutter, "verified": true }),
+        );
     }
     print!("{}", archive::provenance(&v.manifest));
     for c in &comps {
@@ -771,6 +818,9 @@ fn cmd_inspect(e: &Engine, a: &Args) -> R<()> {
     }
     print_advisories(&adv);
     println!("\nChecksums verified for all {} files.", v.manifest.total_files);
+    if !v.clutter.is_empty() {
+        println!("Ignored {} file(s) the system added to the archive: {}", v.clutter.len(), short_list(&v.clutter));
+    }
     Ok(())
 }
 
@@ -799,7 +849,7 @@ fn cmd_import(e: &Engine, a: &Args) -> R<()> {
         Some("keep") => ConflictPolicy::KeepExisting,
         Some("clear") => ConflictPolicy::ClearAndReplace,
         Some("skip") => ConflictPolicy::Skip,
-        _ => return Err(CliError("import needs --policy replace|keep|clear|skip (what to do with files that already exist).".into())),
+        _ => return Err(failure("import needs --policy replace|keep|clear|skip (what to do with files that already exist).")),
     };
     let mut opts = PlanOptions::new(policy, e.locations.home.clone());
     opts.include_program_files = a.has("--include-program-files");
@@ -812,9 +862,7 @@ fn cmd_import(e: &Engine, a: &Args) -> R<()> {
         .collect();
     if !groups.is_empty() {
         let choice = a.one("--external-placement").ok_or_else(|| {
-            CliError(
-                "This selection includes files from outside ProPresenter's folders. Add --external-placement same|skip|<folder>.".into(),
-            )
+            failure("This selection includes files from outside ProPresenter's folders. Add --external-placement same|skip|<folder>.")
         })?;
         let placement = match choice.as_str() {
             "same" => ExternalPlacement::SameLocation,
@@ -829,9 +877,8 @@ fn cmd_import(e: &Engine, a: &Args) -> R<()> {
         }
     }
     if policy == ConflictPolicy::Skip && !a.has("--dry-run") {
-        return Err(CliError(
-            "--policy skip leaves every chosen item out, so there's nothing to import. To add only what's missing here, use --policy keep."
-                .into(),
+        return Err(failure(
+            "--policy skip leaves every chosen item out, so there's nothing to import. To add only what's missing here, use --policy keep.",
         ));
     }
     let plan = import::plan(e, &v, &keys, &opts, &reporter(), &stop())?;
@@ -843,6 +890,7 @@ fn cmd_import(e: &Engine, a: &Args) -> R<()> {
         println!("{}: source {} | this computer {} -> {:?}", c.label, c.source_text, c.local_text, c.difference);
     }
     print_advisories(&adv);
+    let left_out: Vec<String> = [&plan.unplaced, &plan.in_the_way, &plan.library_incomplete].into_iter().flatten().cloned().collect();
     println!("\nPLAN");
     for g in &plan.groups {
         println!("  {} [{}]: {}", g.key, g.policy.title(), g.action_summary());
@@ -872,19 +920,15 @@ fn cmd_import(e: &Engine, a: &Args) -> R<()> {
     }
     let dry = a.has("--dry-run");
     if let Some(b) = advisories::blocker(&adv).filter(|_| !dry) {
-        return Err(CliError(format!("{}. {}", b.title, b.detail)));
+        return Err(failure(format!("{}. {}", b.title, b.detail)));
+    }
+    if !dry && !left_out.is_empty() && plan.write_count() == 0 {
+        return Err(failure(format!("Nothing you chose can be imported (see the warnings above): {}", short_list(&left_out))));
     }
     if !dry && !confirm("IMPORT", a.has("--yes")) {
-        return Err(CliError("Cancelled. Nothing changed.".into()));
+        return Err(failure("Cancelled. Nothing changed."));
     }
-    let req = ImportRequest {
-        archive: &v,
-        plan,
-        mode: TransferMode::Advanced,
-        extra_backup_folder: backup,
-        dry_run: dry,
-        relink_links: a.has("--update-links"),
-    };
+    let req = ImportRequest { archive: &v, plan, extra_backup_folder: backup, dry_run: dry, relink_links: a.has("--update-links") };
     let r = import::run(e, &req, &reporter(), &stop())?;
     end_progress();
     if r.dry_run {
@@ -897,6 +941,9 @@ fn cmd_import(e: &Engine, a: &Args) -> R<()> {
     let id = r.restore_point.as_ref().map(|i| i.id.clone()).unwrap_or_else(|| "-".into());
     println!("Imported {} file(s). Restore point: {id}", r.written);
     println!("Undo any time: roadie-pp restore undo {id}");
+    if !left_out.is_empty() {
+        println!("!! Not imported (see the warnings above): {}", short_list(&left_out));
+    }
     if let Some(b) = &r.backup_package {
         println!("Extra backup: {}", b.display());
     }
@@ -919,7 +966,7 @@ fn cmd_import(e: &Engine, a: &Args) -> R<()> {
 }
 
 fn cmd_readiness(e: &Engine, a: &Args) -> R<()> {
-    let r = facts::readiness(e, a.has("--check-license"), vec![]);
+    let r = facts::readiness(e, a.has("--check-license"));
     if a.has("--json") {
         return json(&r);
     }
@@ -943,12 +990,7 @@ fn cmd_readiness(e: &Engine, a: &Args) -> R<()> {
 fn cmd_fleet(e: &Engine, a: &Args) -> R<()> {
     match a.pos(1).unwrap_or("") {
         "snapshot" => {
-            let snap = FleetSnapshot::new(
-                a.one("--nickname"),
-                e.snapshot().clone(),
-                hardware::capture(),
-                Some(facts::readiness(e, false, vec![])),
-            );
+            let snap = FleetSnapshot::new(a.one("--nickname"), e.snapshot().clone(), hardware::capture(), Some(facts::readiness(e, false)));
             let folder = a.one("--to").map(PathBuf::from).unwrap_or_else(|| e.paths.fleet());
             std::fs::create_dir_all(&folder)?;
             println!("Saved {}", snap.save(&folder)?.display());
@@ -957,7 +999,7 @@ fn cmd_fleet(e: &Engine, a: &Args) -> R<()> {
         "compare" => {
             let files: Vec<&String> = a.positional.iter().skip(2).collect();
             if files.len() < 2 {
-                return Err(CliError("fleet compare needs at least two .roadiesystem files".into()));
+                return Err(failure("fleet compare needs at least two .roadiesystem files"));
             }
             let snaps = files.iter().map(|f| FleetSnapshot::load(Path::new(f))).collect::<Result<Vec<_>, _>>()?;
             let table = fleet::markdown(&snaps);
@@ -970,7 +1012,7 @@ fn cmd_fleet(e: &Engine, a: &Args) -> R<()> {
             }
             Ok(())
         }
-        _ => Err(CliError("Use `fleet snapshot` or `fleet compare <files...>`.".into())),
+        _ => Err(failure("Use `fleet snapshot` or `fleet compare <files...>`.")),
     }
 }
 
@@ -986,7 +1028,7 @@ fn cmd_repair(e: &Engine, a: &Args) -> R<()> {
     let cancel = stop();
     match a.pos(1) {
         Some("export") => {
-            let pkg = PathBuf::from(a.pos(2).ok_or_else(|| CliError("repair export needs a .roadie folder".into()))?);
+            let pkg = PathBuf::from(a.pos(2).ok_or_else(|| failure("repair export needs a .roadie folder"))?);
             let req = repair::request_from_archive(e, &pkg, &reporter(), &cancel)?;
             println!("Checking every file against the archive (reads only)…");
             let c = repair::check_export(e, &pkg, &req, None, &reporter(), &cancel)?;
@@ -1004,21 +1046,19 @@ fn cmd_repair(e: &Engine, a: &Args) -> R<()> {
             );
             print_estimate("Repair", &c.repair_estimate);
             print_estimate("Whole export", &c.full_estimate);
-            if a.has("--check")
-                || a.has("--dry-run")
-                || c.suggestion == repair::Suggestion::NothingToDo
-                || !confirm("REPAIR", a.has("--yes"))
-            {
+            if a.has("--check") || a.has("--dry-run") || c.suggestion == repair::Suggestion::NothingToDo {
                 return Ok(());
+            }
+            if !confirm("REPAIR", a.has("--yes")) {
+                return Err(failure("Cancelled. Nothing changed."));
             }
             let r = repair::repair_export(e, &pkg, &req, None, &reporter(), &cancel)?;
             println!("Repaired: {} file(s) redone, {} removed; all {} verified. {}", r.redone, r.removed, r.verified, r.package.display());
             Ok(())
         }
         Some("import") => {
-            let id = a.pos(2).ok_or_else(|| CliError("repair import needs a restore point id (see `restore list`)".into()))?;
-            let path =
-                a.one("--archive").ok_or_else(|| CliError("repair import needs --archive <the archive that was imported>".into()))?;
+            let id = a.pos(2).ok_or_else(|| failure("repair import needs a restore point id (see `restore list`)"))?;
+            let path = a.one("--archive").ok_or_else(|| failure("repair import needs --archive <the archive that was imported>"))?;
             let archive = validate::open(e, Path::new(&path), &reporter(), &cancel)?;
             let c = repair::check_import(e, &archive, id, &reporter(), &cancel)?;
             for i in &c.items {
@@ -1031,8 +1071,14 @@ fn cmd_repair(e: &Engine, a: &Args) -> R<()> {
             }
             println!("{} of {} imported file(s) differ. {}", c.items.len(), c.checked, suggestion_text(c.suggestion));
             print_estimate("Repair", &c.repair_estimate);
-            if a.has("--check") || a.has("--dry-run") || c.items.iter().all(|i| !i.repairable) || !confirm("REPAIR", a.has("--yes")) {
+            if a.has("--check") || a.has("--dry-run") || c.items.is_empty() {
                 return Ok(());
+            }
+            if c.items.iter().all(|i| !i.repairable) {
+                return Err(failure("None of these can be repaired. Undo the import instead."));
+            }
+            if !confirm("REPAIR", a.has("--yes")) {
+                return Err(failure("Cancelled. Nothing changed."));
             }
             let r = repair::repair_import(e, &archive, id, &reporter(), &cancel)?;
             println!(
@@ -1041,7 +1087,7 @@ fn cmd_repair(e: &Engine, a: &Args) -> R<()> {
             );
             Ok(())
         }
-        _ => Err(CliError("repair export <archive.roadie> | repair import <restore-id> --archive <archive>".into())),
+        _ => Err(failure("repair export <archive.roadie> | repair import <restore-id> --archive <archive>")),
     }
 }
 
@@ -1065,7 +1111,7 @@ fn cmd_restore(e: &Engine, a: &Args) -> R<()> {
             Ok(())
         }
         "show" => {
-            let id = a.pos(2).ok_or_else(|| CliError("restore show needs an id (see `restore list`)".into()))?;
+            let id = a.pos(2).ok_or_else(|| failure("restore show needs an id (see `restore list`)"))?;
             let c = recovery::contents(e, id)?;
             let picked = pick_changes(&c, &a.all("--only"))?;
             let list: Vec<&recovery::ChangeItem> =
@@ -1090,14 +1136,14 @@ fn cmd_restore(e: &Engine, a: &Args) -> R<()> {
         }
         "check" | "undo" | "copy" => {
             let sub = a.pos(1).unwrap_or_default().to_string();
-            let id = a.pos(2).ok_or_else(|| CliError(format!("restore {sub} needs an id (see `restore list`)")))?;
+            let id = a.pos(2).ok_or_else(|| failure(format!("restore {sub} needs an id (see `restore list`)")))?;
             let c = recovery::contents(e, id)?;
             let picked = pick_changes(&c, &a.all("--only"))?;
             if picked.as_ref().is_some_and(|p| p.is_empty()) {
-                return Err(CliError("Nothing matches --only.".into()));
+                return Err(failure("Nothing matches --only."));
             }
             if sub == "copy" {
-                let to = a.one("--to").ok_or_else(|| CliError("restore copy needs --to <folder>".into()))?;
+                let to = a.one("--to").ok_or_else(|| failure("restore copy needs --to <folder>"))?;
                 let r = recovery::extract(e, id, picked.as_ref(), Path::new(&to), a.has("--with-current"), &reporter(), &stop())?;
                 end_progress();
                 println!(
@@ -1121,25 +1167,31 @@ fn cmd_restore(e: &Engine, a: &Args) -> R<()> {
                 }
                 return Ok(());
             }
-            let n = c.changes.iter().filter(|x| !x.reverted && picked.as_ref().is_none_or(|p| p.contains(&x.seq))).count();
-            println!("Undo {n} change(s){}.", if picked.is_some() { " (partial)" } else { "" });
+            // Undoing an interrupted undo finishes it, so show what's left there.
+            let (target, chosen) = restore::undo_scope(&store, id, picked.as_ref())?;
+            let c = if target == id { c } else { recovery::contents(e, &target)? };
+            let left: Vec<&recovery::ChangeItem> = c.left_to_undo(chosen.as_ref());
+            println!("Undo {} change(s){}.", left.len(), if picked.is_some() { " (partial)" } else { "" });
+            if target != id {
+                println!("This finishes the interrupted undo of {target}.");
+            }
             if a.has("--dry-run") {
-                let wanted = |x: &&recovery::ChangeItem| !x.reverted && picked.as_ref().is_none_or(|p| p.contains(&x.seq));
-                for x in c.changes.iter().filter(wanted) {
+                restore::check_undo_space(e, &target, chosen.as_ref())?;
+                for x in left {
                     println!("  would undo {:>5}  {:<24} {}", x.seq, x.kind.title(), x.display_path);
                 }
                 println!("Dry run complete. Nothing was changed.");
                 return Ok(());
             }
             if !confirm("UNDO", a.has("--yes")) {
-                return Err(CliError("Cancelled.".into()));
+                return Err(failure("Cancelled."));
             }
             let info = restore::revert_selected(e, id, picked.as_ref(), &reporter(), &stop())?;
             end_progress();
             println!("Undone. The undo itself is restore point {} (undo that to redo).", info.id);
             Ok(())
         }
-        other => Err(CliError(format!("Unknown restore command {other}"))),
+        other => Err(failure(format!("Unknown restore command {other}"))),
     }
 }
 
@@ -1181,7 +1233,7 @@ fn pick_changes(c: &recovery::RestoreContents, only: &[String]) -> R<Option<BTre
 }
 
 fn run(argv: &[String]) -> R<()> {
-    let a = Args::parse(argv).map_err(CliError)?;
+    let a = Args::parse(argv).map_err(failure)?;
     if a.has("--version") {
         println!("{} {}", roadie_core::NAME, roadie_core::VERSION);
         return Ok(());
@@ -1191,7 +1243,7 @@ fn run(argv: &[String]) -> R<()> {
         print!("{}", usage());
         return Ok(());
     }
-    a.check().map_err(CliError)?;
+    a.check().map_err(failure)?;
     if cmd == "version" {
         println!("{} {}", roadie_core::NAME, roadie_core::VERSION);
         return Ok(());
@@ -1244,7 +1296,7 @@ fn run(argv: &[String]) -> R<()> {
             }
             Ok(())
         }
-        other => Err(CliError(format!("Unknown command {other}. Run `roadie-pp help`."))),
+        other => Err(failure(format!("Unknown command {other}. Run `roadie-pp help`."))),
     }
 }
 
@@ -1253,10 +1305,10 @@ fn main() -> ExitCode {
     stop_on_ctrl_c();
     match run(&argv) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(CliError(m)) => {
+        Err(CliError(m, code)) => {
             end_progress();
             eprintln!("Error: {m}");
-            ExitCode::from(1)
+            ExitCode::from(code)
         }
     }
 }
@@ -1269,6 +1321,14 @@ mod tests {
         let a = Args::parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>())?;
         a.check()?;
         Ok(a)
+    }
+
+    /// Scripts can tell "stopped on purpose" from "didn't work".
+    #[test]
+    fn exit_codes() {
+        assert_eq!(CliError::from(RoadieError::Cancelled).1, 130);
+        assert_eq!(CliError::from(RoadieError::Stopped("3 of 9".into())).1, 130);
+        assert_eq!(CliError::from(RoadieError::NothingSelected).1, 1);
     }
 
     /// Every option the code reads is one some command takes, so it can

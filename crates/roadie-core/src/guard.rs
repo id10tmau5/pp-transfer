@@ -149,7 +149,7 @@ impl LaunchGuard {
                         }
                         cancel.pause();
                         log.warn(&format!("ProPresenter started during the {} (process {:?}); it was frozen and the task paused.", task.word(), fresh));
-                        let decision = ask_with_timeout(prompt.clone(), task, timeout);
+                        let decision = ask_with_timeout(prompt.clone(), task, timeout, &cancel);
                         // Helpers may have started meanwhile.
                         let all: Vec<u32> = ops.pids().into_iter().filter(|p| !allowed.contains(p)).chain(fresh.iter().copied()).collect();
                         match decision {
@@ -192,13 +192,22 @@ impl Drop for LaunchGuard {
     }
 }
 
-/// No answer in time counts as "cancel the launch".
-fn ask_with_timeout(prompt: Arc<dyn LaunchPrompt>, task: TaskKind, timeout: Duration) -> LaunchDecision {
+/// No answer in time counts as "cancel the launch", and so does cancelling
+/// the task itself.
+fn ask_with_timeout(prompt: Arc<dyn LaunchPrompt>, task: TaskKind, timeout: Duration, cancel: &Cancel) -> LaunchDecision {
     let (tx, rx) = std::sync::mpsc::channel();
     let _ = std::thread::Builder::new().name("roadie-launch-prompt".into()).spawn(move || {
         let _ = tx.send(prompt.ask(task, timeout));
     });
-    rx.recv_timeout(timeout).unwrap_or(LaunchDecision::CancelLaunch)
+    let end = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < end && !cancel.is_cancelled() {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(decision) => return decision,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(_) => break,
+        }
+    }
+    LaunchDecision::CancelLaunch
 }
 
 #[cfg(test)]
@@ -298,6 +307,21 @@ mod tests {
         let (rep, log, _) = run(LaunchDecision::OpenAnyway, Duration::from_secs(3), Duration::from_millis(150));
         assert!(log.contains(&(42, ProcessAction::Terminate)));
         assert_eq!(rep.launches_cancelled, 1);
+    }
+
+    #[test]
+    fn cancelling_the_task_answers_the_question() {
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let prompt = Answer {
+            decision: LaunchDecision::OpenAnyway,
+            delay: Duration::from_secs(5),
+            cancel: cancel.clone(),
+            saw_paused: Default::default(),
+        };
+        let start = std::time::Instant::now();
+        assert_eq!(ask_with_timeout(Arc::new(prompt), TaskKind::Import, Duration::from_secs(60), &cancel), LaunchDecision::CancelLaunch);
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 
     #[cfg(unix)]

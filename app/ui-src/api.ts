@@ -55,6 +55,8 @@ export interface ChangeItem {
   fileName: string;
   extension: string;
   meta: FileMeta;
+  /** Changes with the same value are undone together. */
+  together: string;
   reverted: boolean;
   originalAvailable: boolean;
 }
@@ -167,6 +169,8 @@ export interface DestinationInfo {
   /** Same value for folders on the same drive. */
   driveId: string;
 }
+/** Free space where an import writes: [data folder, support folder]. */
+export interface FreeSpace { availableBytes: number | null; driveId: string }
 export interface Destination { title: string; info: DestinationInfo }
 
 export interface DriveSpace { examplePath: string; purposes: string[]; needed: number; neededWithMargin: number; available: number | null; ok: boolean }
@@ -251,7 +255,12 @@ export interface PlanGroup {
   library: boolean;
 }
 export interface PlanView {
-  plan: { groups: PlanGroup[]; excludedProgramFiles: string[]; skippedNames: [string, string][]; thumbnailsLeftOut: number; keptPrivate: string[]; clearRefused: string[] };
+  plan: { groups: PlanGroup[]; excludedProgramFiles: string[]; skippedNames: [string, string][]; thumbnailsLeftOut: number; keptPrivate: string[]; clearRefused: string[];
+    /** Outside files whose drive, share or folder can't be reached. */
+    unplaced: string[];
+    /** Left out because a folder with that name is here. */
+    inTheWay: string[];
+    libraryIncomplete: string[] };
   summaries: Record<string, string>;
   writeCount: number;
   writeBytes: number;
@@ -278,7 +287,9 @@ export interface ImportResult {
 export interface ReadinessItem { check: string; title: string; status: "attention" | "unknown" | "info" | "ok" | "skipped"; summary: string; detail: string | null; howToChange: string | null }
 export interface ReadinessReport { items: ReadinessItem[]; capturedAt: string; bibles: string[] }
 
-export interface ExportProfile { mode: Mode | null; selection: string[]; categories: string[] | null; destination: string | null; alsoZip: boolean; notes: string | null; includeExternal: boolean }
+export interface ExportProfile { mode: Mode | null; selection: string[]; categories: string[] | null; destination: string | null; alsoZip: boolean; notes: string | null; includeExternal: boolean;
+  /** The outside files picked by hand (null: all of them). */
+  outsideFiles?: string[] | null }
 export interface ImportProfile {
   mode: Mode | null;
   categories: string[];
@@ -327,14 +338,16 @@ export const api = {
   children: (key: string, archiveId?: string) => invoke<CatalogItem[]>("children", { key, archiveId: archiveId ?? null }),
   scanExternal: (p: (u: ProgressUpdate) => void) => invoke<ExternalScanResult>("scan_external", { onProgress: channel(p) }),
   scanFonts: (p: (u: ProgressUpdate) => void) => invoke<FontPreview>("scan_fonts", { onProgress: channel(p) }),
-  readiness: (cloudFolders: string[] = []) => invoke<ReadinessReport>("readiness", { cloudFolders }),
+  readiness: () => invoke<ReadinessReport>("readiness"),
   destinations: () => invoke<Destination[]>("destinations"),
   destinationInfo: (path: string) => invoke<DestinationInfo>("destination_info", { path }),
+  importRooms: () => invoke<[FreeSpace, FreeSpace]>("import_rooms"),
   exportPreflight: (args: ExportArgs) => invoke<ExportPreflight>("export_preflight", { args }),
   exportRun: (args: ExportArgs, p: (u: ProgressUpdate) => void) => invoke<ExportResult>("export_run", { args, onProgress: channel(p) }),
   openArchive: (path: string, p: (u: ProgressUpdate) => void) => invoke<OpenedArchive>("open_archive", { path, onProgress: channel(p) }),
   closeArchive: (archiveId: string) => invoke<void>("close_archive", { archiveId }),
   importPlan: (args: PlanArgs, p: (u: ProgressUpdate) => void) => invoke<PlanView>("import_plan", { args, onProgress: channel(p) }),
+  importCost: (archiveId: string, extraBackupFolder: string | null) => invoke<{ space: SpaceReport; estimate: Estimate }>("import_cost", { archiveId, extraBackupFolder }),
   importRun: (args: ImportArgs, p: (u: ProgressUpdate) => void) => invoke<ImportResult>("import_run", { args, onProgress: channel(p) }),
   restoreList: () => invoke<{ info: RestorePointInfo; bytes: number }[]>("restore_list"),
   restoreUndo: (id: string, p: (u: ProgressUpdate) => void, seqs: number[] | null = null) => invoke<RestorePointInfo>("restore_undo", { id, seqs, onProgress: channel(p) }),
@@ -354,7 +367,7 @@ export const api = {
   quitApp: () => invoke<void>("quit_app"),
   openLicenseOnline: () => invoke<void>("open_license_online"),
   launchAnswer: (id: string, decision: "cancelLaunch" | "openAnyway") => invoke<void>("launch_guard_answer", { id, decision }),
-  roughExportEstimate: (bytes: number, files: number) => invoke<Estimate>("rough_export_estimate", { bytes, files }),
+  roughExportEstimate: (docsBytes: number, supportBytes: number, files: number) => invoke<Estimate>("rough_export_estimate", { docsBytes, supportBytes, files }),
   restoreDelete: (id: string) => invoke<void>("restore_delete", { id }),
   profiles: () => invoke<Profile[]>("profiles_list"),
   profileSave: (profile: Profile, backupFolder: string | null) => invoke<string | null>("profile_save", { profile, backupFolder }),
@@ -393,7 +406,7 @@ export interface PlanArgs {
   extraBackupFolder: string | null;
 }
 
-export interface ImportArgs { archiveId: string; mode: Mode; extraBackupFolder: string | null; dryRun: boolean; relinkLinks: boolean }
+export interface ImportArgs { archiveId: string; extraBackupFolder: string | null; dryRun: boolean; relinkLinks: boolean }
 
 /** App-wide events from the engine. */
 export function onEvent<P>(name: string, cb: (payload: P) => void): void {

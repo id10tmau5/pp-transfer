@@ -113,6 +113,7 @@ function startServer() {
 /** Stands in for Tauri inside the page (runs in the browser). */
 function fakeTauri() {
   window.__channels = {};
+  window.__events = {};
   let n = 0;
   class Channel {
     constructor() {
@@ -135,7 +136,7 @@ function fakeTauri() {
         return r.ok;
       },
     },
-    event: { listen: async () => () => undefined },
+    event: { listen: async (name, cb) => { window.__events[name] = cb; return () => undefined; } },
     dialog: { open: () => window.__pick(), save: () => window.__pick(), ask: (m) => window.__ask(m) },
   };
 }

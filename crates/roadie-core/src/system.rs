@@ -272,6 +272,20 @@ pub fn destination_info(dir: &Path) -> DestinationInfo {
     }
 }
 
+/// Where a folder's drive stands, without writing anything: for places
+/// nobody has agreed to change yet.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreeSpace {
+    pub available_bytes: Option<u64>,
+    pub drive_id: String,
+}
+
+pub fn free_space(dir: &Path) -> FreeSpace {
+    let here = crate::space::existing_ancestor(dir);
+    FreeSpace { available_bytes: volume_facts(&here).0, drive_id: crate::space::drive_id(&here) }
+}
+
 /// Free space and file system name (no writing).
 pub fn volume_facts(dir: &Path) -> (Option<u64>, String) {
     #[cfg(unix)]
@@ -282,20 +296,23 @@ pub fn volume_facts(dir: &Path) -> (Option<u64>, String) {
         // SAFETY: c is a valid NUL-terminated path; the struct is zeroed
         // and only read after a successful call.
         unsafe {
-            let mut s: libc::statvfs = std::mem::zeroed();
-            let avail = if libc::statvfs(c.as_ptr(), &mut s) == 0 { Some(s.f_bavail as u64 * s.f_frsize as u64) } else { None };
+            // statfs on a Mac: its statvfs counts blocks in 32 bits, which is
+            // too small for very large drives.
             #[cfg(target_os = "macos")]
-            let name = {
+            {
                 let mut f: libc::statfs = std::mem::zeroed();
-                if libc::statfs(c.as_ptr(), &mut f) == 0 {
-                    std::ffi::CStr::from_ptr(f.f_fstypename.as_ptr()).to_string_lossy().into_owned()
-                } else {
-                    String::new()
+                if libc::statfs(c.as_ptr(), &mut f) != 0 {
+                    return (None, String::new());
                 }
-            };
+                let name = std::ffi::CStr::from_ptr(f.f_fstypename.as_ptr()).to_string_lossy().into_owned();
+                (Some(f.f_bavail.saturating_mul(u64::from(f.f_bsize))), name)
+            }
             #[cfg(not(target_os = "macos"))]
-            let name = String::new();
-            (avail, name)
+            {
+                let mut s: libc::statvfs = std::mem::zeroed();
+                let ok = libc::statvfs(c.as_ptr(), &mut s) == 0;
+                (ok.then(|| s.f_bavail as u64 * s.f_frsize as u64), String::new())
+            }
         }
     }
     #[cfg(windows)]
@@ -330,8 +347,8 @@ pub fn volume_facts(dir: &Path) -> (Option<u64>, String) {
     }
 }
 
-/// Suggested destinations: cloud folders, removable/other drives, Desktop.
-pub fn discover_destinations(home: &Path) -> Vec<(String, PathBuf)> {
+/// Folders of cloud storage apps on this computer.
+pub fn cloud_folders(home: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     let cloud_root = home.join("Library/CloudStorage");
     if let Ok(rd) = std::fs::read_dir(&cloud_root) {
@@ -354,6 +371,12 @@ pub fn discover_destinations(home: &Path) -> Vec<(String, PathBuf)> {
             out.push(("OneDrive".into(), p));
         }
     }
+    out
+}
+
+/// Suggested destinations: cloud folders, removable/other drives, Desktop.
+pub fn discover_destinations(home: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = cloud_folders(home);
     match Platform::current() {
         Platform::Macos => {
             if let Ok(rd) = std::fs::read_dir("/Volumes") {

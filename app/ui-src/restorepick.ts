@@ -10,7 +10,7 @@
 // =============================================================================
 
 import { api, ChangeItem, Conflict, pick, RestorePointInfo } from "./api.js";
-import { bytes, errorBox, h, plural, ProgressPanel, when } from "./dom.js";
+import { bytes, errorBox, h, plural, ProgressPanel, redrawInPlace, when } from "./dom.js";
 import { beforeChanges, beforeChangesSentence } from "./disclaimer.js";
 import { app } from "./state.js";
 
@@ -76,8 +76,24 @@ export async function renderPicker(view: HTMLElement, id: string): Promise<void>
   const visible = () => changes.filter((c) => !filter || c.displayPath.toLowerCase().includes(filter.toLowerCase()));
   const selectable = (c: ChangeItem) => !c.reverted;
 
+  /** Rows that are undone together (the workspace library) are picked together. */
+  const together = new Map<string, number[]>();
+  for (const c of changes.filter(selectable)) together.set(c.together, [...(together.get(c.together) ?? []), c.seq]);
+  const choose = (list: ChangeItem[], on: boolean) => {
+    for (const c of list) for (const s of together.get(c.together) ?? []) on ? chosen.add(s) : chosen.delete(s);
+    conflicts = null;
+    draw();
+  };
+  /** Lists opened or closed by hand stay that way. */
+  const shown = new Map<string, boolean>();
+
   const draw = () => {
+    if (body.contains(document.activeElement)) redrawInPlace(body, fill);
+    else fill();
+  };
+  const fill = () => {
     body.replaceChildren();
+    const problems = new Map(conflicts?.map((x) => [x.seq, x.problem]));
     const g = GROUPINGS.find((x) => x.id === grouping)!;
     const groups = new Map<string, ChangeItem[]>();
     for (const c of visible()) {
@@ -91,22 +107,23 @@ export async function renderPicker(view: HTMLElement, id: string): Promise<void>
       all.checked = open.length > 0 && open.every((c) => chosen.has(c.seq));
       all.indeterminate = !all.checked && open.some((c) => chosen.has(c.seq));
       all.disabled = !open.length;
-      all.addEventListener("change", () => { for (const c of open) all.checked ? chosen.add(c.seq) : chosen.delete(c.seq); conflicts = null; draw(); });
+      all.addEventListener("change", () => { choose(open, all.checked); });
       const total = items.reduce((s, c) => s + c.meta.size, 0);
-      const list = h("div", { hidden: items.length > 40 });
+      const id = `${grouping}|${label}`;
+      const list = h("div", { hidden: !(shown.get(id) ?? items.length <= 40) });
       for (const c of items) {
         const cb = h("input", { type: "checkbox" });
         cb.checked = chosen.has(c.seq);
         cb.disabled = !selectable(c);
-        cb.addEventListener("change", () => { cb.checked ? chosen.add(c.seq) : chosen.delete(c.seq); conflicts = null; draw(); });
-        const problem = conflicts?.find((x) => x.seq === c.seq);
+        cb.addEventListener("change", () => { choose([c], cb.checked); });
+        const problem = problems.get(c.seq);
         list.append(h("label", { class: `change-row${c.reverted ? " done" : ""}` }, cb,
           h("div", {}, h("div", { class: "mono small" }, c.displayPath),
             h("div", { class: "small muted" }, KIND[c.kind], c.relinked ? " · links were updated" : "", c.reverted ? " · already undone" : "", !c.originalAvailable && c.kind !== "added" ? " · original missing" : ""),
-            problem ? h("div", { class: "small", style: "color:var(--caution)" }, PROBLEM[problem.problem]) : null),
+            problem ? h("div", { class: "small", style: "color:var(--caution)" }, PROBLEM[problem]) : null),
           h("span", { class: "meta" }, c.meta.isDir ? `${c.meta.fileCount} files · ` : "", bytes(c.meta.size), c.meta.modified ? ` · ${when(new Date(c.meta.modified * 1000).toISOString())}` : "")));
       }
-      const toggleBtn = h("button", { class: "btn small", onclick: () => { list.hidden = !list.hidden; toggleBtn.textContent = list.hidden ? "Show" : "Hide"; } }, list.hidden ? "Show" : "Hide");
+      const toggleBtn = h("button", { class: "btn small", "aria-label": `Show or hide ${label}`, onclick: () => { list.hidden = !list.hidden; shown.set(id, !list.hidden); toggleBtn.textContent = list.hidden ? "Show" : "Hide"; } }, list.hidden ? "Show" : "Hide");
       body.append(h("div", { class: "group-head" }, all, h("strong", {}, label), h("span", { class: "muted small" }, `${plural(items.length, "change")} · ${bytes(total)}`), h("span", { style: "margin-left:auto" }, toggleBtn)), list);
     }
     status.textContent = chosen.size ? `${plural(chosen.size, "change")} selected (${bytes(changes.filter((c) => chosen.has(c.seq)).reduce((s, c) => s + c.meta.size, 0))})` : "Nothing selected";
@@ -167,7 +184,7 @@ export async function renderPicker(view: HTMLElement, id: string): Promise<void>
   groupSel.addEventListener("change", () => { grouping = groupSel.value; draw(); });
   const search = h("input", { type: "search", "aria-label": "Filter by name or path", placeholder: "Filter by name or path", style: "flex:1;min-width:200px" });
   search.addEventListener("input", () => { filter = search.value; draw(); });
-  const selAll = h("button", { class: "btn small", onclick: () => { for (const c of visible().filter(selectable)) chosen.add(c.seq); conflicts = null; draw(); } }, "Select all shown");
+  const selAll = h("button", { class: "btn small", onclick: () => { choose(visible().filter(selectable), true); } }, "Select all shown");
   const selNone = h("button", { class: "btn small", onclick: () => { chosen.clear(); conflicts = null; draw(); } }, "Clear");
 
   view.append(

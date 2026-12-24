@@ -16,6 +16,8 @@
 // =============================================================================
 
 use crate::error::{Result, RoadieError};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
@@ -115,15 +117,45 @@ pub fn nfc(s: &str) -> String {
     }
 }
 
-/// The name in `dir` that is `name` spelled with the other Unicode form.
-fn equivalent_name(dir: &Path, name: &str) -> Option<String> {
-    let want = nfc(name);
-    fs::read_dir(dir).ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).find(|n| !n.is_ascii() && nfc(n) == want)
+/// A spelling that's equal for names this computer's drives usually treat
+/// as the same: accents in one form, and capitals ignored on macOS and
+/// Windows.
+pub fn name_key(s: &str) -> String {
+    let n = nfc(s);
+    if cfg!(any(windows, target_os = "macos")) {
+        n.to_lowercase()
+    } else {
+        n
+    }
+}
+
+/// The accented names in each folder, so a folder is listed once however
+/// many files go into it. Only valid while those folders don't change.
+#[derive(Default)]
+pub struct NameCache(RefCell<HashMap<PathBuf, HashMap<String, String>>>);
+
+impl NameCache {
+    /// The name in `dir` that is `name` spelled with the other Unicode form.
+    fn equivalent(&self, dir: &Path, name: &str) -> Option<String> {
+        let mut folders = self.0.borrow_mut();
+        let names = folders.entry(dir.to_path_buf()).or_insert_with(|| {
+            let all = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+            all.filter(|n| !n.is_ascii()).map(|n| (nfc(&n), n)).collect()
+        });
+        names.get(&nfc(name)).cloned()
+    }
+}
+
+/// `safe_destination_with` for a single path.
+pub fn safe_destination(base: &Path, relative: &str) -> Result<PathBuf> {
+    safe_destination_with(base, relative, Some(&NameCache::default()))
 }
 
 /// `base` joined with `relative`, refusing any link (symlink, junction)
 /// on the way. Parts that don't exist yet are fine; they'll be created.
-pub fn safe_destination(base: &Path, relative: &str) -> Result<PathBuf> {
+/// `names`: None when `base` is a new folder that only gets checked names,
+/// so there can't be another spelling to look for.
+pub fn safe_destination_with(base: &Path, relative: &str, names: Option<&NameCache>) -> Result<PathBuf> {
     let parts = validate_relative(relative)?;
     if file_kind(base) == FileKind::Link {
         return Err(RoadieError::UnsafePath(base.display().to_string()));
@@ -143,7 +175,7 @@ pub fn safe_destination(base: &Path, relative: &str) -> Result<PathBuf> {
         // Already here under the other Unicode spelling: use that file or
         // folder rather than adding a lookalike beside it.
         if !part.is_ascii() && file_kind(&current) == FileKind::Missing {
-            if let Some(n) = equivalent_name(&parent, &part) {
+            if let Some(n) = names.and_then(|c| c.equivalent(&parent, &part)) {
                 current = parent.join(n);
             }
         }
@@ -158,12 +190,12 @@ pub fn safe_destination(base: &Path, relative: &str) -> Result<PathBuf> {
     Ok(current)
 }
 
-/// Normal-form components (lexical), case-folded on Windows/macOS where
-/// file systems are usually case-insensitive.
+/// Normal-form components (lexical), with accents in one form and capitals
+/// ignored: for refusing places, where a false match is the safe mistake.
 fn norm(path: &Path) -> Vec<String> {
     path.components()
         .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().to_lowercase()),
+            Component::Normal(s) => Some(nfc(&s.to_string_lossy()).to_lowercase()),
             Component::Prefix(p) => Some(p.as_os_str().to_string_lossy().to_lowercase()),
             _ => None,
         })

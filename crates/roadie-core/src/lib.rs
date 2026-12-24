@@ -43,6 +43,7 @@ pub mod space;
 pub mod speed;
 pub mod support;
 pub mod system;
+pub mod ui;
 pub mod util;
 pub mod validate;
 

@@ -67,6 +67,32 @@ pub fn sha256_file_progress(path: &Path, progress: &Progress, cancel: &Cancel) -
     Ok(util::hex(&hasher.finalize()))
 }
 
+/// Like [`sha256_file_progress`], but a file whose size and date haven't
+/// changed since this Roadie last read it isn't read again. For comparing
+/// only: files Roadie writes are always verified by reading them. A file
+/// changed in the last few seconds isn't remembered (its date could stay
+/// the same through another change).
+pub fn sha256_remembered(path: &Path, progress: &Progress, cancel: &Cancel) -> Result<String> {
+    type Seen = std::collections::HashMap<PathBuf, (u64, std::time::SystemTime, String)>;
+    static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
+    let facts = || std::fs::metadata(path).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+    let before = facts();
+    if let (Some((size, date)), Some(seen)) = (before, SEEN.lock().unwrap_or_else(|p| p.into_inner()).as_ref()) {
+        if let Some((_, _, sha)) = seen.get(path).filter(|(s, d, _)| (*s, *d) == (size, date)) {
+            progress.add_bytes(size);
+            return Ok(sha.clone());
+        }
+    }
+    let sha = sha256_file_progress(path, progress, cancel)?;
+    if let Some((size, date)) = before.filter(|b| facts() == Some(*b)) {
+        if date.elapsed().is_ok_and(|age| age.as_secs() >= 5) {
+            let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+            seen.get_or_insert_with(Seen::new).insert(path.to_path_buf(), (size, date, sha.clone()));
+        }
+    }
+    Ok(sha)
+}
+
 /// Copies `from` to a new file `to` while hashing (each byte read once).
 /// The copy is flushed to disk. Returns (sha256, bytes).
 pub fn copy_hashing(from: &Path, to: &Path, progress: &Progress, cancel: &Cancel) -> Result<(String, u64)> {

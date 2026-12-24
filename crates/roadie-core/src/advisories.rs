@@ -487,7 +487,7 @@ pub fn program_files(paths: &[String]) -> Vec<Advisory> {
         Severity::Danger,
         format!("{} look like programs or scripts", plural(paths.len(), "file", "files")),
         format!(
-            "ProPresenter content shouldn't contain programs. They're left out unless you include them on purpose, and are never given permission to run: {}",
+            "ProPresenter content shouldn't contain programs. They're left out. Only the command-line version can include them (--include-program-files), and they never get permission to run: {}",
             short_list(paths)
         ),
         false,
@@ -638,7 +638,7 @@ pub fn workspace_styles(incoming: &[&ItemKey], here: &crate::model::Locations) -
             "import.workspaceList",
             Severity::Caution,
             "The workspace list is replaced",
-            "Importing the workspace library replaces this computer's list of local workspaces with the incoming one. Cloud workspaces here are left alone; local ones that aren't in the archive stay on disk but may stop showing in ProPresenter. Undo puts the list back.",
+            "Importing the workspace library replaces this computer's list of local workspaces with the incoming one. This computer's own local workspaces move into the restore point, and Undo brings them back. Cloud workspaces here are left alone.",
             false,
         ));
     }

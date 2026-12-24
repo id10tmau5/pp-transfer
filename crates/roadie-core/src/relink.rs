@@ -83,11 +83,11 @@ fn fields(buf: &[u8]) -> Option<Vec<Field>> {
     Some(out)
 }
 
-/// Post-order rewrite: nested messages first, then `f` is offered this
-/// message. Returns new bytes, or None when nothing changed.
 /// Offered each (message, depth); returns replacement bytes or None.
 type Rewriter<'a> = dyn FnMut(&[u8], usize) -> Option<Vec<u8>> + 'a;
 
+/// Post-order rewrite: nested messages first, then `f` is offered this
+/// message. Returns new bytes, or None when nothing changed.
 fn transform(buf: &[u8], depth: usize, f: &mut Rewriter) -> Option<Vec<u8>> {
     if depth > MAX_DEPTH {
         return None;

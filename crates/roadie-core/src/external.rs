@@ -239,17 +239,15 @@ impl<'a> ReferenceScanner<'a> {
     /// Scans; every reference is documented (missing ones too).
     pub fn scan(&self, progress: &Progress, cancel: &Cancel) -> Result<ExternalScanResult> {
         let mut files: Vec<(PathBuf, String)> = Vec::new();
-        for (root, base) in [(Root::Docs, &self.locations.docs), (Root::Support, &self.locations.support)] {
-            for f in scan::walk(base).files {
-                if in_media_folder(&f.relative) || f.size > decoders::MAX_INPUT as u64 {
-                    continue;
-                }
-                let ext = f.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-                if skip_extension(&f.path) && !(self.expand_compressed && ext == "zip") {
-                    continue;
-                }
-                files.push((f.path, format!("{}/{}", root.as_str(), f.relative)));
+        for (root, f) in scan::show_files(self.locations) {
+            if in_media_folder(&f.relative) || f.size > decoders::MAX_INPUT as u64 {
+                continue;
             }
+            let ext = f.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if skip_extension(&f.path) && !(self.expand_compressed && ext == "zip") {
+                continue;
+            }
+            files.push((f.path, format!("{}/{}", root.as_str(), f.relative)));
         }
         progress.begin(Phase::Scanning, files.len() as u64, 0);
         let mut referenced_by: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -557,13 +555,25 @@ impl ExternalOptions {
 /// Where outside files land on this computer.
 pub struct ExternalMapper<'a> {
     pub options: &'a ExternalOptions,
+    pub names: paths::NameCache,
 }
 
-impl ExternalMapper<'_> {
+/// The network share a "Songs on NAS" group name stands for, unless a
+/// connected drive really has that name (checked first; that never contacts
+/// a share).
+fn share_named(name: &str) -> Option<PathBuf> {
+    platform::network_share(name).filter(|_| platform::find_volume(name).is_none())
+}
+
+impl<'a> ExternalMapper<'a> {
+    pub fn new(options: &'a ExternalOptions) -> Self {
+        ExternalMapper { options, names: Default::default() }
+    }
+
     /// True for a group from a network share, which is only contacted once
     /// someone chooses "same place" for it.
     pub fn is_network_group(group_key: &str) -> bool {
-        group_key.strip_prefix("external/volume/").is_some_and(|n| platform::network_share(n).is_some())
+        group_key.strip_prefix("external/volume/").is_some_and(|n| share_named(n).is_some())
     }
 
     /// True when "same place" works for this group here. Reads only; never
@@ -582,7 +592,7 @@ impl ExternalMapper<'_> {
             ExternalRootTag::Boot => None,
             ExternalRootTag::Volume => {
                 let name = *comps.get(1)?;
-                let base = match platform::network_share(name) {
+                let base = match share_named(name) {
                     Some(share) => {
                         let group = format!("external/volume/{name}");
                         let chosen = self.options.placements.get(&group) == Some(&ExternalPlacement::SameLocation);
@@ -645,11 +655,11 @@ impl ExternalMapper<'_> {
                     ))
                 })?;
                 let rest: Vec<&str> = key.path.split('/').skip(used).collect();
-                paths::safe_destination(&base, &rest.join("/"))
+                paths::safe_destination_with(&base, &rest.join("/"), Some(&self.names))
             }
             ExternalPlacement::ChosenFolder => {
                 let base = self.options.chosen_folder.as_ref().ok_or_else(|| RoadieError::Unsupported("Choose a folder first.".into()))?;
-                paths::safe_destination(base, &key.path)
+                paths::safe_destination_with(base, &key.path, Some(&self.names))
             }
         }
     }
@@ -679,6 +689,16 @@ impl ExternalMapper<'_> {
             None if self.options.chosen_folder.is_some() => ExternalPlacement::ChosenFolder,
             None => ExternalPlacement::Skip,
         }
+    }
+}
+
+/// "external/volume/Drive" as people know it: "Drive “Drive”", "Movies / Videos".
+pub fn group_title(group_key: &str) -> String {
+    let parts: Vec<&str> = group_key.trim_start_matches("external/").split('/').collect();
+    match parts.as_slice() {
+        ["volume", name, ..] => format!("Drive “{name}”"),
+        [tag, ..] => ExternalRootTag::parse(tag).map(|t| t.title().to_string()).unwrap_or_else(|| tag.to_string()),
+        _ => group_key.to_string(),
     }
 }
 

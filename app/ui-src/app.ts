@@ -13,7 +13,7 @@
 
 import { api, LaunchQuestion, onEvent } from "./api.js";
 import { loadDisclaimer, renderFinePrint, requireAcceptance } from "./disclaimer.js";
-import { clock, errorBox, h, ProgressPanel } from "./dom.js";
+import { clock, errorBox, focusMain, h, modal, openModal, ProgressPanel } from "./dom.js";
 import { renderExport } from "./export.js";
 import { renderImport } from "./import.js";
 import { renderFleet, renderHome, renderProfiles, renderReadiness, renderRestore, renderSettings, renderSystems } from "./manage.js";
@@ -39,9 +39,8 @@ function launchDialog(q: LaunchQuestion): void {
   const tick = () => { timer.textContent = `No answer in ${clock(left)} cancels the launch.`; left = Math.max(0, left - 1); };
   tick();
   const interval = window.setInterval(tick, 1000);
-  const box = h("div", { class: "modal", role: "alertdialog", "aria-modal": "true", "aria-labelledby": "lg-title" });
-  const back = h("div", { class: "modal-back", id: "launch-guard" }, box);
-  const close = () => { window.clearInterval(interval); back.remove(); ProgressPanel.current?.setPaused(false); };
+  const box = modal({ id: "launch-guard", title: "lg-title", mustAnswer: true });
+  const close = () => { window.clearInterval(interval); box.remove(); ProgressPanel.current?.setPaused(false); };
   const answer = async (d: "cancelLaunch" | "openAnyway") => { close(); await api.launchAnswer(q.id, d); };
   const cancelBtn = () => h("button", { class: "btn primary", onclick: () => answer("cancelLaunch") }, "Cancel the launch (recommended)");
   const first = () => {
@@ -51,7 +50,7 @@ function launchDialog(q: LaunchQuestion): void {
       h("p", {}, "Opening ProPresenter now isn't advised. Cancel the launch to close it and let the " + q.taskWord + " carry on, then open ProPresenter when Roadie is done."),
       timer,
       h("div", { class: "row", style: "margin-top:14px" }, cancelBtn(), h("button", { class: "btn", onclick: second }, "Open it anyway (not advised)…")));
-    (box.querySelector("button.primary") as HTMLButtonElement | null)?.focus();
+    focusMain(box);
   };
   const second = () => {
     const ack = h("input", { type: "checkbox" });
@@ -67,7 +66,7 @@ function launchDialog(q: LaunchQuestion): void {
       h("div", { class: "row", style: "margin-top:14px" }, cancelBtn(), go));
   };
   first();
-  document.body.append(back);
+  openModal(box);
 }
 
 async function start(): Promise<void> {
@@ -90,13 +89,12 @@ async function start(): Promise<void> {
   const foot = document.getElementById("foot");
   if (foot) foot.textContent = `${app.i.name} ${app.i.version}`;
   document.querySelectorAll<HTMLButtonElement>(".nav").forEach((b) =>
-    b.addEventListener("click", () => {
-      if (app.busy) return;
-      void app.refresh().then(() => app.go(b.dataset.route as Route));
-    }),
+    b.addEventListener("click", () => void app.visit(b.dataset.route as Route)),
   );
   window.addEventListener("unhandledrejection", (ev) => {
-    app.view().prepend(errorBox("Something went wrong", ev.reason));
+    const box = errorBox("Something went wrong", ev.reason);
+    app.view().prepend(box);
+    box.scrollIntoView({ block: "nearest" });
   });
   if (status) status.textContent = "Ready";
   await app.go("home");

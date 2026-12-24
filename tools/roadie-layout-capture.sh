@@ -178,6 +178,24 @@ is_media_ext() {
 }
 
 # -----------------------------------------------------------------------------
+# KNOWN_TYPES: the only file types a report names. Anything else after a dot
+#   can be part of a name ("Dr. Jones", "J.Smith"), so it's counted as
+#   "(other)". Same list as in Roadie itself.  KNOWN_TYPES:begin
+# -----------------------------------------------------------------------------
+KNOWN_TYPES="
+pro pro5 pro6 pro6x pro6plx pro6pl pro6template probundle proplaylist propref
+propaths protheme sqlite sqlite3 sqlite3-wal sqlite3-shm sqlite3-journal db
+db-wal db-shm db-journal ldb sst log json xml plist yaml yml ini cfg conf
+config dat data bin bak old tmp lock cloud txt rtf rtfd doc docx pdf csv xls
+xlsx ppt pptx key html htm url webloc lnk ics srt vtt zip gz tar 7z rar mov
+mp4 m4v avi mkv mpg mpeg webm mxf hevc wmv flv ts mts m2ts mp3 m4a wav aif
+aiff aac flac ogg wma mid midi jpg jpeg png gif tif tiff heic heif bmp psd
+webp svg ico icns ai eps ttf otf ttc dfont woff woff2 exe dll bat cmd ps1 msi
+sh command app dylib so jar js py vbs
+"
+KNOWN_TYPES=" $(printf '%s' "$KNOWN_TYPES" | tr '\n' ' ') " # KNOWN_TYPES:end
+
+# -----------------------------------------------------------------------------
 # tree_report: folder tree with counts, sizes and extension histograms
 #   $1 = root, $2 = label, $3 = names policy ("anon" or "keep")
 #   Real names are kept for structural/app-made names; others become tokens.
@@ -188,7 +206,7 @@ tree_report() {
     [ -d "$root" ] || { echo "_(not present)_"; return; }
     { list_dirs "$root" | sed "s/^/D${TAB}/"
       list_files_with_sizes "$root" | sed "s/^/F${TAB}/"
-    } | awk -F'\t' -v policy="$policy" -v showNames="$SHOW_NAMES" -v maxd="$MAX_DEPTH" -v label="$label" '
+    } | awk -F'\t' -v policy="$policy" -v showNames="$SHOW_NAMES" -v maxd="$MAX_DEPTH" -v label="$label" -v known="$KNOWN_TYPES" '
     function safe(name, depth, parent,    lname, inws) {
         # Inside a workspace (UserWorkspaces/<name>/..., Workspaces/<id>/...)
         # live presentation, playlist and library names: those are only
@@ -214,7 +232,7 @@ tree_report() {
         b = f; sub(/.*\//, "", b)
         if (b !~ /\./ || b ~ /^\.[^.]*$/) return "(none)"
         sub(/.*\./, "", b); b = tolower(b)
-        if (length(b) > 12 || b !~ /^[a-z0-9_-]+$/) return "(odd)"
+        if (index(known, " " b " ") == 0) return "(other)"
         return b
     }
     $1 == "D" { dirs[$2] = 1; next }
@@ -237,13 +255,15 @@ tree_report() {
 }
 
 # -----------------------------------------------------------------------------
-# safe_ext: ".ext" for a real-looking file type, nothing otherwise
+# safe_ext: ".ext" for a known file type, nothing otherwise
 #   ("Dr. Eulogy Jones" has no file type; its end is part of a name).
 # -----------------------------------------------------------------------------
 safe_ext() {
-    local e="${1##*.}"
-    [ "$e" = "$1" ] && return 0
-    printf '%s' "$e" | grep -Eq '^[A-Za-z0-9_-]{1,12}$' && printf '.%s' "$e"
+    local e
+    e="$(printf '%s' "${1##*.}" | tr '[:upper:]' '[:lower:]')"
+    case "$KNOWN_TYPES" in
+        *" $e "*) case "$e" in *[!a-z0-9-]*|"") ;; *) printf '.%s' "$e" ;; esac ;;
+    esac
     return 0
 }
 
@@ -296,13 +316,13 @@ format_census() {
         list_files_with_sizes "$root" | grep -Ev "$APP_OWN" | while IFS="$TAB" read -r size rel; do
             name="${rel##*/}"; ext="${name##*.}"; [ "$ext" = "$name" ] && ext="(none)"
             is_media_ext "$ext" && continue
-            [ "$ext" = "(none)" ] || { ext="$(safe_ext "$name")"; ext="${ext#.}"; [ -n "$ext" ] || ext="(odd)"; }
+            [ "$ext" = "(none)" ] || { ext="$(safe_ext "$name")"; ext="${ext#.}"; [ -n "$ext" ] || ext="(other)"; }
             printf '%s\t%s\n' "$(printf '%s' "$ext" | tr '[:upper:]' '[:lower:]')" "$root/$rel"
         done
     done | awk -F'\t' '{ if (++seen[$1] <= 25) print }' | \
     while IFS="$TAB" read -r ext f; do
         printf '%s|%s\n' "$ext" "$(magic_of "$f" | sed 's/ (.*//')"
-    done | sort | uniq -c | awk '{ c = $1; sub(/^ *[0-9]+ /, ""); split($0, a, "|"); printf "- .%s → %s × %d (sampled)\n", a[1], a[2], c }'
+    done | sort | uniq -c | awk '{ c = $1; sub(/^ *[0-9]+ /, ""); split($0, a, "|"); printf "- %s%s → %s × %d (sampled)\n", (a[1] ~ /^\(/ ? "" : "."), a[1], a[2], c }'
 }
 
 # -----------------------------------------------------------------------------

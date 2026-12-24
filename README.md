@@ -75,7 +75,7 @@ Download the file for your system from [Releases](../../releases). Every release
 
 **Windows 10 (1903 or later) or Windows 11, 64-bit**
 
-1. Run the `-setup.exe` installer. It installs for your user only and doesn't need administrator rights. An `.msi` is also provided for managed installs.
+1. Run the `-setup.exe` installer. It installs for your user only and doesn't need administrator rights. An `.msi` is also provided for managed installs (not for beta releases).
 2. Windows SmartScreen may warn about an unrecognized app, because the build isn't code-signed. Click **More info ▸ Run anyway**.
 3. Roadie uses Microsoft Edge WebView2, which is built into Windows 11. On Windows 10, the installer downloads it if it's missing.
 
@@ -103,7 +103,7 @@ The first screen shows a rough time guide for exporting everything, plus a few m
    - **Advanced:** everything that exists, shown as an expandable tree, grouped **by category** (Media, Libraries, Calendar…) or **by folder** (nested the way it sits on disk). Each category and folder shows its file count and total size, and ticking it covers everything inside. Tick exactly what you want, down to single files.
    - **Everything:** all of it in one step. You confirm a warning for each machine-specific item.
 
-   In Guided and Everything, a switch adds **thumbnail previews** (left out by default). A **Not offered on purpose** note lists anything Roadie deliberately leaves out on this computer, such as ProPresenter Cloud workspaces.
+   In Guided and Everything, a switch adds **thumbnail previews** (left out by default). In Advanced they have their own row in the tree. A **Not offered on purpose** note lists anything Roadie deliberately leaves out on this computer, such as ProPresenter Cloud workspaces.
 
    Below your choices, a running total shows how many items, files and how much space you've selected. In case you're short on space or time, fine print names the big parts you could leave out, with their sizes: parts the show runs without (thumbnails, app preferences), and parts that are only optional in certain cases, such as media the other computer already has. If the destination is already known and the selection won't fit, it says so.
 2. **Outside files.** Roadie looks for media and other files the show uses from *outside* ProPresenter's folders (Dropbox, Desktop, Downloads, other drives), and you choose whether to bring them. Files that are already missing on this computer are listed too.
@@ -113,15 +113,17 @@ The first screen shows a rough time guide for exporting everything, plus a few m
 
 ### Import (on the receiving computer)
 
-1. **Open** a `.roadie` folder or its `.zip`. It is **fully verified** before you decide anything. A damaged, incomplete or altered archive is refused.
+1. **Open** a `.roadie` folder or its `.zip`. It is **fully verified** before you decide anything. A damaged, incomplete or altered archive is refused. Files the system adds when someone browses the folder (such as `.DS_Store`, or `._` files on a USB drive) are ignored, listed and never imported.
 2. **About.** See where the archive came from, a version table (source vs this computer), missing fonts and Bibles, differences in screens and audio, and any notes about moving between macOS and Windows.
-3. **Choose** what this computer should get (Guided, Advanced or Everything). The same sizes, running total and space-saving tips as on export are shown, and a heads-up appears if the selection won't fit on ProPresenter's drive here. Screen/output setup and app preferences are **never** imported unless you explicitly ask for them. If the archive stores the show differently from this computer (a classic workspace vs ProPresenter 22's workspace library), the review screen warns that ProPresenter may not show it: try it first, and use Undo if needed. If the archive holds thumbnail previews, a switch brings them along (off by default). App preferences are only offered when both computers are Macs or both are Windows, and this computer keeps its own passwords, show-folder location and identity.
+3. **Choose** what this computer should get (Guided, Advanced or Everything). The same sizes, running total and space-saving tips as on export are shown, and a heads-up appears if the selection won't fit on ProPresenter's drive here. Screen/output setup and app preferences are **never** imported unless you explicitly ask for them. If the archive stores the show differently from this computer (a classic workspace vs ProPresenter 22's workspace library), the review screen warns that ProPresenter may not show it: try it first, and use Undo if needed. If the archive holds thumbnail previews, a switch brings them along (off by default; in Advanced they have their own row). App preferences are only offered when both computers are Macs or both are Windows, and this computer keeps its own passwords, show-folder location and identity.
 4. **Outside files** (if you chose any). Choose where each group goes:
    - **The same place, adjusted for this computer's user.** For example, `~/Downloads/x` goes to this user's Downloads, Windows' Videos maps to macOS' Movies, and a drive goes to the drive with the same name. ProPresenter stores links as "standard folder + relative path", so it usually finds the files with no extra setup.
    - **A folder I choose.** The folder structure is kept.
    - **Don't bring them.**
 
    Outside files never go into system folders, `~/Library`, `AppData` or hidden folders, and can never be "cleared". For files from a network share, *The same network share* is offered too. Roadie doesn't contact a share unless you choose that.
+
+   If the drive, share or folder can't be reached, Roadie says which files won't come in, and you can connect it and compare again, or choose a folder instead.
 5. **Existing files.** Roadie compares the archive with this computer and shows what already exists. For each item, choose one of:
    - **Replace changed files:** identical files and files that only exist here stay untouched.
    - **Keep this computer's files:** only add what's missing.
@@ -130,7 +132,9 @@ The first screen shows a rough time guide for exporting everything, plus a few m
 
    The **workspace library** can't be merged, because it's one database. *Keep* leaves this computer's library exactly as it is, and *Replace* swaps the whole library.
 
-   If nothing in the archive would take the place of what's here (for example, because every file was left out as a program), *Clear out and replace* leaves this computer's files alone and says so.
+   If nothing in the archive would take the place of what's here (for example, because every file was left out as a program), *Clear out and replace* leaves this computer's files alone and says so. A file never takes the place of a folder with the same name: it's left out and listed.
+
+   Databases move together with their side files (`-wal`, `-shm`, `-journal`), so one computer's database never meets another's leftovers. If any part of the workspace library would have to be left out, none of it is imported.
 
    You can also save an **extra backup copy** of everything that's about to change, to Dropbox or a drive.
 6. **Review.** See exactly what will happen, how long it should take, the free-space table, and every warning.
@@ -180,7 +184,7 @@ The list works like this:
 - **Group them** by show/item, category, folder, type of change, original drive, created date, modified date, file type, size or owner (owner is best effort). You can also filter by name.
 - Tick single files, folders or whole groups.
 - **Check selected** warns about anything edited or deleted since the import. Those edits aren't lost: the current versions are saved in the new restore point first.
-- **Undo selected…** puts back only those. The rest stays as it is. The restore point shows *Partly undone*, and **Undo the rest** finishes the job later. If an undo can't put something back (a file is locked, say), the restore point also stays *Partly undone* and the undo can simply be tried again.
+- **Undo selected…** puts back only those. A file always goes back to exactly how it was before the import, and the workspace library goes back as a whole. The rest stays as it is. The restore point shows *Partly undone*, and **Undo the rest** finishes the job later. If an undo can't put something back (a file is locked, say), the restore point also stays *Partly undone* and the undo can simply be tried again.
 - **Copy out for inspection…** copies the originals to a folder you choose, without touching ProPresenter. If you want to compare, it can also copy the current versions into side-by-side `before/` and `after/` folders, with a checksum list and a short report.
 
 Clear-and-replace imports save files one by one, so any single file can come back.
@@ -238,9 +242,9 @@ These are **off by default**, marked **EXPERIMENTAL** in the app, and turned on 
 
 ### Profiles and systems
 
-- **Profiles** save an export, an import, or an export + import pair. Import profiles are saved by category, so they work with future archives. They're kept in Roadie's own folder (**Settings ▸ Folders ▸ Show Roadie's folder**, in `Profiles`). You can save a copy of the `.roadieprofile` file to Dropbox and add it on another computer. Guided answers aren't stored, only what they chose, so a Guided export opens again as Advanced with the same items ticked.
+- **Profiles** save an export, an import, or an export + import pair. A profile counts for the one start you press; the screen shows its name, with **Don't use it** to drop it. If parts of a category were handled differently, the most careful answer is saved. Import profiles are saved by category, so they work with future archives. They're kept in Roadie's own folder (**Settings ▸ Folders ▸ Show Roadie's folder**, in `Profiles`). You can save a copy of the `.roadieprofile` file to Dropbox and add it on another computer. Guided answers aren't stored, only what they chose, so a Guided export opens again as Advanced with the same items ticked.
 - **Systems** remembers every computer you've exchanged archives with: nickname, role (main / secondary / portable…), favorite, trusted, and "wired the same as this computer". Trusted only hides the "unfamiliar source" note. It never skips a safety check.
-- **Hiding notes.** Informational notes have a "Don't show this again on this computer" option, which you can undo in Settings. Serious warnings (version risks, screen setup, program files, failed checks) can't be hidden.
+- **Hiding notes.** Informational notes have a "Don't show this note again on this computer" option, which you can undo in Settings. Serious warnings (version risks, screen setup, program files, failed checks) can't be hidden.
 
 ---
 
@@ -250,7 +254,7 @@ These are **off by default**, marked **EXPERIMENTAL** in the app, and turned on 
 
 - **Restore point on every import.** Each change is written to an append-only, `fsync`'d journal *before* it happens, and every file that gets overwritten or removed is saved into the restore point first. Moves across drives are verified copy-then-delete.
 - **Automatic rollback** on any error or cancel. If the computer loses power or the app is killed mid-import, Roadie notices at the next launch and offers to roll back. An interrupted *undo* is finished instead.
-- **Undo can itself be undone.** Reverting creates its own restore point.
+- **Undo can itself be undone.** Reverting creates its own restore point. If there isn't room to copy the originals back, they're moved back instead, which needs no extra space on the same drive.
 - **Repairs are safe too.** An export repair builds a new archive beside the old one and swaps it in only once it verifies. An import repair has its own restore point and undoes itself if anything fails to verify.
 - **No automatic deletion.** Restore points are never deleted automatically. Only you can delete one, and you have to confirm.
 - **Still keep your own backups.** None of this replaces a real backup of each computer. See the [Disclaimer](#disclaimer).
@@ -270,7 +274,7 @@ These are **off by default**, marked **EXPERIMENTAL** in the app, and turned on 
 **Hardening:**
 
 - **Paths.** Archive paths can't contain `..`, absolute paths, drive letters or control characters. They can't pass through symbolic links or junctions, and they can't leave the allowed folders. Zip entries are checked *before* extraction ("zip slip"), as are their sizes.
-- **No surprise files.** Archives with extra, missing or changed files, links or special files are rejected, and so are items whose names point at a folder Roadie never touches. Files that look like programs (`#!` scripts, Mac, Windows or Linux programs, and script or installer types such as `.bat`, `.ps1`, `.command` or `.pkg`) are flagged and left out by default, and imported files are never made executable.
+- **No surprise files.** Archives with extra, missing or changed files, links or special files are rejected, and so are items whose names point at a folder Roadie never touches. Files that look like programs (`#!` scripts, Mac, Windows or Linux programs, and script or installer types such as `.bat`, `.ps1`, `.command` or `.pkg`) are flagged and left out, and only the command line can include them (`--include-program-files`). Imported files are never made executable. System clutter such as `.DS_Store` is the one exception to "no extra files": it's ignored, never imported.
 - **Outside files stay out of system folders.** With *Same place*, an outside file can't land in a hidden folder, `Library` or `AppData` (where startup items live); choose a folder instead.
 - **Preferences.** On a Mac, only ProPresenter's own domains are accepted, the file must be a real property list, and it's applied through macOS `defaults`. Passwords, the cloud-collaboration identity (`CRDTPeerIdentifier`) and updater state are removed before export, and on import the receiving Mac keeps its own values; if that can't be done safely, nothing is changed. Settings that belong to one computer (its network name, crash-report ID, license acceptance) stay with that computer too. The receiving computer also keeps its own show-folder settings (`applicationShowDirectory`, `userWorkspaces`), so each computer keeps ProPresenter pointed at its own folders. On Windows, the network, communications, services (sign-ins) and display preference files and `PathSettings.proPaths` stay behind, and **Clear & replace** never removes them. Preferences only move between computers of the same kind.
 - **Never touched.** ProPresenter's program files (`Helpers`), caches, crash logs, Bibles, its license (`Registration`) and ProPresenter Cloud workspaces are never offered, and archives that try to write there are rejected. **Clear & replace** never clears a cloud workspace on the receiving computer.
@@ -340,7 +344,8 @@ On Windows, use the same commands with Windows paths, for example `roadie-pp exp
 - **Labels:** `--name` and `--notes` on export end up in the archive and its `PROVENANCE.txt`.
 - **Other folders:** `--docs-dir` and `--support-dir` point Roadie at ProPresenter folders somewhere other than the usual place. In the app, that's **Settings ▸ Folders**. `layout --depth <n>` sets how deep the layout report goes.
 - **Typos are refused.** An option that a command doesn't know, a missing value or an extra word stops the command instead of being ignored.
-- **Ctrl-C stops safely.** A partial archive is removed, and a half-done import or undo is put in order first. Pressing it again quits at once.
+- **Ctrl-C stops safely**, also while Roadie asks about ProPresenter being opened. A partial archive is removed, and a half-done import is rolled back; a stopped undo says how far it got and can be finished later. Pressing it again quits at once.
+- **Exit codes.** 0 means it worked, 1 means it didn't (or you didn't confirm), and 130 means it was stopped with Ctrl-C.
 - **Experimental flags** (all off unless given): `--read-compressed` (scan inside compressed files), `--include-fonts` (export), `--update-links` (import), `--check-license` (readiness and export).
 - **`--json`** prints machine-readable output for `scan` (and `scan --external`), `verify`, `inspect`, `readiness`, `restore list`, `restore show`, `profiles` and `systems`.
 - **The disclaimer comes first.** The first command on a computer prints it and asks you to type `ACCEPT`. Scripts can pass `--accept-disclaimer`, and `roadie-pp disclaimer` shows it any time (`--accept` accepts it).
@@ -371,11 +376,11 @@ You need Rust 1.89 or newer and Node.js 20 or newer. On Linux, building the app 
 ```bash
 cargo test --workspace                 # engine tests (real file operations in temp folders)
 cargo build --release -p roadie-cli    # target/release/roadie-pp
-cd app && npm ci && npx tauri build    # the desktop app for this system (.app/.dmg or .exe/.msi)
+(cd app && npm ci && npx tauri build)  # the desktop app for this system (.app/.dmg or .exe/.msi)
 
 # Interface tests (headless Chromium on top of the real engine)
 cargo build -p roadie-core --example ui_bridge
-cd app && npx playwright install chromium && npm run build:ui && npm run test:ui
+(cd app && npx playwright install chromium && npm run build:ui && npm run test:ui)
 
 python3 design/make_brand.py           # rebuild the icon and logo (see design/README.md)
 ```

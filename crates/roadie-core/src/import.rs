@@ -36,7 +36,7 @@ use crate::paths::{self, file_kind, FileKind};
 use crate::relink::{self, RelinkSummary};
 use crate::restore::{self, ChangeWriter, Op, RestorePoint, RestorePointInfo, RestoreReason, RestoreStatus};
 use crate::scan;
-use crate::settings::{ConflictPolicy, TransferMode};
+use crate::settings::ConflictPolicy;
 use crate::space::{self, SpaceNeed, SpaceReport};
 use crate::speed;
 use crate::support::{self, Cancel, KeepAwake, Phase, Progress, RunLock, RunLog};
@@ -90,13 +90,13 @@ pub struct PlanGroup {
 
 /// "x.sqlite3-wal" -> "x.sqlite3" (SQLite's side files).
 fn database_of(name: &str) -> Option<&str> {
-    DATABASE_SIDES.iter().find_map(|s| name.strip_suffix(s)).filter(|b| !b.is_empty())
+    restore::DATABASE_SIDES.iter().find_map(|s| name.strip_suffix(s)).filter(|b| !b.is_empty())
 }
-const DATABASE_SIDES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 impl PlanGroup {
+    /// What was chosen, which can be one part of the archive's item.
     pub fn category(&self) -> ItemCategory {
-        self.item.category
+        scan::category_for(&self.key)
     }
     fn count(&self, s: FileState) -> usize {
         self.files.iter().filter(|f| f.state == s).count()
@@ -145,12 +145,12 @@ impl PlanGroup {
     /// Existing files that will move into the restore point.
     pub fn displaced_count(&self) -> usize {
         match self.effective() {
-            ConflictPolicy::Skip | ConflictPolicy::KeepExisting => 0,
+            ConflictPolicy::Skip => 0,
+            ConflictPolicy::KeepExisting => self.stale.len(),
             ConflictPolicy::Replace => self.changed_count() + self.blocked_count() + self.stale.len(),
-            ConflictPolicy::ClearAndReplace if self.destination_exists => {
-                self.changed_count() + self.identical_count() + self.blocked_count() + self.existing_only.len()
+            ConflictPolicy::ClearAndReplace => {
+                self.files.iter().filter(|f| f.state != FileState::New).count() + self.existing_only.len() + self.stale.len()
             }
-            ConflictPolicy::ClearAndReplace => 0,
         }
     }
 
@@ -158,16 +158,16 @@ impl PlanGroup {
     pub fn displaced_bytes(&self) -> u64 {
         let size = |p: &PathBuf| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
         let size_here = |f: &PlannedFile| size(&f.destination);
+        let stale: u64 = self.stale.iter().map(size).sum();
         match self.effective() {
-            ConflictPolicy::Skip | ConflictPolicy::KeepExisting => 0,
+            ConflictPolicy::Skip => 0,
+            ConflictPolicy::KeepExisting => stale,
             ConflictPolicy::Replace => {
-                self.files.iter().filter(|f| matches!(f.state, FileState::Changed | FileState::Blocked)).map(size_here).sum::<u64>()
-                    + self.stale.iter().map(size).sum::<u64>()
+                self.files.iter().filter(|f| matches!(f.state, FileState::Changed | FileState::Blocked)).map(size_here).sum::<u64>() + stale
             }
-            ConflictPolicy::ClearAndReplace if self.destination_exists => {
-                self.files.iter().filter(|f| f.state != FileState::New).map(size_here).sum::<u64>() + self.existing_only_bytes
+            ConflictPolicy::ClearAndReplace => {
+                self.files.iter().filter(|f| f.state != FileState::New).map(size_here).sum::<u64>() + self.existing_only_bytes + stale
             }
-            ConflictPolicy::ClearAndReplace => 0,
         }
     }
 
@@ -211,6 +211,15 @@ pub struct ImportPlan {
     /// Items set to Clear & replace that would have written nothing: left
     /// alone, so what's here isn't emptied.
     pub clear_refused: Vec<String>,
+    /// Outside files that have nowhere to go: the chosen drive, share or
+    /// folder isn't there. Nothing of these is imported.
+    pub unplaced: Vec<String>,
+    /// Incoming files left out because a folder with that name is here. A
+    /// file never takes a folder's place.
+    pub in_the_way: Vec<String>,
+    /// The workspace library, when part of it would be left out: not
+    /// imported at all, because its files only work together.
+    pub library_incomplete: Vec<String>,
 }
 
 impl ImportPlan {
@@ -343,7 +352,7 @@ fn file_state(dest: &Path, size: u64, hash: &str, stop: &Path, progress: &Progre
             if here != size {
                 return skip(FileState::Changed);
             }
-            Ok(if support::sha256_file_progress(dest, progress, cancel)? != hash { FileState::Changed } else { FileState::Identical })
+            Ok(if support::sha256_remembered(dest, progress, cancel)? != hash { FileState::Changed } else { FileState::Identical })
         }
         _ => skip(FileState::Blocked),
     }
@@ -365,32 +374,35 @@ pub fn plan(
     // Thumbnails chosen by their own key stay chosen when their workspace
     // is chosen too.
     let thumbs: Vec<String> =
-        selection.iter().filter(|k| scan::category_for(k) == ItemCategory::Thumbnails).map(|k| format!("{k}/")).collect();
+        selection.iter().filter(|k| scan::category_for(k) == ItemCategory::Thumbnails).map(|k| k.to_string()).collect();
+    let thumb_chosen =
+        |p: &str| thumbs.iter().any(|t| p.strip_prefix(t.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
     let windows = Platform::current() == Platform::Windows;
     let programs: BTreeSet<&String> = archive.program_files.iter().collect();
-    let mapper = ExternalMapper { options: &o.external };
+    let mapper = ExternalMapper::new(&o.external);
+    let names = paths::NameCache::default();
     let mut excluded = Vec::new();
     let mut skipped_names = Vec::new();
     let mut thumbnails_left_out = 0u64;
     let mut kept_private = Vec::new();
     let mut clear_refused = Vec::new();
+    let (mut unplaced, mut in_the_way, mut library_incomplete) = (Vec::new(), Vec::new(), Vec::new());
     let mut place = PlaceCheck::new(engine);
     let mut groups = Vec::new();
-    let total: usize = keys.iter().map(|k| archive.files_under(k).len()).sum();
-    let total_bytes: u64 = keys
-        .iter()
-        .flat_map(|k| archive.files_under(k))
-        .map(|(p, _)| std::fs::metadata(archive.payload_file(&p)).map(|m| m.len()).unwrap_or(0))
-        .sum();
+    let incoming_files: Vec<Vec<(String, String)>> = keys.iter().map(|k| archive.files_under(k)).collect();
+    let total: usize = incoming_files.iter().map(Vec::len).sum();
+    let total_bytes: u64 =
+        incoming_files.iter().flatten().map(|(p, _)| std::fs::metadata(archive.payload_file(p)).map(|m| m.len()).unwrap_or(0)).sum();
+    let items: HashMap<&ItemKey, &ManifestItem> = archive.manifest.items.iter().map(|i| (&i.key, i)).collect();
     progress.begin(Phase::Planning, total as u64, total_bytes);
 
-    for key in &keys {
-        let item = archive
-            .manifest
-            .item_containing(key)
+    for (key, incoming_here) in keys.iter().zip(incoming_files) {
+        let item = key
+            .containing()
+            .find_map(|k| items.get(&k).copied())
             .cloned()
             .ok_or_else(|| RoadieError::ArchiveInvalid(format!("{key} isn't in this archive.")))?;
-        if item.key != *key && archive.files_under(key).is_empty() {
+        if item.key != *key && incoming_here.is_empty() {
             return Err(RoadieError::ArchiveInvalid(format!("{key} isn't in this archive.")));
         }
         if windows {
@@ -405,7 +417,7 @@ pub fn plan(
             return Err(RoadieError::Unsupported("Preferences can only be imported on a Mac.".into()));
         }
         // Preferences describe one kind of computer: Mac to Mac, Windows to Windows.
-        if item.category == ItemCategory::Preferences && archive.manifest.source.platform != Platform::current() {
+        if scan::category_for(key) == ItemCategory::Preferences && archive.manifest.source.platform != Platform::current() {
             return Err(RoadieError::Unsupported(format!(
                 "{key} holds {} preferences, which only work on a computer of the same kind.",
                 archive.manifest.source.platform.title()
@@ -421,8 +433,9 @@ pub fn plan(
             match mapper.base_folder(&group, placement) {
                 Some(b) => (b, Some(placement)),
                 None => {
-                    for _ in archive.files_under(key) {
-                        progress.advance(1, "");
+                    progress.advance(incoming_here.len() as u64, "");
+                    if placement != ExternalPlacement::Skip {
+                        unplaced.push(external::group_title(&group));
                     }
                     groups.push(PlanGroup {
                         key: key.clone(),
@@ -441,7 +454,7 @@ pub fn plan(
                 }
             }
         } else {
-            (engine.locations.safe_path_for(key)?, None)
+            (engine.locations.safe_path_for(key, &names)?, None)
         };
         if key.root != Root::External {
             if scan::is_cloud_workspace(&base) {
@@ -457,16 +470,17 @@ pub fn plan(
         // only come with include_thumbnails.
         let thumbs_wanted = o.include_thumbnails || scan::category_for(key) == ItemCategory::Thumbnails;
 
+        let left_out_before = excluded.len() + skipped_names.len() + in_the_way.len();
         let mut planned = Vec::new();
         let mut incoming = BTreeSet::new();
-        for (path, hash) in archive.files_under(key) {
+        for (path, hash) in incoming_here {
             cancel.check()?;
             progress.advance(1, &path);
             if programs.contains(&path) && !o.include_program_files {
                 excluded.push(path);
                 continue;
             }
-            if !thumbs_wanted && is_thumbnail_payload(&path) && !thumbs.iter().any(|t| path.starts_with(t)) {
+            if !thumbs_wanted && is_thumbnail_payload(&path) && !thumb_chosen(&path) {
                 thumbnails_left_out += 1;
                 continue;
             }
@@ -483,8 +497,12 @@ pub fn plan(
             let file_key = ItemKey::parse(&path)?;
             let dest = match placement {
                 Some(p) => mapper.destination(&file_key, p)?,
-                None => engine.locations.safe_path_for(&file_key)?,
+                None => engine.locations.safe_path_for(&file_key, &names)?,
             };
+            if file_kind(&dest) == FileKind::Dir {
+                in_the_way.push(path);
+                continue;
+            }
             if let Some(why) = place.problem(engine, key.root, &dest) {
                 if key.root == Root::External {
                     skipped_names.push((path, why));
@@ -492,7 +510,7 @@ pub fn plan(
                 }
                 return Err(RoadieError::UnsafePath(format!("{path} {why}")));
             }
-            incoming.insert(dest.clone());
+            incoming.insert(paths::name_key(&dest.to_string_lossy()));
             let source = archive.payload_file(&path);
             let size = std::fs::metadata(&source).map(|m| m.len()).unwrap_or(0);
             let stop = base.parent().unwrap_or(&base).to_path_buf();
@@ -511,20 +529,18 @@ pub fn plan(
                 }
             }
         }
-        for (dest, state) in here.iter().filter(|(_, s)| *s != FileState::New) {
-            let name = dest.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            for side in DATABASE_SIDES {
-                let p = dest.with_file_name(format!("{name}{side}"));
-                if *state != FileState::Blocked && !incoming.contains(&p) && file_kind(&p) == FileKind::File {
-                    stale.push(p);
-                }
-            }
+        // That includes one left behind with no database: SQLite would replay
+        // it into the new one. With "keep", only new files' leftovers go.
+        let taken = |state: FileState| state != FileState::Blocked && (policy != ConflictPolicy::KeepExisting || state == FileState::New);
+        for (dest, _) in here.iter().filter(|(_, s)| taken(*s)) {
+            stale.extend(restore::database_sides(dest).into_iter().filter(|p| !incoming.contains(&paths::name_key(&p.to_string_lossy()))));
         }
         let mut existing_only = Vec::new();
         let mut existing_only_bytes = 0;
         if placement.is_none() && file_kind(&base) == FileKind::Dir {
             for f in scan::walk(&base).files {
-                if !incoming.contains(&f.path) && !crate::restore::is_private_pref(&f.path) {
+                let listed = incoming.contains(&paths::name_key(&f.path.to_string_lossy())) || stale.contains(&f.path);
+                if !listed && !crate::restore::is_private_pref(&f.path) {
                     existing_only.push(f.relative);
                     existing_only_bytes += f.size;
                 }
@@ -548,10 +564,26 @@ pub fn plan(
             clear_refused.push(key.to_string());
             group.policy = ConflictPolicy::Skip;
         }
+        // Half a library is worse than none.
+        if library && excluded.len() + skipped_names.len() + in_the_way.len() > left_out_before && group.effective() != ConflictPolicy::Skip
+        {
+            library_incomplete.push(key.to_string());
+            group.policy = ConflictPolicy::Skip;
+        }
         groups.push(group);
     }
     progress.finish_phase();
-    Ok(ImportPlan { groups, excluded_program_files: excluded, skipped_names, thumbnails_left_out, kept_private, clear_refused })
+    Ok(ImportPlan {
+        groups,
+        excluded_program_files: excluded,
+        skipped_names,
+        thumbnails_left_out,
+        kept_private,
+        clear_refused,
+        unplaced,
+        in_the_way,
+        library_incomplete,
+    })
 }
 
 // MARK: - Space ----------------------------------------------------------------------
@@ -651,7 +683,6 @@ pub fn check_space(engine: &Engine, plan: &ImportPlan, extra_backup: Option<&Pat
 pub struct ImportRequest<'a> {
     pub archive: &'a ValidatedArchive,
     pub plan: ImportPlan,
-    pub mode: TransferMode,
     pub extra_backup_folder: Option<PathBuf>,
     pub dry_run: bool,
     /// Experimental: update links to outside files that land somewhere new.
@@ -694,6 +725,10 @@ fn run_inner(engine: &Engine, req: &ImportRequest, log: &RunLog, progress: &Prog
     }
     for (p, why) in &plan.skipped_names {
         log.warn(&format!("Skipped {p}: {why}"));
+    }
+
+    for p in &plan.in_the_way {
+        log.warn(&format!("Skipped {p}: a folder with that name is already here"));
     }
 
     if let Some(folder) = &req.extra_backup_folder {
@@ -829,7 +864,7 @@ fn run_inner(engine: &Engine, req: &ImportRequest, log: &RunLog, progress: &Prog
                     )));
                 }
             }
-            Err(RoadieError::RolledBack(if err == RoadieError::Cancelled { "cancelled".into() } else { err.to_string() }))
+            Err(err.after_rollback())
         }
     }
 }
@@ -856,15 +891,24 @@ fn apply(
     let mut labels: std::collections::HashMap<PathBuf, String> = std::collections::HashMap::new();
     let mut new_fonts: Vec<PathBuf> = Vec::new();
     {
-        let mut w = ChangeWriter { rp: &mut *rp, log, progress: Some(progress) };
+        let mut w = ChangeWriter::new(&mut *rp, log, Some(progress));
         progress.begin(Phase::Applying, plan.write_count() as u64, plan.write_bytes());
         for g in plan.groups.iter().filter(|g| g.effective() != ConflictPolicy::Skip) {
             let policy = g.effective();
-            if policy == ConflictPolicy::Replace {
-                for p in g.stale.iter().filter(|p| file_kind(p) == FileKind::File) {
-                    w.displace(p, Op::Removed, cancel)?;
-                    counts.1 += 1;
-                }
+            w.unit = g.library.then(|| "library".to_string());
+            // Databases with side files go first, together with those files: at
+            // no moment is one computer's side file next to the other's database.
+            let writing = g.files_to_write();
+            let incoming: std::collections::HashSet<&Path> = g.files.iter().map(|f| f.destination.as_path()).collect();
+            let in_a_set = |f: &&&PlannedFile| {
+                let name = f.destination.file_name().unwrap_or_default().to_string_lossy();
+                database_of(&name).is_some_and(|db| incoming.contains(f.destination.with_file_name(db).as_path()))
+                    || restore::DATABASE_SIDES.iter().any(|s| incoming.contains(restore::with_suffix(&f.destination, s).as_path()))
+            };
+            let sets = writing.iter().filter(in_a_set).filter(|_| policy != ConflictPolicy::KeepExisting).map(|f| &f.destination);
+            for p in g.stale.iter().chain(sets).filter(|p| file_kind(p) == FileKind::File) {
+                w.displace(p, Op::Removed, cancel)?;
+                counts.1 += 1;
             }
             // Only ProPresenter's own item folders can ever be cleared.
             if policy == ConflictPolicy::ClearAndReplace && matches!(g.key.root, Root::Docs | Root::Support) {
@@ -887,10 +931,17 @@ fn apply(
                         counts.2 += 1;
                         continue;
                     }
-                    if existing == FileKind::File && support::sha256_file(&f.destination, cancel)? == f.sha256 {
+                    // A file never takes a folder's place, even one that
+                    // appeared after planning.
+                    if existing != FileKind::File {
+                        return Err(RoadieError::UnsafePath(f.destination.display().to_string()));
+                    }
+                    let same_size = std::fs::metadata(&f.destination).is_ok_and(|m| m.len() == f.size);
+                    let sha = if same_size { Some(support::sha256_file(&f.destination, cancel)?) } else { None };
+                    if sha.as_deref() == Some(f.sha256.as_str()) {
                         continue; // became identical since planning
                     }
-                    w.displace(&f.destination, Op::Replaced, cancel)?;
+                    w.displace_known(&f.destination, Op::Replaced, sha, cancel)?;
                     counts.1 += 1;
                 }
                 w.ensure_parents(&f.destination, policy != ConflictPolicy::KeepExisting, cancel)?;
@@ -909,6 +960,7 @@ fn apply(
                 progress.advance(1, &f.payload_path);
             }
         }
+        w.unit = None;
         progress.finish_phase();
 
         // Windows loads per-user fonts only when they're registered.
@@ -1000,17 +1052,15 @@ fn relink_moved_files(
     }
     let map = relink::mapping(&moved, &engine.locations.home);
     let mut targets = Vec::new();
-    for base in [&engine.locations.docs, &engine.locations.support] {
-        for f in scan::walk(base).files {
-            if crate::external::in_media_folder(&f.relative) || f.size > decoders::MAX_INPUT as u64 || external::skip_extension(&f.path) {
-                continue;
-            }
-            let ext = f.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if ext == "ldb" || ext == "sst" || ext == "log" {
-                continue;
-            }
-            targets.push(f.path);
+    for (_, f) in scan::show_files(&engine.locations) {
+        if crate::external::in_media_folder(&f.relative) || f.size > decoders::MAX_INPUT as u64 || external::skip_extension(&f.path) {
+            continue;
         }
+        let ext = f.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if ext == "ldb" || ext == "sst" || ext == "log" {
+            continue;
+        }
+        targets.push(f.path);
     }
     progress.begin(Phase::Relinking, targets.len() as u64, 0);
     let work = engine.paths.work().join(format!("relink-{}", util::new_id()));
@@ -1101,22 +1151,30 @@ fn make_extra_backup(
                     add(f.path, p, f.size);
                 }
             }
-            for p in &g.stale {
-                if let Some(rel) = paths::relative_path(p, &g.destination) {
-                    add(p.clone(), format!("{}/{rel}", g.key), std::fs::metadata(p).map(|m| m.len()).unwrap_or(0));
-                }
+        }
+        // Side files of the databases above (already there after a walk).
+        for (pf, side) in g.files.iter().flat_map(|f| restore::DATABASE_SIDES.map(|s| (f, s))) {
+            let p = restore::with_suffix(&pf.destination, side);
+            if g.stale.contains(&p) {
+                let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                add(p, format!("{}{side}", pf.payload_path), size);
             }
         }
-        if gf.is_empty() {
-            continue;
+        // One item per choice; a side file beside a single chosen file is an
+        // item of its own.
+        let (inside, beside): (Vec<PackageFile>, Vec<PackageFile>) =
+            gf.into_iter().partition(|f| ItemKey::parse(&f.payload_path).is_ok_and(|k| g.key.contains(&k)));
+        let mut push = |key: ItemKey, part: Vec<PackageFile>| {
+            if !part.is_empty() {
+                let bytes = part.iter().map(|f| f.size).sum();
+                items.push(ManifestItem { category: scan::category_for(&key), key, bytes, file_count: part.len() as u64 });
+                files.extend(part);
+            }
+        };
+        push(g.key.clone(), inside);
+        for f in beside {
+            push(ItemKey::parse(&f.payload_path)?, vec![f]);
         }
-        items.push(ManifestItem {
-            key: g.key.clone(),
-            category: g.category(),
-            bytes: gf.iter().map(|f| f.size).sum(),
-            file_count: gf.len() as u64,
-        });
-        files.extend(gf);
     }
     if files.is_empty() {
         log.info("Extra backup skipped: nothing here will be replaced.");
@@ -1141,6 +1199,16 @@ fn make_extra_backup(
         replace: None,
     };
     let (path, _) = export::write_package(engine, &files, &items, &[], &opts, log, progress, cancel)?;
+    // A backup nobody can open is worse than none: open it once, before
+    // anything is changed.
+    if let Err(e) = crate::validate::validate_package(&path, &path, None, log, progress, cancel) {
+        let _ = std::fs::remove_dir_all(&path);
+        return Err(if e == RoadieError::Cancelled {
+            e
+        } else {
+            RoadieError::Io(format!("The extra backup couldn't be opened again after writing it ({e}), so nothing was changed."))
+        });
+    }
     log.info(&format!("Extra backup written: {} ({})", path.display(), bytes(total)));
     Ok(Some(path))
 }
@@ -1170,6 +1238,42 @@ pub fn review_advisories(
         .map(|(p, _)| (p.clone(), p.split('/').find_map(paths::windows_name_problem).unwrap_or(PROTECTED_PLACE)))
         .collect();
     v.extend(advisories::windows_names_on_import(&names));
+    let mut left_out = |id: &str, title: &str, why: &str, what: &[String]| {
+        if !what.is_empty() {
+            let detail = format!("{why}: {}", crate::error::short_list(what));
+            v.push(advisories::Advisory::new(id, advisories::Severity::Danger, title, detail, false));
+        }
+    };
+    left_out(
+        "import.unplaced",
+        "Some outside files won't be imported",
+        "The drive, share or folder they should go to can't be reached. Connect it and compare again, or go back and choose a folder",
+        &plan.unplaced,
+    );
+    left_out(
+        "import.inTheWay",
+        "Some files won't be imported",
+        "A folder with the same name is already here, and a file never replaces a folder",
+        &plan.in_the_way,
+    );
+    left_out(
+        "import.libraryIncomplete",
+        "The workspace library won't be imported",
+        "Its files only work together, and part of it would be left out. This computer's library stays as it is",
+        &plan.library_incomplete,
+    );
+    if !archive.clutter.is_empty() {
+        v.push(advisories::Advisory::new(
+            "import.clutter",
+            advisories::Severity::Info,
+            "Extra system files in the archive are ignored",
+            format!(
+                "The system added these when the archive was copied or browsed. They aren't imported: {}",
+                crate::error::short_list(&archive.clutter)
+            ),
+            true,
+        ));
+    }
     if !plan.clear_refused.is_empty() {
         v.push(advisories::Advisory::new(
             "import.clearRefused",

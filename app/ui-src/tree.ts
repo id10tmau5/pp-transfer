@@ -14,7 +14,7 @@
 
 import { CatalogItem, CategoryInfo } from "./api.js";
 import { bytes, errorText, h } from "./dom.js";
-import { coveredBy, rememberSizes } from "./sizehint.js";
+import { above, coveredBy, isCovered, rememberSizes } from "./sizehint.js";
 
 export type Grouping = "category" | "folder";
 
@@ -127,8 +127,8 @@ export class SelectionTree {
     });
     const keys = items.map((i) => i.key);
     cb.addEventListener("change", () => {
+      this.dropInside(keys);
       for (const k of keys) {
-        this.dropInside(k);
         this.selected.delete(k);
         if (cb.checked) this.selected.add(k);
       }
@@ -145,14 +145,10 @@ export class SelectionTree {
       kids);
   }
 
-  private covered(key: string): boolean {
-    for (const s of this.selected) if (coveredBy(key, s)) return true;
-    return false;
-  }
-
-  /** Clears single picks that `key` already brings. */
-  private dropInside(key: string): void {
-    for (const s of [...this.selected]) if (coveredBy(s, key)) this.selected.delete(s);
+  /** Clears single picks that `keys` already bring. */
+  private dropInside(keys: string[]): void {
+    const chosen = new Set(keys);
+    for (const s of [...this.selected]) if (isCovered(s, chosen)) this.selected.delete(s);
   }
 
   private node(item: CatalogItem, shown?: string): HTMLElement {
@@ -192,7 +188,7 @@ export class SelectionTree {
     }
     cb.addEventListener("change", () => {
       if (cb.checked) {
-        this.dropInside(item.key);
+        this.dropInside([item.key]);
         this.selected.add(item.key);
       } else {
         this.selected.delete(item.key);
@@ -211,22 +207,19 @@ export class SelectionTree {
   }
 
   refresh(): void {
+    // Folders with something inside them picked.
+    const partly = new Set<string>();
+    for (const s of this.selected) for (const p of above(s)) if (coveredBy(s, p)) partly.add(p);
     for (const [key, r] of this.rows) {
-      const covered = this.covered(key);
+      const covered = isCovered(key, this.selected);
       r.cb.checked = covered || this.selected.has(key);
       r.cb.disabled = covered;
-      r.cb.indeterminate = !r.cb.checked && this.partly(key);
+      r.cb.indeterminate = !r.cb.checked && partly.has(key);
     }
     for (const g of this.groups.values()) {
-      const on = g.keys.filter((k) => this.selected.has(k) || this.covered(k)).length;
-      const partly = g.keys.some((k) => this.partly(k));
+      const on = g.keys.filter((k) => this.selected.has(k) || isCovered(k, this.selected)).length;
       g.cb.checked = on === g.keys.length;
-      g.cb.indeterminate = !g.cb.checked && (on > 0 || partly);
+      g.cb.indeterminate = !g.cb.checked && (on > 0 || g.keys.some((k) => partly.has(k)));
     }
-  }
-
-  /** Something inside `key` is picked, but not all of it. */
-  private partly(key: string): boolean {
-    return [...this.selected].some((s) => coveredBy(s, key));
   }
 }

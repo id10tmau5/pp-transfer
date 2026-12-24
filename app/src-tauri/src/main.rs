@@ -17,28 +17,23 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use roadie_core::advisories::{self, Advisory, VersionComparison};
-use roadie_core::archive::Manifest;
 use roadie_core::engine::Engine;
 use roadie_core::error::RoadieError;
-use roadie_core::export::{self, ExportPreflight, ExportRequest, ExportResult, PackageFile};
-use roadie_core::external::{ExternalMapper, ExternalOptions, ExternalPlacement, ExternalReference, ExternalScanResult, ReferenceScanner};
+use roadie_core::export::{ExportPreflight, ExportResult};
+use roadie_core::external::{ExternalReference, ExternalScanResult, ReferenceScanner};
 use roadie_core::fleet::{self, DriftRow, FleetSnapshot};
 use roadie_core::guard::{LaunchDecision, LaunchPrompt, TaskKind};
-use roadie_core::import::{self, ImportPlan, ImportRequest, ImportResult, PlanOptions};
-use roadie_core::model::{CatalogItem, ItemCategory, ItemKey, Locations, Platform, Root};
+use roadie_core::import::{ImportPlan, ImportResult};
+use roadie_core::model::{CatalogItem, ItemKey, Platform};
 use roadie_core::readiness::ReadinessReport;
 use roadie_core::restore::{self, RestorePointInfo};
-use roadie_core::settings::{
-    ConflictPolicy, ExperimentalFeature, KnownSystem, Profile, ProfileStore, SystemsStore, ToolSettings, TransferMode,
-};
-use roadie_core::space::SpaceReport;
+use roadie_core::settings::{ExperimentalFeature, KnownSystem, Profile, ProfileStore, SystemsStore, ToolSettings};
 use roadie_core::support::{Cancel, Progress, ProgressUpdate};
-use roadie_core::system::{self, DestinationInfo, SystemSnapshot};
-use roadie_core::validate::{self, ValidatedArchive};
-use roadie_core::{disclaimer, facts, fonts, hardware, layout, recovery, repair, scan, speed, util};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use roadie_core::system::{self, DestinationInfo};
+use roadie_core::validate::ValidatedArchive;
+use roadie_core::{disclaimer, facts, fonts, hardware, layout, recovery, repair, scan, speed, ui, util};
+use serde::Serialize;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use tauri::ipc::Channel;
@@ -83,7 +78,16 @@ impl LaunchPrompt for AppPrompt {
         }
         let q = LaunchQuestion { id: id.clone(), task, task_word: task.word(), risk: task.risk(), timeout_secs: timeout.as_secs() };
         let _ = self.app.emit_to("main", "launch-guard", q);
-        let answer = rx.recv_timeout(timeout).unwrap_or(LaunchDecision::CancelLaunch);
+        // Cancelling the task closes the question too.
+        let cancel = self.app.state::<AppState>().cancel.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let end = std::time::Instant::now() + timeout;
+        let mut answer = LaunchDecision::CancelLaunch;
+        while std::time::Instant::now() < end && !cancel.is_cancelled() {
+            if let Ok(a) = rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                answer = a;
+                break;
+            }
+        }
         self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
         let _ = self.app.emit_to("main", "launch-guard-closed", &id);
         answer
@@ -98,7 +102,7 @@ struct AppState {
     plans: Mutex<HashMap<String, ImportPlan>>,
     /// Finished exports this session: the request and the file list they
     /// used, so a repair can compare dates and sizes instead of re-reading.
-    exports: Mutex<HashMap<PathBuf, (ExportRequest, Vec<PackageFile>)>>,
+    exports: Mutex<HashMap<PathBuf, ui::MadeExport>>,
     cancel: Mutex<Cancel>,
 }
 
@@ -121,6 +125,11 @@ impl AppState {
             .get(id)
             .cloned()
             .ok_or_else(|| "That archive is no longer open. Open it again.".to_string())
+    }
+
+    fn plan(&self, id: &str) -> Res<ImportPlan> {
+        let plans = self.plans.lock().unwrap_or_else(|p| p.into_inner());
+        plans.get(id).cloned().ok_or_else(|| "Compare with this computer first.".to_string())
     }
 
     /// Rebuilds the engine after settings change (keeps this computer's identity).
@@ -180,79 +189,10 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Res<T> + Send + 'static
 
 // MARK: - App info and settings ----------------------------------------------------------
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AppInfo {
-    name: &'static str,
-    version: &'static str,
-    homepage: &'static str,
-    platform: Platform,
-    locations: Locations,
-    data_folder: PathBuf,
-    logs_folder: PathBuf,
-    settings: ToolSettings,
-    system: SystemSnapshot,
-    interrupted: Vec<RestorePointInfo>,
-    experimental: Vec<ExperimentalInfo>,
-    categories: Vec<CategoryInfo>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ExperimentalInfo {
-    id: &'static str,
-    title: &'static str,
-    summary: &'static str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CategoryInfo {
-    id: &'static str,
-    title: &'static str,
-    tier: &'static str,
-    summary: &'static str,
-    import_implication: &'static str,
-}
-
 #[tauri::command]
-async fn app_info(state: State<'_, AppState>) -> Res<AppInfo> {
+async fn app_info(state: State<'_, AppState>) -> Res<ui::AppInfo> {
     let e = state.engine();
-    blocking(move || {
-        let system = e.snapshot().clone();
-        let _ = SystemsStore::new(&e.paths).record_seen(&system, true);
-        Ok(AppInfo {
-            name: roadie_core::NAME,
-            version: roadie_core::VERSION,
-            homepage: roadie_core::HOMEPAGE,
-            platform: Platform::current(),
-            locations: e.locations.clone(),
-            data_folder: e.paths.root.clone(),
-            logs_folder: e.paths.logs.clone(),
-            settings: e.settings.clone(),
-            system,
-            interrupted: restore::interrupted(&e.paths.restore_points()),
-            experimental: ExperimentalFeature::ALL
-                .iter()
-                .map(|f| ExperimentalInfo { id: f.as_str(), title: f.title(), summary: f.summary() })
-                .collect(),
-            categories: ItemCategory::ALL
-                .iter()
-                .map(|c| CategoryInfo {
-                    id: c.as_str(),
-                    title: c.title(),
-                    tier: match c.tier() {
-                        roadie_core::model::Tier::Content => "content",
-                        roadie_core::model::Tier::Setup => "setup",
-                        roadie_core::model::Tier::Preferences => "preferences",
-                    },
-                    summary: c.summary(),
-                    import_implication: c.import_implication(),
-                })
-                .collect(),
-        })
-    })
-    .await
+    blocking(move || Ok(ui::app_info(&e))).await
 }
 
 #[tauri::command]
@@ -376,28 +316,15 @@ async fn scan_fonts(state: State<'_, AppState>, on_progress: Channel<ProgressUpd
 }
 
 #[tauri::command]
-async fn readiness(state: State<'_, AppState>, cloud_folders: Vec<String>) -> Res<ReadinessReport> {
+async fn readiness(state: State<'_, AppState>) -> Res<ReadinessReport> {
     let e = state.engine();
-    blocking(move || Ok(facts::readiness(&e, false, cloud_folders.into_iter().map(PathBuf::from).collect()))).await
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Destination {
-    title: String,
-    info: DestinationInfo,
+    blocking(move || Ok(facts::readiness(&e, false))).await
 }
 
 #[tauri::command]
-async fn destinations(state: State<'_, AppState>) -> Res<Vec<Destination>> {
+async fn destinations(state: State<'_, AppState>) -> Res<Vec<ui::Destination>> {
     let e = state.engine();
-    blocking(move || {
-        Ok(system::discover_destinations(&e.locations.home)
-            .into_iter()
-            .map(|(title, path)| Destination { title, info: system::destination_info(&path) })
-            .collect())
-    })
-    .await
+    blocking(move || Ok(ui::destinations(&e))).await
 }
 
 #[tauri::command]
@@ -405,103 +332,45 @@ async fn destination_info(path: String) -> Res<DestinationInfo> {
     blocking(move || Ok(system::destination_info(Path::new(&path)))).await
 }
 
+/// Free space on the drives an import writes to. Reads only.
+#[tauri::command]
+async fn import_rooms(state: State<'_, AppState>) -> Res<[system::FreeSpace; 2]> {
+    let e = state.engine();
+    blocking(move || Ok(ui::import_rooms(&e))).await
+}
+
 /// Rough "everything to a typical drive" estimate for the first export screen.
 #[tauri::command]
-async fn rough_export_estimate(state: State<'_, AppState>, bytes: u64, files: u64) -> Res<speed::Estimate> {
+async fn rough_export_estimate(state: State<'_, AppState>, docs_bytes: u64, support_bytes: u64, files: u64) -> Res<speed::Estimate> {
     let e = state.engine();
-    blocking(move || {
-        let store = speed::ensure_measured(&e.paths, &[e.locations.docs.as_path()], &[]);
-        Ok(speed::estimate_export(&store, &[(e.locations.docs.as_path(), bytes)], files, None, false, e.settings.engine.verify_after_write))
-    })
-    .await
+    blocking(move || Ok(ui::rough_export_estimate(&e, docs_bytes, support_bytes, files))).await
 }
 
 // MARK: - Export ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ExportArgs {
-    selection: Vec<String>,
-    destination: String,
-    package_name: Option<String>,
-    notes: Option<String>,
-    also_zip: bool,
-    dry_run: bool,
-    mode: TransferMode,
-    external_references: Vec<ExternalReference>,
-    /// Experimental font transfer: include these font files.
-    font_references: Vec<ExternalReference>,
-}
-
-fn export_request(a: ExportArgs) -> Res<ExportRequest> {
-    let selection = a.selection.iter().map(|s| ItemKey::parse(s)).collect::<Result<Vec<_>, _>>().map_err(err)?;
-    let mut req = ExportRequest::new(selection, PathBuf::from(a.destination));
-    req.package_name = a.package_name.filter(|n| !n.trim().is_empty());
-    req.notes = a.notes.filter(|n| !n.trim().is_empty());
-    req.also_zip = a.also_zip;
-    req.dry_run = a.dry_run;
-    req.mode = a.mode;
-    req.external_references = a.external_references;
-    req.external_references.extend(a.font_references.into_iter().map(|mut f| {
-        f.included = true;
-        f
-    }));
-    Ok(req)
-}
-
 #[tauri::command]
-async fn export_preflight(state: State<'_, AppState>, args: ExportArgs) -> Res<ExportPreflight> {
+async fn export_preflight(state: State<'_, AppState>, args: ui::ExportArgs) -> Res<ExportPreflight> {
     let e = state.engine();
-    blocking(move || {
-        let req = export_request(args)?;
-        let mut pf = export::preflight(&e, &req, &roadie_core::support::RunLog::null()).map_err(err)?;
-        pf.advisories = advisories::visible(&pf.advisories, &e.settings.suppressed_advisories);
-        Ok(pf)
-    })
-    .await
+    blocking(move || ui::export_preflight(&e, args).map_err(err)).await
 }
 
 #[tauri::command]
 async fn export_run(
     window: tauri::Window,
     state: State<'_, AppState>,
-    args: ExportArgs,
+    args: ui::ExportArgs,
     on_progress: Channel<ProgressUpdate>,
 ) -> Res<ExportResult> {
     let e = state.engine();
     let cancel = state.new_cancel();
     let w = window.clone();
-    let r = blocking(move || {
-        let p = progress(on_progress, Some(w));
-        let mut req = export_request(args)?;
-        if !req.dry_run {
-            req.extras = Some(facts::show_extras(&e, false, false, &p, &cancel));
-        }
-        cancel.check().map_err(err)?;
-        export::run(&e, &req, &p, &cancel).map(|r| (r, req)).map_err(err)
-    })
-    .await;
+    let r = blocking(move || ui::export_run(&e, args, &progress(on_progress, Some(w)), &cancel).map_err(err)).await;
     clear_bar(&window);
-    let (result, req) = r?;
-    if let Some(pkg) = &result.package {
-        state.exports.lock().unwrap_or_else(|p| p.into_inner()).insert(pkg.clone(), (req, result.preflight.files.clone()));
+    let (result, made) = r?;
+    if let Some(package) = &result.package {
+        state.exports.lock().unwrap_or_else(|p| p.into_inner()).insert(package.clone(), made);
     }
     Ok(result)
-}
-
-/// The request and file list for an export made this session, or one
-/// rebuilt from the archive (then every file is checksummed to compare).
-fn export_for_repair(
-    made: Option<(ExportRequest, Vec<PackageFile>)>,
-    e: &Engine,
-    package: &Path,
-    p: &Progress,
-    cancel: &Cancel,
-) -> Res<(ExportRequest, Option<Vec<PackageFile>>)> {
-    if let Some((req, files)) = made {
-        return Ok((req, Some(files)));
-    }
-    Ok((repair::request_from_archive(e, package, p, cancel).map_err(err)?, None))
 }
 
 /// What changed in ProPresenter's folders since an export. Read-only.
@@ -515,12 +384,7 @@ async fn export_repair_check(
     let cancel = state.new_cancel();
     let package = PathBuf::from(package);
     let made = state.exports.lock().unwrap_or_else(|p| p.into_inner()).get(&package).cloned();
-    blocking(move || {
-        let p = progress(on_progress, None);
-        let (req, files) = export_for_repair(made, &e, &package, &p, &cancel)?;
-        repair::check_export(&e, &package, &req, files.as_deref(), &p, &cancel).map_err(err)
-    })
-    .await
+    blocking(move || ui::export_repair_check(&e, &package, made, &progress(on_progress, None), &cancel).map_err(err)).await
 }
 
 /// Redoes only the changed files of an export, then verifies all of it.
@@ -536,12 +400,7 @@ async fn export_repair(
     let package = PathBuf::from(package);
     let made = state.exports.lock().unwrap_or_else(|p| p.into_inner()).get(&package).cloned();
     let w = window.clone();
-    let r = blocking(move || {
-        let p = progress(on_progress, Some(w));
-        let (req, files) = export_for_repair(made, &e, &package, &p, &cancel)?;
-        repair::repair_export(&e, &package, &req, files.as_deref(), &p, &cancel).map_err(err)
-    })
-    .await;
+    let r = blocking(move || ui::export_repair(&e, &package, made, &progress(on_progress, Some(w)), &cancel).map_err(err)).await;
     clear_bar(&window);
     // Later checks compare against the repaired archive's files.
     if let Ok(x) = &r {
@@ -605,108 +464,14 @@ async fn import_repair(
 
 // MARK: - Import ---------------------------------------------------------------------------
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct OpenedArchive {
-    id: String,
-    path: PathBuf,
-    manifest: Manifest,
-    versions: Vec<VersionComparison>,
-    advisories: Vec<Advisory>,
-    program_files: Vec<String>,
-    known_source: Option<KnownSystem>,
-    /// Outside-file groups: can they go back to "the same place" here?
-    external_groups: Vec<ExternalGroupInfo>,
-    /// Thumbnail folders that travel inside another item.
-    nested_thumbnails: Vec<CatalogItem>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ExternalGroupInfo {
-    key: String,
-    title: String,
-    same_location_allowed: bool,
-    /// From a network share: only contacted if someone chooses it.
-    network_share: bool,
-    files: u64,
-    bytes: u64,
-}
-
 #[tauri::command]
-async fn open_archive(state: State<'_, AppState>, path: String, on_progress: Channel<ProgressUpdate>) -> Res<OpenedArchive> {
+async fn open_archive(state: State<'_, AppState>, path: String, on_progress: Channel<ProgressUpdate>) -> Res<ui::OpenedArchive> {
     let e = state.engine();
     let cancel = state.new_cancel();
-    let opened = blocking(move || {
-        let v = validate::open(&e, Path::new(&path), &progress(on_progress, None), &cancel).map_err(err)?;
-        let local = e.snapshot();
-        let m = &v.manifest;
-        let systems = SystemsStore::new(&e.paths);
-        let known = systems.find(&m.source.system_id());
-        let _ = systems.record_seen(&m.source, false);
-        let cats: BTreeSet<ItemCategory> = m.items.iter().map(|i| i.category).collect();
-        let mut adv = advisories::versions(&m.source, local);
-        adv.extend(advisories::cross_platform(m.source.platform, local.platform, &cats));
-        adv.extend(advisories::show_extras(m, &facts::local(&e, v.original.parent().map(Path::to_path_buf))));
-        adv.extend(advisories::source(m, local, known.as_ref()));
-        adv.extend(advisories::program_files(&v.program_files));
-        let options = ExternalOptions::new(e.locations.home.clone());
-        let mapper = ExternalMapper { options: &options };
-        let external_groups = m
-            .items
-            .iter()
-            .filter(|i| i.key.root == Root::External)
-            .map(|i| ExternalGroupInfo {
-                key: i.key.to_string(),
-                title: group_title(&i.key),
-                same_location_allowed: mapper.same_location_allowed(&i.key.to_string()),
-                network_share: ExternalMapper::is_network_group(&i.key.to_string()),
-                files: i.file_count,
-                bytes: i.bytes,
-            })
-            .collect();
-        let parts = OpenedArchiveParts {
-            versions: advisories::version_comparisons(&m.source, local),
-            advisories: advisories::visible(&adv, &e.settings.suppressed_advisories),
-            known,
-            external_groups,
-            nested_thumbnails: v.nested_thumbnail_items(),
-        };
-        Ok((v, parts))
-    })
-    .await?;
-    let (v, parts) = opened;
-    let id = util::new_id();
-    let out = OpenedArchive {
-        id: id.clone(),
-        path: v.original.clone(),
-        manifest: v.manifest.clone(),
-        versions: parts.versions,
-        advisories: parts.advisories,
-        program_files: v.program_files.clone(),
-        known_source: parts.known,
-        external_groups: parts.external_groups,
-        nested_thumbnails: parts.nested_thumbnails,
-    };
-    state.archives.lock().unwrap_or_else(|p| p.into_inner()).insert(id, Arc::new(v));
-    Ok(out)
-}
-
-struct OpenedArchiveParts {
-    versions: Vec<VersionComparison>,
-    advisories: Vec<Advisory>,
-    known: Option<KnownSystem>,
-    external_groups: Vec<ExternalGroupInfo>,
-    nested_thumbnails: Vec<CatalogItem>,
-}
-
-fn group_title(key: &ItemKey) -> String {
-    let parts: Vec<&str> = key.path.split('/').collect();
-    match parts.as_slice() {
-        ["volume", name, ..] => format!("Drive “{name}”"),
-        [tag, ..] => roadie_core::external::ExternalRootTag::parse(tag).map(|t| t.title().to_string()).unwrap_or_else(|| tag.to_string()),
-        _ => key.to_string(),
-    }
+    let (view, archive) =
+        blocking(move || ui::open_archive(&e, Path::new(&path), &progress(on_progress, None), &cancel).map_err(err)).await?;
+    state.archives.lock().unwrap_or_else(|p| p.into_inner()).insert(view.id.clone(), Arc::new(archive));
+    Ok(view)
 }
 
 #[tauri::command]
@@ -715,134 +480,49 @@ fn close_archive(state: State<'_, AppState>, archive_id: String) {
     state.plans.lock().unwrap_or_else(|p| p.into_inner()).remove(&archive_id);
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PlanArgs {
-    archive_id: String,
-    selection: Vec<String>,
-    default_policy: ConflictPolicy,
-    #[serde(default)]
-    policies: HashMap<String, ConflictPolicy>,
-    #[serde(default)]
-    include_program_files: bool,
-    #[serde(default)]
-    include_thumbnails: bool,
-    #[serde(default)]
-    placements: HashMap<String, ExternalPlacement>,
-    chosen_folder: Option<String>,
-    extra_backup_folder: Option<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PlanView {
-    plan: ImportPlan,
-    summaries: BTreeMap<String, String>,
-    write_count: usize,
-    write_bytes: u64,
-    displaced_count: usize,
-    advisories: Vec<Advisory>,
-    space: SpaceReport,
-    estimate: speed::Estimate,
-}
-
 #[tauri::command]
-async fn import_plan(state: State<'_, AppState>, args: PlanArgs, on_progress: Channel<ProgressUpdate>) -> Res<PlanView> {
+async fn import_plan(state: State<'_, AppState>, args: ui::PlanArgs, on_progress: Channel<ProgressUpdate>) -> Res<ui::PlanView> {
     let e = state.engine();
     let archive = state.archive(&args.archive_id)?;
     let cancel = state.new_cancel();
     let id = args.archive_id.clone();
-    let view = blocking(move || {
-        let selection = args.selection.iter().map(|s| ItemKey::parse(s)).collect::<Result<Vec<_>, _>>().map_err(err)?;
-        let mut o = PlanOptions::new(args.default_policy, e.locations.home.clone());
-        o.policies = args.policies;
-        o.include_program_files = args.include_program_files;
-        o.include_thumbnails = args.include_thumbnails;
-        o.external.placements = args.placements;
-        o.external.chosen_folder = args.chosen_folder.map(PathBuf::from);
-        let plan = import::plan(&e, &archive, &selection, &o, &progress(on_progress, None), &cancel).map_err(err)?;
-        let known = SystemsStore::new(&e.paths).find(&archive.manifest.source.system_id());
-        let here = facts::local(&e, archive.original.parent().map(Path::to_path_buf));
-        let adv = import::review_advisories(&e, &archive, &plan, &here, known.as_ref());
-        let backup = args.extra_backup_folder.map(PathBuf::from);
-        let estimate = import::estimate(&e, &archive, &plan, backup.as_deref(), true);
-        Ok(PlanView {
-            estimate,
-            summaries: plan.groups.iter().map(|g| (g.key.to_string(), g.action_summary())).collect(),
-            write_count: plan.write_count(),
-            write_bytes: plan.write_bytes(),
-            displaced_count: plan.displaced_count(),
-            advisories: advisories::visible(&adv, &e.settings.suppressed_advisories),
-            space: import::check_space(&e, &plan, backup.as_deref()),
-            plan,
-        })
-    })
-    .await?;
+    let view = blocking(move || ui::import_plan(&e, &archive, args, &progress(on_progress, None), &cancel).map_err(err)).await?;
     state.plans.lock().unwrap_or_else(|p| p.into_inner()).insert(id, view.plan.clone());
     Ok(view)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ImportArgs {
-    archive_id: String,
-    mode: TransferMode,
-    extra_backup_folder: Option<String>,
-    dry_run: bool,
-    relink_links: bool,
+/// Space and time again after another choice of backup folder.
+#[tauri::command]
+async fn import_cost(state: State<'_, AppState>, archive_id: String, extra_backup_folder: Option<String>) -> Res<ui::PlanCost> {
+    let e = state.engine();
+    let archive = state.archive(&archive_id)?;
+    let plan = state.plan(&archive_id)?;
+    blocking(move || Ok(ui::import_cost(&e, &archive, &plan, extra_backup_folder.as_deref().map(Path::new)))).await
 }
 
 #[tauri::command]
 async fn import_run(
     window: tauri::Window,
     state: State<'_, AppState>,
-    args: ImportArgs,
+    args: ui::ImportArgs,
     on_progress: Channel<ProgressUpdate>,
 ) -> Res<ImportResult> {
     let e = state.engine();
     let archive = state.archive(&args.archive_id)?;
-    let plan = state
-        .plans
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&args.archive_id)
-        .cloned()
-        .ok_or_else(|| "Compare with this computer first.".to_string())?;
+    let plan = state.plan(&args.archive_id)?;
     let cancel = state.new_cancel();
     let w = window.clone();
-    let r = blocking(move || {
-        let req = ImportRequest {
-            archive: &archive,
-            plan,
-            mode: args.mode,
-            extra_backup_folder: args.extra_backup_folder.map(PathBuf::from),
-            dry_run: args.dry_run,
-            relink_links: args.relink_links && e.settings.is_on(ExperimentalFeature::UpdateLinks),
-        };
-        import::run(&e, &req, &progress(on_progress, Some(w)), &cancel).map_err(err)
-    })
-    .await;
+    let r = blocking(move || ui::import_run(&e, &archive, plan, args, &progress(on_progress, Some(w)), &cancel).map_err(err)).await;
     clear_bar(&window);
     r
 }
 
 // MARK: - Restore points --------------------------------------------------------------------
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RestoreEntry {
-    info: RestorePointInfo,
-    bytes: u64,
-}
-
 #[tauri::command]
-async fn restore_list(state: State<'_, AppState>) -> Res<Vec<RestoreEntry>> {
+async fn restore_list(state: State<'_, AppState>) -> Res<Vec<ui::RestoreEntry>> {
     let e = state.engine();
-    blocking(move || {
-        let store = e.paths.restore_points();
-        Ok(restore::list(&store).into_iter().map(|info| RestoreEntry { bytes: restore::size(&store, &info.id), info }).collect())
-    })
-    .await
+    blocking(move || Ok(ui::restore_list(&e))).await
 }
 
 #[tauri::command]
@@ -956,7 +636,7 @@ fn system_update(state: State<'_, AppState>, system: KnownSystem) -> Res<()> {
 async fn fleet_snapshot(state: State<'_, AppState>, nickname: Option<String>, folder: Option<String>) -> Res<PathBuf> {
     let e = state.engine();
     blocking(move || {
-        let snap = FleetSnapshot::new(nickname, e.snapshot().clone(), hardware::capture(), Some(facts::readiness(&e, false, vec![])));
+        let snap = FleetSnapshot::new(nickname, e.snapshot().clone(), hardware::capture(), Some(facts::readiness(&e, false)));
         let dir = folder.map(PathBuf::from).unwrap_or_else(|| e.paths.fleet());
         std::fs::create_dir_all(&dir).map_err(|x| x.to_string())?;
         snap.save(&dir).map_err(err)
@@ -1078,11 +758,13 @@ fn main() {
             readiness,
             destinations,
             destination_info,
+            import_rooms,
             export_preflight,
             export_run,
             open_archive,
             close_archive,
             import_plan,
+            import_cost,
             import_run,
             restore_list,
             restore_undo,

@@ -237,7 +237,7 @@ fn export_diff(
     let quick = previous.is_some();
 
     let total_bytes: u64 = pf.files.iter().map(|f| f.size).sum();
-    progress.begin(Phase::Planning, pf.files.len() as u64, if quick { 0 } else { total_bytes });
+    progress.begin(Phase::Planning, pf.files.len() as u64, if quick { 0 } else { total_bytes * 2 });
     let (mut changed, mut added) = (Vec::new(), Vec::new());
     let mut redo_bytes = 0;
     let mut seen = BTreeSet::new();
@@ -261,7 +261,10 @@ fn export_diff(
                         .get(f.payload_path.as_str())
                         .is_some_and(|p| p.size == f.size && p.modified.is_some() && p.modified == f.modified && old_size == Some(f.size))
                 } else {
-                    old_size == Some(f.size) && &support::sha256_file_progress(&f.source, progress, cancel)? == old_sha
+                    // The archive's own copy may be damaged too.
+                    old_size == Some(f.size)
+                        && &support::sha256_remembered(&f.source, progress, cancel)? == old_sha
+                        && &support::sha256_remembered(&old_file, progress, cancel)? == old_sha
                 };
                 if same {
                     f.reuse = Some((old_file, old_sha.clone()));
@@ -296,7 +299,13 @@ fn export_diff(
     // Repair: compare again, copy only what changed, then verify (and zip) everything.
     let redo = speed::estimate_export(&store, &[(src.as_path(), redo_bytes)], redo_files, Some(&dest), false, false);
     let all = speed::estimate_export(&store, &[(src.as_path(), total_bytes)], pf.files.len() as u64, Some(&dest), zip.is_some(), true);
-    let compare = if quick { 1.0 } else { speed::estimate_verify(&store, &src, total_bytes, pf.files.len() as u64).secs };
+    let compare = if quick {
+        1.0
+    } else {
+        // This computer's files and the archive's copies.
+        speed::estimate_verify(&store, &src, total_bytes, pf.files.len() as u64).secs
+            + speed::estimate_verify(&store, &dest, total_bytes, pf.files.len() as u64).secs
+    };
     let mut steps = vec![
         (Phase::Planning, compare),
         (Phase::Copying, step_secs(&redo, Phase::Copying)),
@@ -405,9 +414,14 @@ pub fn repair_export(
             extras: old.extras.clone(),
             replace: Some(package),
         };
-        // Same space rule as an export, for the files copied again (linked
-        // files take no space; a drive that can't link needs it all).
-        crate::space::require(&export::space_needs(&folder, check.total_bytes, check.zip.is_some()))?;
+        // Same space rule as an export. Linked files take no space; a drive
+        // that can't link needs room for all of them.
+        let copied = if can_link(package, &folder) { check.redo_bytes } else { check.total_bytes };
+        let mut needs = export::space_needs(&folder, copied, false);
+        if check.zip.is_some() {
+            needs.push(crate::space::SpaceNeed::new("Zip copy of the archive", &folder, check.total_bytes));
+        }
+        crate::space::require(&needs)?;
         let (pkg, _) = export::write_package(engine, &pf.files, &pf.items, &pf.skipped, &opts, &log, progress, cancel)?;
         let zip = match &check.zip {
             Some(old_zip) => Some(replace_zip(&pkg, &folder, &name, old_zip, progress, cancel)?),
@@ -430,6 +444,14 @@ pub fn repair_export(
         Err(e) => log.error(&format!("Repair failed: {e} The original archive is unchanged.")),
     }
     r
+}
+
+/// Whether this drive can link files (exFAT can't).
+fn can_link(package: &Path, folder: &Path) -> bool {
+    let probe = folder.join(format!(".roadie-link-test-{}", util::new_id()));
+    let ok = std::fs::hard_link(package.join(archive::MANIFEST), &probe).is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
 }
 
 /// Builds a fresh .zip, then puts it (and its .sha256) where the old one was.
@@ -616,7 +638,7 @@ pub fn repair_import(
         let bytes: u64 = todo.iter().filter_map(|(_, (p, _))| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
         progress.begin(Phase::Applying, todo.len() as u64, bytes);
         let applied = (|| -> Result<()> {
-            let mut w = ChangeWriter { rp: &mut rp, log: &log, progress: Some(progress) };
+            let mut w = ChangeWriter::new(&mut rp, &log, Some(progress));
             for (dest, (source, sha)) in &todo {
                 cancel.check()?;
                 let dest = PathBuf::from(dest);
@@ -658,7 +680,7 @@ pub fn repair_import(
             let title = rp_title;
             // Always finish putting things back, even after Cancel.
             return Err(match restore::revert_locked(engine, &dir, RestoreReason::Rollback, None, &log, progress, &Cancel::new()) {
-                Ok(_) => RoadieError::RolledBack(if e == RoadieError::Cancelled { "cancelled".into() } else { e.to_string() }),
+                Ok(_) => e.after_rollback(),
                 Err(rb) => RoadieError::Io(format!(
                     "The repair failed ({e}) and couldn't be fully undone ({rb}). Open Restore Points and undo “{title}”. Nothing has been deleted."
                 )),

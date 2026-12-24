@@ -27,15 +27,27 @@ pub enum RoadieError {
     UnexpectedFiles(Vec<String>),
     MissingFiles(Vec<String>),
     ForbiddenFileType(String),
-    InsufficientSpace { needed: u64, available: u64 },
+    InsufficientSpace {
+        needed: u64,
+        available: u64,
+    },
     DestinationNotWritable(String),
     DestinationInsideProPresenter,
-    FileTooLargeForVolume { file: String, limit: u64 },
-    ProcessFailed { tool: String, status: i32, output: String },
+    FileTooLargeForVolume {
+        file: String,
+        limit: u64,
+    },
+    ProcessFailed {
+        tool: String,
+        status: i32,
+        output: String,
+    },
     RestorePointInvalid(String),
     ItemMissing(String),
     NothingSelected,
     Cancelled,
+    /// Cancelled partway, saying what was already done.
+    Stopped(String),
     Io(String),
     RolledBack(String),
     Unsupported(String),
@@ -66,6 +78,16 @@ pub fn bytes(n: u64) -> String {
         unit += 1;
     }
     format!("{value:.1} {}", UNITS[unit])
+}
+
+impl RoadieError {
+    /// The same error, saying that everything was put back.
+    pub fn after_rollback(self) -> RoadieError {
+        match self {
+            RoadieError::Cancelled => RoadieError::Stopped("Cancelled. Everything was put back the way it was.".into()),
+            e => RoadieError::RolledBack(e.to_string()),
+        }
+    }
 }
 
 impl fmt::Display for RoadieError {
@@ -102,7 +124,7 @@ impl fmt::Display for RoadieError {
             ItemMissing(p) => write!(f, "\"{p}\" no longer exists."),
             NothingSelected => write!(f, "Nothing is selected. Choose at least one item."),
             Cancelled => write!(f, "Cancelled."),
-            Io(why) => write!(f, "{why}"),
+            Stopped(why) | Io(why) => write!(f, "{why}"),
             RolledBack(why) => write!(f, "{why} Everything was put back the way it was."),
             Unsupported(why) => write!(f, "{why}"),
         }

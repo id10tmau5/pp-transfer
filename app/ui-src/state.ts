@@ -16,6 +16,13 @@ export type Route = "home" | "export" | "import" | "restore" | "readiness" | "fl
 let shown = 0;
 let entering = 0;
 
+/** A saved profile's choices, with its name to show. */
+export interface Named<T> { name: string; choices: T }
+
+let working = false;
+/** Counts clicks in the sidebar: only the last one opens its screen. */
+let clicks = 0;
+
 type Renderer = (view: HTMLElement) => void | Promise<void>;
 
 const renderers = new Map<Route, Renderer>();
@@ -23,10 +30,18 @@ const renderers = new Map<Route, Renderer>();
 export const app = {
   info: null as AppInfo | null,
   /** A profile the next export/import should start from. */
-  exportProfile: null as ExportProfile | null,
-  importProfile: null as ImportProfile | null,
-  /** True while a task runs: navigation asks first. */
-  busy: false,
+  exportProfile: null as Named<ExportProfile> | null,
+  importProfile: null as Named<ImportProfile> | null,
+
+  /** True while a task runs: the buttons that leave the screen wait. */
+  get busy(): boolean {
+    return working;
+  },
+  set busy(on: boolean) {
+    working = on;
+    document.body.classList.toggle("busy", on);
+    document.querySelectorAll("#view .footer").forEach((e) => e.toggleAttribute("inert", on));
+  },
 
   get i(): AppInfo {
     if (!this.info) throw new Error("Roadie isn't ready yet.");
@@ -62,12 +77,12 @@ export const app = {
 
   /** A yes/no question before a task. A second click while it's open does nothing. */
   async confirm(message: string, title: string, okLabel: string): Promise<boolean> {
-    if (this.busy) return false;
-    this.busy = true;
+    if (working) return false;
+    working = true;
     try {
       return await pick.ask(message, title, okLabel);
     } finally {
-      this.busy = false;
+      working = false;
     }
   },
 
@@ -81,12 +96,27 @@ export const app = {
     entering = window.setTimeout(() => view.classList.remove("enter"), 800);
   },
 
+  /** A click in the sidebar: refreshes, then opens the screen, unless another
+   * one was clicked meanwhile. */
+  async visit(route: Route): Promise<void> {
+    if (this.busy) return;
+    const mine = ++clicks;
+    await this.refresh();
+    if (mine === clicks) await this.go(route);
+  },
+
   /** Opens a screen, with an optional message (such as an error) at the top. */
   async go(route: Route, message?: HTMLElement): Promise<void> {
     if (this.busy) return;
+    clicks += 1;
     shown += 1;
     const here = this.screen();
-    document.querySelectorAll<HTMLButtonElement>(".nav").forEach((b) => b.classList.toggle("active", b.dataset.route === route));
+    document.querySelectorAll<HTMLButtonElement>(".nav").forEach((b) => {
+      const on = b.dataset.route === route;
+      b.classList.toggle("active", on);
+      if (on) b.setAttribute("aria-current", "page");
+      else b.removeAttribute("aria-current");
+    });
     const view = this.view();
     view.textContent = "";
     view.scrollTop = 0;

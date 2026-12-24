@@ -309,14 +309,23 @@ impl ItemKey {
         self.root == other.root && (other.path == self.path || other.path.starts_with(&format!("{}/", self.path)))
     }
 
+    /// This key and every key that contains it, innermost first.
+    pub fn containing(&self) -> impl Iterator<Item = ItemKey> + '_ {
+        let ends = std::iter::once(self.path.len()).chain(self.path.rmatch_indices('/').map(|(i, _)| i));
+        ends.map(|end| ItemKey { root: self.root, path: self.path[..end].to_string() })
+    }
+
     /// Removes keys covered by another key in the list; sorts.
     pub fn normalize(keys: &[ItemKey]) -> Vec<ItemKey> {
         let mut sorted: Vec<ItemKey> = keys.to_vec();
         sorted.sort();
         sorted.dedup();
         let mut out: Vec<ItemKey> = Vec::new();
+        // A containing key sorts first, so it's already in `kept`.
+        let mut kept: std::collections::HashSet<ItemKey> = std::collections::HashSet::new();
         for k in sorted {
-            if !out.iter().any(|o| o.contains(&k)) {
+            if !k.containing().any(|o| kept.contains(&o)) {
+                kept.insert(k.clone());
                 out.push(k);
             }
         }
@@ -417,11 +426,11 @@ impl Locations {
     }
 
     /// Safe destination for a key (refuses links on the way).
-    pub fn safe_path_for(&self, key: &ItemKey) -> Result<PathBuf> {
+    pub fn safe_path_for(&self, key: &ItemKey, names: &paths::NameCache) -> Result<PathBuf> {
         let base = self
             .root_dir(key.root)
             .ok_or_else(|| RoadieError::Unsupported(format!("{} items can't be placed directly.", key.root.as_str())))?;
-        paths::safe_destination(base, &key.path)
+        paths::safe_destination_with(base, &key.path, Some(names))
     }
 
     pub fn is_propresenter_prefs_file(name: &str) -> bool {

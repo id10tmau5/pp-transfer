@@ -94,10 +94,6 @@ impl Manifest {
     pub fn item_containing(&self, key: &ItemKey) -> Option<&ManifestItem> {
         self.items.iter().find(|i| i.key.contains(key))
     }
-
-    pub fn tiers(&self) -> BTreeSet<Tier> {
-        self.items.iter().map(|i| i.tier()).collect()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -136,7 +136,7 @@ pub fn check(needs: &[SpaceNeed]) -> SpaceReport {
     let drives = by_drive
         .into_values()
         .map(|(path, purposes, needed)| {
-            let available = system::volume_facts(&path).0 /* reads only */;
+            let available = system::volume_facts(&path).0;
             let with = with_margin(needed);
             DriveSpace {
                 example_path: path.to_string_lossy().into_owned(),

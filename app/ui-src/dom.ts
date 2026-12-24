@@ -111,6 +111,42 @@ export function errorText(e: unknown): string {
   return typeof e === "string" ? e : e instanceof Error ? e.message : JSON.stringify(e);
 }
 
+// MARK: - Dialogs -------------------------------------------------------------------------------
+
+/** A dialog over the app. While it's open the browser keeps the keyboard and
+ * screen readers inside it. `mustAnswer`: only its own buttons close it. */
+export function modal(o: { id: string; title: string; cls?: string; mustAnswer?: boolean }, ...children: Child[]): HTMLDialogElement {
+  const box = h("dialog", { id: o.id, class: `modal${o.cls ? ` ${o.cls}` : ""}`, role: o.mustAnswer ? "alertdialog" : null, "aria-labelledby": o.title }, ...children);
+  if (o.mustAnswer) {
+    box.addEventListener("cancel", (e) => e.preventDefault());
+    box.addEventListener("keydown", (e) => { if (e.key === "Escape") e.preventDefault(); });
+    // Some browsers close on a second Escape anyway.
+    box.addEventListener("close", () => { if (box.isConnected) openModal(box); });
+  } else {
+    box.addEventListener("close", () => box.remove());
+    box.addEventListener("click", (e) => {
+      const r = box.getBoundingClientRect();
+      if (e.target === box && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)) box.close();
+    });
+  }
+  return box;
+}
+
+/** Shows a dialog (replacing one with the same id) and focuses its main button. */
+export function openModal(box: HTMLDialogElement): void {
+  const old = document.getElementById(box.id);
+  if (old !== box) {
+    old?.remove();
+    document.body.append(box);
+  }
+  box.showModal();
+  focusMain(box);
+}
+
+export function focusMain(box: HTMLElement): void {
+  box.querySelector<HTMLElement>("input, button.primary")?.focus();
+}
+
 // MARK: - Questions -----------------------------------------------------------------------------
 
 export interface Choice {
@@ -209,6 +245,38 @@ export function hasBlocker(list: Advisory[]): boolean {
   return list.some((a) => a.severity === "blocker");
 }
 
+/** "Save these choices as a profile", with the outcome right next to the button. */
+export function profileSaver(help: string, save: (name: string) => Promise<void>): HTMLElement {
+  const name = h("input", { "aria-label": "Profile name", placeholder: "Profile name" });
+  const outcome = h("div", { role: "status" });
+  const button = h("button", { class: "btn", onclick: async () => {
+    if (!name.value.trim()) {
+      outcome.replaceChildren(h("p", { class: "small" }, "Give the profile a name first."));
+      name.focus();
+      return;
+    }
+    button.disabled = true;
+    try {
+      await save(name.value.trim());
+      outcome.replaceChildren(h("p", { class: "small" }, `Saved “${name.value.trim()}”. You'll find it under Profiles.`));
+      name.value = "";
+    } catch (e) {
+      outcome.replaceChildren(errorBox("Couldn't save the profile", e));
+    } finally {
+      button.disabled = false;
+      outcome.scrollIntoView({ block: "center" });
+    }
+  } }, "Save profile");
+  return h("details", {}, h("summary", {}, "Save these choices as a profile"),
+    h("div", { class: "question" }, h("p", { class: "help" }, help), name, " ", button, outcome));
+}
+
+/** "Using profile X", with a way to start without it. */
+export function profileNote(name: string, drop: () => void): HTMLElement {
+  return h("div", { class: "adv info" }, h("div", { class: "row" }, h("strong", {}, `Using the profile “${name}”`), h("span", { class: "spacer" }),
+    h("button", { class: "btn small", onclick: drop }, "Don't use it")));
+}
+
 /** Free space per drive (from the preflight). */
 export function spaceTable(report: SpaceReport): HTMLElement {
   if (!report.drives.length) return h("p", { class: "muted" }, "Nothing needs to be written.");
@@ -286,6 +354,16 @@ export function estimateBox(est: Estimate, choices?: [number, number], title = "
   return box;
 }
 
+function progressBar(cls: string, label: string, fill: HTMLElement): HTMLElement {
+  return h("div", { class: cls, role: "progressbar", "aria-label": label, "aria-valuemin": 0, "aria-valuemax": 100 }, fill);
+}
+
+function setBar(fill: HTMLElement, part: number): void {
+  const pct = Math.min(100, Math.round(part * 100));
+  fill.style.width = `${pct}%`;
+  fill.parentElement?.setAttribute("aria-valuenow", String(pct));
+}
+
 /** A panel with an overall bar, one bar per step, live speed, elapsed
  *  time, time left and finish time, and a Cancel button. */
 export class ProgressPanel {
@@ -299,12 +377,15 @@ export class ProgressPanel {
   private paused: HTMLElement;
   private outline: Outline | null = null;
   private main: HTMLElement;
+  /** Read out by screen readers: each new step, not every percent. */
+  private spoken: HTMLElement;
 
   constructor(title: string, note: string, cancellable = true) {
+    this.spoken = h("div", { class: "sr-only", role: "status" }, title);
     this.list = h("div", {});
     this.overallFill = h("i", {});
     this.overallText = h("span", { class: "muted" });
-    this.overallBox = h("div", { class: "phase", hidden: true }, h("div", { class: "label" }, h("span", {}, h("strong", {}, "Overall"), timeTip()), this.overallText), h("div", { class: "bar big" }, this.overallFill));
+    this.overallBox = h("div", { class: "phase", hidden: true }, h("div", { class: "label" }, h("span", {}, h("strong", {}, "Overall"), timeTip()), this.overallText), progressBar("bar big", "Overall", this.overallFill));
     this.stats = h("div", { class: "row small muted", style: "gap:18px" });
     this.paused = h("div", { class: "adv caution", hidden: true }, h("strong", {}, "Paused"), h("p", { class: "detail" }, "ProPresenter was opened. Waiting for your answer…"));
     const cancel = h("button", { class: "btn danger", onclick: async () => {
@@ -312,7 +393,7 @@ export class ProgressPanel {
       cancel.textContent = "Cancelling…";
       await api.cancel();
     } }, "Cancel");
-    this.main = h("div", { class: "progress", role: "status", "aria-live": "polite" }, h("h2", { style: "margin-top:0" }, title), h("p", { class: "muted" }, note),
+    this.main = h("div", { class: "progress" }, this.spoken, h("h2", { style: "margin-top:0" }, title), h("p", { class: "muted" }, note),
       this.paused, this.overallBox, this.stats, this.list, cancellable ? h("div", { class: "row" }, cancel) : null, finePrint());
     this.el = h("div", { class: "progress-wrap" }, this.main);
     ProgressPanel.current = this;
@@ -338,7 +419,7 @@ export class ProgressPanel {
     this.outline?.update(u);
     if (u.overall !== null && u.overall !== undefined) {
       this.overallBox.hidden = false;
-      this.overallFill.style.width = `${Math.round(u.overall * 100)}%`;
+      setBar(this.overallFill, u.overall);
       this.overallFill.parentElement?.classList.toggle("done", u.overall >= 1);
       this.overallText.textContent = `${Math.round(u.overall * 100)}%`;
     }
@@ -350,12 +431,13 @@ export class ProgressPanel {
     if (!p) {
       // Earlier steps are finished: stop their "working" animation.
       for (const old of this.phases.values()) {
-        if (old.bar.classList.contains("indeterminate")) { old.bar.classList.remove("indeterminate"); old.fill.style.width = "100%"; old.pct.textContent = "Done"; }
+        if (old.bar.classList.contains("indeterminate")) { old.bar.classList.remove("indeterminate"); setBar(old.fill, 1); old.pct.textContent = "Done"; }
         // Earlier steps are over: their bars stop pulsing.
         old.bar.classList.add("done");
       }
       const fill = h("i", {});
-      const bar = h("div", { class: "bar" }, fill);
+      const bar = progressBar("bar", u.phaseTitle, fill);
+      this.spoken.textContent = u.phaseTitle;
       const pct = h("span", { class: "muted" });
       const item = h("div", { class: "item" });
       this.list.append(h("div", { class: "phase" }, h("div", { class: "label" }, h("span", {}, u.phaseTitle), pct), bar, item));
@@ -368,7 +450,7 @@ export class ProgressPanel {
       p.pct.textContent = u.filesDone ? `${u.filesDone} files` : "";
     } else {
       p.bar.classList.remove("indeterminate");
-      p.fill.style.width = `${Math.min(100, Math.round(frac * 100))}%`;
+      setBar(p.fill, frac);
       p.bar.classList.toggle("done", frac >= 1);
       p.pct.textContent = `${Math.round(Math.min(1, frac) * 100)}%  ·  ${u.filesDone}/${u.filesTotal} files${u.bytesTotal ? `  ·  ${bytes(u.bytesDone)} of ${bytes(u.bytesTotal)}` : ""}`;
     }
@@ -472,7 +554,8 @@ class Outline {
 // MARK: - Layout --------------------------------------------------------------------------------
 
 export function steps(names: string[], now: number): HTMLElement {
-  return h("div", { class: "steps", "aria-label": "Steps" }, names.map((n, i) => h("span", { class: i < now ? "done" : i === now ? "now" : "" }, `${i + 1}. ${n}`)));
+  return h("ol", { class: "steps", "aria-label": "Steps" },
+    names.map((n, i) => h("li", { class: i < now ? "done" : i === now ? "now" : "", "aria-current": i === now ? "step" : null }, `${i + 1}. ${n}`)));
 }
 
 export interface FooterButton {

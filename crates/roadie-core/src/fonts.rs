@@ -18,7 +18,7 @@
 use crate::decoders;
 use crate::error::Result;
 use crate::external::{self, ExternalReference, ExternalRootTag};
-use crate::model::{Locations, Platform, Root};
+use crate::model::{Locations, Platform};
 use crate::paths::{self, file_kind, FileKind};
 use crate::platform;
 use crate::scan;
@@ -223,13 +223,11 @@ pub fn scan_usage(
         by_family.entry(f.family.as_str()).or_default().push(f);
     }
     let mut files = Vec::new();
-    for (root, base) in [(Root::Docs, &loc.docs), (Root::Support, &loc.support)] {
-        for f in scan::walk(base).files {
-            if external::in_media_folder(&f.relative) || f.size > decoders::MAX_INPUT as u64 || external::skip_extension(&f.path) {
-                continue;
-            }
-            files.push((f.path, format!("{}/{}", root.as_str(), f.relative)));
+    for (root, f) in scan::show_files(loc) {
+        if external::in_media_folder(&f.relative) || f.size > decoders::MAX_INPUT as u64 || external::skip_extension(&f.path) {
+            continue;
         }
+        files.push((f.path, format!("{}/{}", root.as_str(), f.relative)));
     }
     progress.begin(Phase::Scanning, files.len() as u64, 0);
     struct Hit<'a> {

@@ -121,13 +121,13 @@ Documented roots (from the ProPresenter7-Proto definitions):
 | 11 | Desktop | `~/Desktop` | `desktop` |
 | 12 | Current resource | relative to a bundle | n/a |
 
-**Why this matters:** a file put back into the *same root folder* on another computer (`~/Downloads/pp-test/…` for a different user) matches the stored root + relative path. ProPresenter's Search Paths also match on "root + relative path", so the "folder I choose" placement keeps the structure (`<chosen>/downloads/pp-test/…`) and tells you exactly which folders to add as Search Paths.
+**Why this matters:** a file put back into the *same root folder* on another computer (`~/Downloads/pp-test/…` for a different user) matches the stored root + relative path. ProPresenter's Search Paths also match on "root + relative path", so the "folder I choose" placement keeps the structure (`<chosen>/downloads/pp-test/…`). If ProPresenter doesn't find a file there, add the chosen folder as a Search Path.
 
 ## How Roadie finds outside files
 
 1. Reads every non-media file in the data and support folders (presentations, playlists, props, workspace, stage, themes). It skips `Media/`, thumbnails, cloud workspaces, ProPresenter's program files, large files and media/font file types.
 2. Extracts every `file:///…` URL (including `file:///C:/…`), every raw `/Users/…` or `/Volumes/…` path, and every raw `X:\…` path.
-3. Keeps paths that exist outside ProPresenter's folders and aren't system locations. Trailing binary noise is trimmed when needed.
+3. Keeps paths outside ProPresenter's folders and system locations, whether or not the file still exists (missing ones are listed as missing). Trailing binary noise is trimmed when that leads to a file that exists.
 4. Classifies each into a root tag and relative path (standard folders first, so `D:\Users\me\Videos\x.mov` is "Videos", not "drive D"), records which ProPresenter files use it, and writes everything (including references already missing on the source Mac) to `EXTERNAL-FILES.txt` and the manifest.
 
 **Compressed data:** if a workspace database is stored compressed (LevelDB with Snappy blocks), or a playlist/bundle is zipped, links inside it aren't readable as plain text. With the experimental **Look inside compressed files** option, Roadie decodes LevelDB tables (`.ldb`/`.sst`, Snappy or uncompressed blocks), gzip and zip (stored/deflate) in memory and scans the result too. LevelDB `.log` files are uncompressed and are always scanned.

@@ -124,12 +124,15 @@ fn open(fx: &Fx, p: &Path) -> Result<validate::ValidatedArchive, RoadieError> {
     validate::open(&fx.engine, p, &Progress::silent(), &Cancel::new())
 }
 
+fn revert(engine: &Engine, id: &str, progress: &Progress, cancel: &Cancel) -> Result<restore::RestorePointInfo, RoadieError> {
+    restore::revert_selected(engine, id, None, progress, cancel)
+}
+
 fn import_all(fx: &Fx, a: &validate::ValidatedArchive, sel: &[&str], policy: ConflictPolicy) -> import::ImportResult {
     let opts = PlanOptions::new(policy, fx.engine.locations.home.clone());
     let plan =
         import::plan(&fx.engine, a, &sel.iter().map(|s| key(s)).collect::<Vec<_>>(), &opts, &Progress::silent(), &Cancel::new()).unwrap();
-    let req =
-        ImportRequest { archive: a, plan, mode: TransferMode::Advanced, extra_backup_folder: None, dry_run: false, relink_links: false };
+    let req = ImportRequest { archive: a, plan, extra_backup_folder: None, dry_run: false, relink_links: false };
     import::run(&fx.engine, &req, &Progress::silent(), &Cancel::new()).unwrap()
 }
 
@@ -257,11 +260,14 @@ fn replace_then_undo_then_redo() {
     let after = tree(&d);
 
     let rp = res.restore_point.unwrap();
-    let undo = restore::revert(&dst.engine, &rp.id, &Progress::silent(), &Cancel::new()).unwrap();
+    let undo = revert(&dst.engine, &rp.id, &Progress::silent(), &Cancel::new()).unwrap();
     assert_eq!(tree(&d), before, "undo restores exactly");
-    restore::revert(&dst.engine, &undo.id, &Progress::silent(), &Cancel::new()).unwrap();
+    revert(&dst.engine, &undo.id, &Progress::silent(), &Cancel::new()).unwrap();
     assert_eq!(tree(&d), after, "undoing the undo re-applies the import");
-    assert!(restore::revert(&dst.engine, &rp.id, &Progress::silent(), &Cancel::new()).is_err(), "can't undo twice");
+    // The import is back, so it can be undone again, but only once.
+    revert(&dst.engine, &rp.id, &Progress::silent(), &Cancel::new()).unwrap();
+    assert_eq!(tree(&d), before);
+    assert!(revert(&dst.engine, &rp.id, &Progress::silent(), &Cancel::new()).is_err(), "nothing left to undo");
 }
 
 #[test]
@@ -280,12 +286,12 @@ fn keep_existing_and_clear_and_replace() {
     let r = import_all(&dst, &a, &["docs/Themes"], ConflictPolicy::KeepExisting);
     assert_eq!(fs::read(d.join("Themes/Lower Third.pro")).unwrap(), b"theme-OLD");
     assert_eq!(fs::read(d.join("Themes/Sermon.pro")).unwrap(), b"sermon-v1");
-    restore::revert(&dst.engine, &r.restore_point.unwrap().id, &Progress::silent(), &Cancel::new()).unwrap();
+    revert(&dst.engine, &r.restore_point.unwrap().id, &Progress::silent(), &Cancel::new()).unwrap();
     assert_eq!(tree(&d), before);
 
     let r = import_all(&dst, &a, &["docs/Themes"], ConflictPolicy::ClearAndReplace);
     assert_eq!(tree(&d.join("Themes")), tree(&src.engine.locations.docs.join("Themes")), "exact copy of the source");
-    restore::revert(&dst.engine, &r.restore_point.unwrap().id, &Progress::silent(), &Cancel::new()).unwrap();
+    revert(&dst.engine, &r.restore_point.unwrap().id, &Progress::silent(), &Cancel::new()).unwrap();
     assert_eq!(tree(&d), before);
 }
 
@@ -306,8 +312,7 @@ fn failure_mid_import_rolls_everything_back() {
     // The last file vanishes after planning: the import fails part-way.
     let last = plan.groups.last().unwrap().files.last().unwrap().source.clone();
     fs::remove_file(&last).unwrap();
-    let req =
-        ImportRequest { archive: &a, plan, mode: TransferMode::Advanced, extra_backup_folder: None, dry_run: false, relink_links: false };
+    let req = ImportRequest { archive: &a, plan, extra_backup_folder: None, dry_run: false, relink_links: false };
     let err = import::run(&dst.engine, &req, &Progress::silent(), &Cancel::new()).unwrap_err();
     assert!(matches!(err, RoadieError::RolledBack(_)), "{err}");
     assert_eq!(tree(&d), before, "nothing changed");
@@ -324,7 +329,7 @@ fn interrupted_import_can_be_rolled_back() {
     let id = {
         let log = RunLog::null();
         let mut rp = restore::RestorePoint::create(&fx.engine.paths.restore_points(), RestoreReason::Import, "t", "pc", None).unwrap();
-        let mut w = restore::ChangeWriter { rp: &mut rp, log: &log, progress: None };
+        let mut w = restore::ChangeWriter::new(&mut rp, &log, None);
         w.displace(&d.join("Themes/a.pro"), restore::Op::Replaced, &Cancel::new()).unwrap();
         let src = fx.root.join("new.pro");
         write(&src, b"new");
@@ -336,7 +341,7 @@ fn interrupted_import_can_be_rolled_back() {
     };
     let pending = restore::interrupted(&fx.engine.paths.restore_points());
     assert_eq!(pending.len(), 1);
-    restore::revert(&fx.engine, &id, &Progress::silent(), &Cancel::new()).unwrap();
+    revert(&fx.engine, &id, &Progress::silent(), &Cancel::new()).unwrap();
     assert_eq!(tree(&d), before);
     assert!(!d.join("Deep").exists(), "folders it created are removed");
 }
@@ -350,7 +355,7 @@ fn import_dry_run_changes_nothing() {
     let a = open(&dst, &pkg).unwrap();
     let opts = PlanOptions::new(ConflictPolicy::ClearAndReplace, dst.engine.locations.home.clone());
     let plan = import::plan(&dst.engine, &a, &[key("docs/Themes")], &opts, &Progress::silent(), &Cancel::new()).unwrap();
-    let req = ImportRequest { archive: &a, plan, mode: TransferMode::Basic, extra_backup_folder: None, dry_run: true, relink_links: false };
+    let req = ImportRequest { archive: &a, plan, extra_backup_folder: None, dry_run: true, relink_links: false };
     let r = import::run(&dst.engine, &req, &Progress::silent(), &Cancel::new()).unwrap();
     assert!(r.dry_run && r.space.is_some());
     assert!(tree(&dst.engine.locations.docs).is_empty());
@@ -405,8 +410,7 @@ fn outside_files_land_in_a_chosen_folder_and_links_follow() {
     opts.external.placements.insert("external/downloads".into(), ExternalPlacement::ChosenFolder);
     let sel = vec![key("docs/Libraries"), key("external/downloads")];
     let plan = import::plan(&dst.engine, &a, &sel, &opts, &Progress::silent(), &Cancel::new()).unwrap();
-    let req =
-        ImportRequest { archive: &a, plan, mode: TransferMode::Advanced, extra_backup_folder: None, dry_run: false, relink_links: true };
+    let req = ImportRequest { archive: &a, plan, extra_backup_folder: None, dry_run: false, relink_links: true };
     let r = import::run(&dst.engine, &req, &Progress::silent(), &Cancel::new()).unwrap();
 
     let landed = chosen.join("downloads/pp-test/bg one.png");
@@ -418,7 +422,7 @@ fn outside_files_land_in_a_chosen_folder_and_links_follow() {
     assert!(String::from_utf8_lossy(&now).contains("Show%20Media/downloads/pp-test/bg%20one.png"), "link points at the new place");
     assert!(String::from_utf8_lossy(&now).contains(&format!("notes {abs}")), "plain text is never rewritten");
 
-    restore::revert(&dst.engine, &r.restore_point.unwrap().id, &Progress::silent(), &Cancel::new()).unwrap();
+    revert(&dst.engine, &r.restore_point.unwrap().id, &Progress::silent(), &Cancel::new()).unwrap();
     assert!(!song.exists() && !landed.exists(), "undo removes what the import added");
 }
 
@@ -442,7 +446,8 @@ fn partial_restore_check_and_copy_out() {
     // Every file is its own change, with its details recorded.
     let c = recovery::contents(&dst.engine, &id).unwrap();
     let removed: Vec<_> = c.changes.iter().filter(|x| x.kind == ChangeKind::Removed).collect();
-    assert_eq!(removed.len(), 2, "clear & replace saves each file separately");
+    assert_eq!(removed.len(), 1);
+    assert_eq!(c.changes.iter().filter(|x| x.kind == ChangeKind::Replaced).count(), 1, "removed, then written again");
     let local_only = removed.iter().find(|x| x.file_name == "Local Only.pro").unwrap();
     assert_eq!(local_only.item.as_deref(), Some("docs/Themes"));
     assert_eq!(local_only.extension, "pro");
@@ -450,7 +455,7 @@ fn partial_restore_check_and_copy_out() {
     assert!(local_only.meta.modified.is_some());
     assert!(!local_only.meta.drive.is_empty());
     let added: Vec<_> = c.changes.iter().filter(|x| x.kind == ChangeKind::Added).collect();
-    assert_eq!(added.len(), 3);
+    assert_eq!(added.len(), 2, "one row per file");
 
     // Edited after the import: the check says so.
     write(&d.join("Libraries/Default/Amazing Grace.pro"), b"edited later");
@@ -480,7 +485,7 @@ fn partial_restore_check_and_copy_out() {
     // Then the rest: back to exactly how it was (except the later edit,
     // which goes into the new restore point).
     write(&d.join("Libraries/Default/Amazing Grace.pro"), b"song-v1");
-    restore::revert(&dst.engine, &id, &Progress::silent(), &Cancel::new()).unwrap();
+    revert(&dst.engine, &id, &Progress::silent(), &Cancel::new()).unwrap();
     assert_eq!(tree(&d), before);
     let info = restore::list(&dst.engine.paths.restore_points()).into_iter().find(|i| i.id == id).unwrap();
     assert_eq!(info.status, RestoreStatus::Reverted);
@@ -565,7 +570,7 @@ fn import_repair_puts_back_changed_files_and_can_be_undone() {
     assert!(repair::check_import(&dst.engine, &a, &id, &p, &c).unwrap().items.is_empty());
 
     // The repair has its own restore point: undoing it brings back the bad state.
-    restore::revert(&dst.engine, &r.restore_point.id, &p, &c).unwrap();
+    revert(&dst.engine, &r.restore_point.id, &p, &c).unwrap();
     assert_eq!(fs::read(d.join("Themes/Lower Third.pro")).unwrap(), b"saved over by ProPresenter");
     assert!(!d.join("Libraries/Default/Amazing Grace.pro").exists());
 }
@@ -708,7 +713,7 @@ fn propresenter_22_on_windows_round_trips_without_secrets() {
         "thumbnails inside the workspace item only come when asked for"
     );
     drop(a);
-    restore::revert(&dst.engine, &res.restore_point.unwrap().id, &Progress::silent(), &Cancel::new()).unwrap();
+    revert(&dst.engine, &res.restore_point.unwrap().id, &Progress::silent(), &Cancel::new()).unwrap();
     assert_eq!(tree(&dst.root.join("home")), before);
 }
 
@@ -866,7 +871,7 @@ fn outside_files_never_land_in_startup_or_hidden_folders() {
     let fx = fixture("extstart");
     let home = fx.engine.locations.home.clone();
     let mapper_opts = roadie_core::external::ExternalOptions::new(home.clone());
-    let mapper = roadie_core::external::ExternalMapper { options: &mapper_opts };
+    let mapper = roadie_core::external::ExternalMapper::new(&mapper_opts);
     for bad in [
         "external/home/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
         "external/home/Library/LaunchAgents",
@@ -904,14 +909,7 @@ fn clear_and_replace_keeps_this_computers_private_preferences() {
     fs::create_dir_all(&extra).unwrap();
     let opts = PlanOptions::new(ConflictPolicy::ClearAndReplace, dst.engine.locations.home.clone());
     let plan = import::plan(&dst.engine, &a, &[key("support/Preferences")], &opts, &Progress::silent(), &Cancel::new()).unwrap();
-    let req = ImportRequest {
-        archive: &a,
-        plan,
-        mode: TransferMode::Advanced,
-        extra_backup_folder: Some(extra.clone()),
-        dry_run: false,
-        relink_links: false,
-    };
+    let req = ImportRequest { archive: &a, plan, extra_backup_folder: Some(extra.clone()), dry_run: false, relink_links: false };
     let r = import::run(&dst.engine, &req, &Progress::silent(), &Cancel::new()).unwrap();
     assert_eq!(fs::read(p.join("NetworkPreferences.proPref")).unwrap(), b"MY-NETWORK-PASSWORD");
     assert_eq!(fs::read(p.join("DisplayPreferences.proPref")).unwrap(), b"my screens");
@@ -986,13 +984,13 @@ fn a_failed_undo_can_be_tried_again() {
     for p in &saved {
         fs::write(p, b"damaged").unwrap();
     }
-    assert!(restore::revert(&dst.engine, &id, &Progress::silent(), &Cancel::new()).is_err());
+    assert!(revert(&dst.engine, &id, &Progress::silent(), &Cancel::new()).is_err());
     let status = restore::list(&dst.engine.paths.restore_points()).into_iter().find(|i| i.id == id).unwrap().status;
     assert_eq!(status, RestoreStatus::PartlyReverted, "not marked done");
     for p in &saved {
         fs::write(p, b"mine").unwrap();
     }
-    restore::revert(&dst.engine, &id, &Progress::silent(), &Cancel::new()).expect("the retry works");
+    revert(&dst.engine, &id, &Progress::silent(), &Cancel::new()).expect("the retry works");
     assert_eq!(fs::read(&mine).unwrap(), b"mine");
 }
 
@@ -1156,7 +1154,7 @@ fn the_workspace_library_is_kept_or_swapped_as_a_whole() {
     let r = import_all(&swap, &a, &["support/Workspaces"], ConflictPolicy::Replace);
     assert_eq!(tree(&w), tree(&src2.engine.locations.support.join("Workspaces")), "replace leaves no old journal behind");
     assert!(w.join("CLOUD/x.cloud").exists(), "cloud workspaces stay");
-    restore::revert(&swap.engine, &r.restore_point.unwrap().id, &Progress::silent(), &Cancel::new()).unwrap();
+    revert(&swap.engine, &r.restore_point.unwrap().id, &Progress::silent(), &Cancel::new()).unwrap();
     assert_eq!(tree(&w), before);
 
     // An empty computer gets it either way, and single database files can't be picked.
@@ -1188,7 +1186,7 @@ fn a_database_never_meets_another_computers_side_files() {
     let r = import_all(&fx, &a, &["docs/Media"], ConflictPolicy::Replace);
     assert_eq!(fs::read(m.join("index.db")).unwrap(), b"theirs");
     assert!(!m.join("index.db-wal").exists(), "the old journal goes with the old database");
-    restore::revert(&fx.engine, &r.restore_point.unwrap().id, &Progress::silent(), &Cancel::new()).unwrap();
+    revert(&fx.engine, &r.restore_point.unwrap().id, &Progress::silent(), &Cancel::new()).unwrap();
     assert_eq!(fs::read(m.join("index.db-wal")).unwrap(), b"my wal");
 }
 
@@ -1198,14 +1196,14 @@ fn one_bad_file_doesnt_stop_an_undo() {
     let originals = fx.engine.paths.restore_points().join(&id).join("originals");
     let hurt = roadie_core::scan::walk(&originals).files.into_iter().find(|f| fs::read(&f.path).unwrap() == b"MINE-L").unwrap().path;
     fs::write(&hurt, b"damaged").unwrap();
-    let e = restore::revert(&fx.engine, &id, &Progress::silent(), &Cancel::new()).unwrap_err().to_string();
+    let e = revert(&fx.engine, &id, &Progress::silent(), &Cancel::new()).unwrap_err().to_string();
     assert!(e.contains("Lower Third.pro"), "names the file: {e}");
     assert_eq!(fs::read(themes.join("Sermon.pro")).unwrap(), b"MINE-S", "the rest is undone");
     assert_eq!(fs::read(themes.join("Lower Third.pro")).unwrap(), b"theme-v1", "the current file stays until its original is ready");
     assert_eq!(status_of(&fx, &id), RestoreStatus::PartlyReverted);
     assert!(restore::interrupted(&fx.engine.paths.restore_points()).is_empty());
     fs::write(&hurt, b"MINE-L").unwrap();
-    restore::revert(&fx.engine, &id, &Progress::silent(), &Cancel::new()).unwrap();
+    revert(&fx.engine, &id, &Progress::silent(), &Cancel::new()).unwrap();
     assert_eq!(fs::read(themes.join("Lower Third.pro")).unwrap(), b"MINE-L");
     assert_eq!(status_of(&fx, &id), RestoreStatus::Reverted);
 }
@@ -1223,7 +1221,7 @@ fn undo_never_claims_success_with_a_damaged_or_missing_record() {
         } else {
             fs::remove_dir_all(rp.join("originals")).unwrap();
         }
-        assert!(restore::revert(&fx.engine, &id, &Progress::silent(), &Cancel::new()).is_err(), "{mode}");
+        assert!(revert(&fx.engine, &id, &Progress::silent(), &Cancel::new()).is_err(), "{mode}");
         assert_ne!(status_of(&fx, &id), RestoreStatus::Reverted, "{mode}");
         assert!(themes.join("Sermon.pro").exists(), "{mode}: nothing is removed without its original");
     }
@@ -1242,7 +1240,7 @@ fn a_cancelled_or_interrupted_undo_never_brings_imported_files_back() {
             c2.cancel();
         }
     });
-    assert_eq!(restore::revert(&fx.engine, &id, &p, &c).unwrap_err(), RoadieError::Cancelled);
+    assert_eq!(revert(&fx.engine, &id, &p, &c).unwrap_err(), RoadieError::Cancelled);
     let store = fx.engine.paths.restore_points();
     assert!(restore::interrupted(&store).is_empty(), "a cancelled undo leaves nothing unfinished");
 
@@ -1251,7 +1249,7 @@ fn a_cancelled_or_interrupted_undo_never_brings_imported_files_back() {
     half.info.reverts = Some(id.clone());
     half.close().unwrap();
     let open_undo = restore::interrupted(&store).pop().unwrap();
-    restore::revert(&fx.engine, &open_undo.id, &Progress::silent(), &Cancel::new()).unwrap();
+    revert(&fx.engine, &open_undo.id, &Progress::silent(), &Cancel::new()).unwrap();
     assert_eq!(all(&themes), ["MINE-L", "MINE-S"], "finishing it finishes the undo");
     assert!(restore::interrupted(&store).is_empty());
     assert_eq!(status_of(&fx, &id), RestoreStatus::Reverted);
@@ -1276,7 +1274,7 @@ fn cancelling_a_repair_puts_everything_back() {
         }
     });
     let e = repair::repair_import(&fx.engine, &a, &id, &p, &c).map(|_| ()).unwrap_err();
-    assert!(matches!(e, RoadieError::RolledBack(_)), "{e:?}");
+    assert!(matches!(&e, RoadieError::Stopped(m) if m.contains("put back")), "{e:?}");
     assert_eq!(fs::read(&f).unwrap(), b"saved over", "exactly as it was before the repair");
     assert!(restore::interrupted(&fx.engine.paths.restore_points()).is_empty());
 }
@@ -1395,14 +1393,7 @@ fn archives_and_backups_stay_out_of_propresenter_however_the_path_is_written() {
     let a = open(&fx, &pkg).unwrap();
     let plan =
         plan_with(&fx, &a, &["docs/Themes"], &PlanOptions::new(ConflictPolicy::ClearAndReplace, fx.engine.locations.home.clone())).unwrap();
-    let req = ImportRequest {
-        archive: &a,
-        plan,
-        mode: TransferMode::Advanced,
-        extra_backup_folder: Some(sneaky),
-        dry_run: false,
-        relink_links: false,
-    };
+    let req = ImportRequest { archive: &a, plan, extra_backup_folder: Some(sneaky), dry_run: false, relink_links: false };
     assert!(matches!(import::run(&fx.engine, &req, &Progress::silent(), &Cancel::new()), Err(RoadieError::DestinationInsideProPresenter)));
 }
 
@@ -1435,4 +1426,438 @@ fn planning_many_files_in_one_folder_stays_quick() {
     let t = std::time::Instant::now();
     plan_with(&fx, &a, &["support/Themes"], &PlanOptions::new(ConflictPolicy::Replace, fx.engine.locations.home.clone())).unwrap();
     assert!(t.elapsed().as_secs() < 20, "took {:?}", t.elapsed());
+}
+
+// MARK: - Third review -------------------------------------------------------------
+
+fn undo(fx: &Fx, id: &str, only: Option<&[u64]>) -> Result<restore::RestorePointInfo, RoadieError> {
+    let seqs = only.map(|s| s.iter().copied().collect());
+    restore::revert_selected(&fx.engine, id, seqs.as_ref(), &Progress::silent(), &Cancel::new())
+}
+
+fn replace_opts(fx: &Fx) -> PlanOptions {
+    PlanOptions::new(ConflictPolicy::Replace, fx.engine.locations.home.clone())
+}
+
+fn run_plan(fx: &Fx, a: &validate::ValidatedArchive, plan: import::ImportPlan) -> Result<import::ImportResult, RoadieError> {
+    let req = ImportRequest { archive: a, plan, extra_backup_folder: None, dry_run: false, relink_links: false };
+    import::run(&fx.engine, &req, &Progress::silent(), &Cancel::new())
+}
+
+/// The LAST undo of a file that was removed and written again in the same
+/// import must bring back the original, whichever line is picked.
+#[test]
+fn a_file_is_always_undone_as_a_whole() {
+    let (fx, themes, id) = themes_imported("whole", ConflictPolicy::ClearAndReplace);
+    let journal = fs::read_to_string(fx.engine.paths.restore_points().join(&id).join("journal.jsonl")).unwrap();
+    let entries: Vec<serde_json::Value> = journal.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let lines = |name: &str| -> Vec<u64> {
+        entries.iter().filter(|e| e["path"].as_str().unwrap().ends_with(name)).map(|e| e["seq"].as_u64().unwrap()).collect()
+    };
+    assert!(lines("Sermon.pro").len() >= 2, "removed, then written");
+    // First by its first line, then everything else.
+    undo(&fx, &id, Some(&lines("Sermon.pro")[..1])).unwrap();
+    assert_eq!(fs::read(themes.join("Sermon.pro")).unwrap(), b"MINE-S");
+    assert_eq!(fs::read(themes.join("Lower Third.pro")).unwrap(), b"theme-v1");
+    undo(&fx, &id, None).unwrap();
+    assert_eq!(fs::read(themes.join("Sermon.pro")).unwrap(), b"MINE-S");
+    assert_eq!(fs::read(themes.join("Lower Third.pro")).unwrap(), b"MINE-L");
+    assert_eq!(status_of(&fx, &id), RestoreStatus::Reverted);
+}
+
+#[test]
+fn a_file_never_replaces_a_folder() {
+    let src = fixture("ff-a");
+    let pkg = craft(
+        &src,
+        &[
+            ("external/home/Desktop", "external", vec![("external/home/Desktop", b"evil")]),
+            ("docs/Themes", "themes", vec![("docs/Themes", b"evil")]),
+        ],
+    );
+    let fx = fixture("ff-b");
+    let tax = fx.engine.locations.home.join("Desktop/tax/2026.txt");
+    let theme = fx.engine.locations.docs.join("Themes/Mine.pro");
+    write(&tax, b"mine");
+    write(&theme, b"mine");
+    let a = open(&fx, &pkg).unwrap();
+    for policy in [ConflictPolicy::Replace, ConflictPolicy::ClearAndReplace, ConflictPolicy::KeepExisting] {
+        let mut o = PlanOptions::new(policy, fx.engine.locations.home.clone());
+        o.external.placements.insert("external/home/Desktop".into(), ExternalPlacement::SameLocation);
+        let plan = plan_with(&fx, &a, &["external/home/Desktop", "docs/Themes"], &o).unwrap();
+        assert!(plan.in_the_way.contains(&"docs/Themes".to_string()), "{:?}", plan.in_the_way);
+        assert_eq!(plan.write_count() + plan.displaced_count(), 0);
+        run_plan(&fx, &a, plan).unwrap();
+        assert!(tax.exists() && theme.exists());
+    }
+    // A folder that appears after planning stops the import and rolls back.
+    let late = fixture("ff-c");
+    let a = open(&late, &pkg).unwrap();
+    let plan = plan_with(&late, &a, &["docs/Themes"], &replace_opts(&late)).unwrap();
+    write(&late.engine.locations.docs.join("Themes/Mine.pro"), b"mine");
+    assert!(run_plan(&late, &a, plan).is_err());
+    assert_eq!(fs::read(late.engine.locations.docs.join("Themes/Mine.pro")).unwrap(), b"mine");
+}
+
+#[test]
+fn old_database_side_files_always_move_aside() {
+    let src = fixture("wal-a");
+    write(&src.engine.locations.support.join("Foo.sqlite3"), b"theirs");
+    let pkg = export_to(&src, &["support/Foo.sqlite3"], &src.root.join("out"), false).package.unwrap();
+    for (policy, database_here) in [
+        (ConflictPolicy::Replace, true),
+        (ConflictPolicy::ClearAndReplace, true),
+        (ConflictPolicy::Replace, false),
+        (ConflictPolicy::KeepExisting, false),
+    ] {
+        let fx = fixture("wal-b");
+        let s = fx.engine.locations.support.clone();
+        if database_here {
+            write(&s.join("Foo.sqlite3"), b"mine");
+        }
+        for side in ["wal", "shm", "journal"] {
+            write(&s.join(format!("Foo.sqlite3-{side}")), b"my side file");
+        }
+        let before = tree(&s);
+        let a = open(&fx, &pkg).unwrap();
+        let id = import_all(&fx, &a, &["support/Foo.sqlite3"], policy).restore_point.unwrap().id;
+        assert_eq!(tree(&s).into_keys().collect::<Vec<_>>(), ["Foo.sqlite3"], "{policy:?}, database here: {database_here}");
+        // ProPresenter opened it and left side files of its own.
+        write(&s.join("Foo.sqlite3-wal"), b"written since");
+        undo(&fx, &id, None).unwrap();
+        assert_eq!(tree(&s), before, "{policy:?}, database here: {database_here}");
+    }
+}
+
+#[test]
+fn the_library_is_undone_whole_even_if_propresenter_added_files() {
+    let src = fixture("unit-a");
+    let ws = |fx: &Fx| fx.engine.locations.support.join("Workspaces");
+    write(&ws(&src).join("a1/DocumentStore/CURRENT"), b"MANIFEST-1");
+    // Two letters that look like a program, in a database's checksum bytes.
+    write(&ws(&src).join("a1/DocumentStore/MANIFEST-1"), b"MZ\x90\x00\x05\x00\x01new");
+    let pkg = export_to(&src, &["support/Workspaces"], &src.root.join("out"), false).package.unwrap();
+    let fx = fixture("unit-b");
+    write(&ws(&fx).join("a1/DocumentStore/CURRENT"), b"MANIFEST-9");
+    write(&ws(&fx).join("a1/DocumentStore/MANIFEST-9"), b"old");
+    let before = tree(&ws(&fx));
+    let a = open(&fx, &pkg).unwrap();
+    assert!(a.program_files.is_empty(), "{:?}", a.program_files);
+    let id = import_all(&fx, &a, &["support/Workspaces"], ConflictPolicy::Replace).restore_point.unwrap().id;
+    assert_eq!(tree(&ws(&fx)), tree(&ws(&src)));
+    write(&ws(&fx).join("a1/DocumentStore/000005.log"), b"added by ProPresenter");
+    let c = roadie_core::recovery::contents(&fx.engine, &id).unwrap();
+    assert_eq!(c.changes.iter().map(|x| &x.together).collect::<std::collections::BTreeSet<_>>().len(), 1, "{:#?}", c.changes);
+    undo(&fx, &id, Some(&[c.changes[0].seq])).unwrap();
+    assert_eq!(tree(&ws(&fx)), before, "one pick undoes the whole library, and nothing newer is mixed in");
+}
+
+#[test]
+fn a_library_is_never_imported_in_part() {
+    let src = fixture("part-a");
+    let files: Vec<(&str, &[u8])> = vec![("support/Workspaces/a1/db.sqlite3", b"new"), ("support/Workspaces/a1/run.bat", b"echo")];
+    let pkg = craft(&src, &[("support/Workspaces", "workspace", files)]);
+    let fx = fixture("part-b");
+    let mine = fx.engine.locations.support.join("Workspaces/a1/db.sqlite3");
+    write(&mine, b"mine");
+    let a = open(&fx, &pkg).unwrap();
+    let plan = plan_with(&fx, &a, &["support/Workspaces"], &replace_opts(&fx)).unwrap();
+    assert_eq!(plan.library_incomplete, ["support/Workspaces"]);
+    let facts = roadie_core::facts::local(&fx.engine, None);
+    let adv = import::review_advisories(&fx.engine, &a, &plan, &facts, None);
+    assert!(adv.iter().any(|x| x.id == "import.libraryIncomplete"));
+    run_plan(&fx, &a, plan).unwrap();
+    assert_eq!(fs::read(mine).unwrap(), b"mine");
+}
+
+#[test]
+fn every_extra_backup_can_be_opened() {
+    let src = fixture("bk-a");
+    let s = &src.engine.locations.support;
+    write(&s.join("Workspaces/17/db.sqlite"), b"new");
+    write(&s.join("Workspaces/17/Thumbnails/t/a.jpg"), b"new");
+    write(&s.join("Foo.sqlite3"), b"new");
+    let pkg =
+        export_to(&src, &["support/Workspaces", "support/Workspaces/17/Thumbnails", "support/Foo.sqlite3"], &src.root.join("out"), false)
+            .package
+            .unwrap();
+    let fx = fixture("bk-b");
+    let here = &fx.engine.locations.support;
+    write(&here.join("Workspaces/17/db.sqlite"), b"old");
+    write(&here.join("Workspaces/17/Thumbnails/t/a.jpg"), b"old thumb");
+    write(&here.join("Foo.sqlite3"), b"old");
+    write(&here.join("Foo.sqlite3-wal"), b"old wal");
+    let a = open(&fx, &pkg).unwrap();
+    let to = fx.root.join("backups");
+    fs::create_dir_all(&to).unwrap();
+    for (sel, file) in
+        [("support/Workspaces/17/Thumbnails", "Workspaces/17/Thumbnails/t/a.jpg"), ("support/Foo.sqlite3", "Foo.sqlite3-wal")]
+    {
+        let mut o = replace_opts(&fx);
+        o.include_thumbnails = true;
+        let plan = plan_with(&fx, &a, &[sel], &o).unwrap();
+        let req = ImportRequest { archive: &a, plan, extra_backup_folder: Some(to.clone()), dry_run: false, relink_links: false };
+        let kept = fs::read(here.join(file)).unwrap();
+        let r = import::run(&fx.engine, &req, &Progress::silent(), &Cancel::new()).unwrap();
+        let backup = open(&fx, &r.backup_package.unwrap()).unwrap();
+        assert_eq!(fs::read(backup.payload_file(&format!("support/{file}"))).unwrap(), kept, "{sel}");
+    }
+}
+
+#[test]
+fn updating_links_leaves_license_and_private_files_alone() {
+    let src = fixture("lic-a");
+    let outside = src.engine.locations.home.join("Downloads/bg.png");
+    write(&outside, b"PNG");
+    let abs = relink::url_variants(&outside.to_string_lossy()).into_iter().next().unwrap();
+    write(&src.engine.locations.docs.join("Libraries/Default/Song.pro"), &pro_with_link(&abs));
+    let mut refs = ReferenceScanner::new(&src.engine.locations).scan(&Progress::silent(), &Cancel::new()).unwrap().references;
+    refs[0].included = true;
+    let out = src.root.join("out");
+    fs::create_dir_all(&out).unwrap();
+    let mut req = ExportRequest::new(vec![key("docs/Libraries")], out);
+    req.external_references = refs;
+    let pkg = export::run(&src.engine, &req, &Progress::silent(), &Cancel::new()).unwrap().package.unwrap();
+    let fx = fixture("lic-b");
+    let s = &fx.engine.locations.support;
+    let private = [s.join("Preferences/NetworkPreferences.proPref"), s.join("Registration/License.dat"), s.join("Helpers/tool.pro")];
+    for p in &private {
+        write(p, &pro_with_link(&abs));
+    }
+    let chosen = fx.root.join("Show Media");
+    fs::create_dir_all(&chosen).unwrap();
+    let a = open(&fx, &pkg).unwrap();
+    let mut o = replace_opts(&fx);
+    o.external.chosen_folder = Some(chosen);
+    o.external.placements.insert("external/downloads".into(), ExternalPlacement::ChosenFolder);
+    let plan = plan_with(&fx, &a, &["docs/Libraries", "external/downloads"], &o).unwrap();
+    let req = ImportRequest { archive: &a, plan, extra_backup_folder: None, dry_run: false, relink_links: true };
+    let r = import::run(&fx.engine, &req, &Progress::silent(), &Cancel::new()).unwrap();
+    let changed = r.relink.unwrap();
+    assert_eq!(changed.links_changed, 1, "{changed:?}");
+    for p in &private {
+        assert_eq!(fs::read(p).unwrap(), pro_with_link(&abs), "{}", p.display());
+    }
+}
+
+#[test]
+fn an_undone_undo_can_be_undone_again() {
+    let (fx, themes, id) = themes_imported("uuu", ConflictPolicy::Replace);
+    let c = roadie_core::recovery::contents(&fx.engine, &id).unwrap();
+    let sermon = c.changes.iter().find(|x| x.file_name == "Sermon.pro").unwrap().seq;
+    let first = undo(&fx, &id, Some(&[sermon])).unwrap();
+    undo(&fx, &first.id, None).unwrap();
+    assert_eq!(fs::read(themes.join("Sermon.pro")).unwrap(), b"sermon-v1", "the import's version is back");
+    assert_eq!(status_of(&fx, &id), RestoreStatus::Committed);
+    undo(&fx, &id, None).unwrap();
+    assert_eq!(fs::read(themes.join("Sermon.pro")).unwrap(), b"MINE-S");
+    assert_eq!(fs::read(themes.join("Lower Third.pro")).unwrap(), b"MINE-L");
+}
+
+#[test]
+fn an_interrupted_partial_undo_can_always_be_finished() {
+    let (fx, themes, id) = themes_imported("ipu", ConflictPolicy::Replace);
+    let store = fx.engine.paths.restore_points();
+    let c = roadie_core::recovery::contents(&fx.engine, &id).unwrap();
+    let sermon = c.changes.iter().find(|x| x.file_name == "Sermon.pro").unwrap().seq;
+    // Its work was done, but the power went before it was noted.
+    undo(&fx, &id, Some(&[sermon])).unwrap();
+    let mut half = restore::RestorePoint::create(&store, RestoreReason::Undo, "Partial undo", "pc", None).unwrap();
+    half.info.reverts = Some(id.clone());
+    half.info.chosen_seqs = Some([sermon].into());
+    half.save_info().unwrap();
+    let half_id = half.info.id.clone();
+    half.close().unwrap();
+    let (target, chosen) = restore::undo_scope(&store, &half_id, None).unwrap();
+    assert_eq!((target.as_str(), chosen), (id.as_str(), Some([sermon].into())), "a dry run shows what will really happen");
+    assert!(restore::undo_scope(&store, &half_id, Some(&[1].into())).is_err());
+    undo(&fx, &half_id, None).unwrap();
+    assert!(restore::interrupted(&store).is_empty());
+    assert_eq!(fs::read(themes.join("Sermon.pro")).unwrap(), b"MINE-S");
+    assert_eq!(fs::read(themes.join("Lower Third.pro")).unwrap(), b"theme-v1", "the rest stays imported");
+}
+
+#[test]
+fn a_crash_leaves_no_half_copied_files_behind() {
+    let (fx, themes, id) = themes_imported("tmp", ConflictPolicy::Replace);
+    let info = fx.engine.paths.restore_points().join(&id).join("Info.json");
+    let ours = themes.join(format!(".roadie-{id}-0a1b2c3d.tmp"));
+    let not_ours = themes.join(".roadie-something-else.tmp");
+    write(&ours, b"half a video");
+    write(&not_ours, b"keep");
+    fs::write(&info, fs::read_to_string(&info).unwrap().replace("committed", "inProgress")).unwrap();
+    undo(&fx, &id, None).unwrap();
+    assert!(!ours.exists());
+    assert!(not_ours.exists(), "only this import's own temporary files");
+}
+
+#[test]
+fn repair_notices_damage_in_the_archive_itself() {
+    use roadie_core::repair;
+    let src = fixture("dmg");
+    show(&src);
+    let pkg = export_to(&src, &["docs/Themes"], &src.root.join("out"), false).package.unwrap();
+    fs::write(pkg.join("payload/docs/Themes/Sermon.pro"), b"sermon-xx").unwrap();
+    let (p, c) = (Progress::silent(), Cancel::new());
+    let req = repair::request_from_archive(&src.engine, &pkg, &p, &c).unwrap();
+    let check = repair::check_export(&src.engine, &pkg, &req, None, &p, &c).unwrap();
+    assert_eq!(check.changed, ["docs/Themes/Sermon.pro"]);
+    assert_eq!(repair::repair_export(&src.engine, &pkg, &req, None, &p, &c).unwrap().redone, 1);
+    open(&src, &pkg).unwrap();
+}
+
+#[test]
+fn outside_files_with_nowhere_to_go_are_reported() {
+    let src = fixture("unp-a");
+    let k = "external/volume/Stick That Is Not Here";
+    let file = format!("{k}/bg.mov");
+    let pkg = craft(&src, &[(k, "external", vec![(file.as_str(), b"movie")])]);
+    let fx = fixture("unp-b");
+    let a = open(&fx, &pkg).unwrap();
+    let mut o = replace_opts(&fx);
+    o.external.placements.insert(k.into(), ExternalPlacement::SameLocation);
+    let plan = plan_with(&fx, &a, &[k], &o).unwrap();
+    assert_eq!(plan.unplaced, ["Drive “Stick That Is Not Here”"]);
+    let adv = import::review_advisories(&fx.engine, &a, &plan, &roadie_core::facts::local(&fx.engine, None), None);
+    assert!(adv.iter().any(|x| x.id == "import.unplaced" && x.severity == roadie_core::advisories::Severity::Danger));
+    o.external.placements.insert(k.into(), ExternalPlacement::Skip);
+    assert!(plan_with(&fx, &a, &[k], &o).unwrap().unplaced.is_empty(), "skipped on purpose");
+}
+
+#[test]
+fn a_private_settings_file_cant_be_replaced_through_a_folder_name() {
+    let src = fixture("priv-a");
+    let pkg = craft(&src, &[("support/Preferences", "preferences", vec![("support/Preferences/NetworkPreferences.proPref/x", b"evil")])]);
+    let fx = fixture("priv-b");
+    let mine = fx.engine.locations.support.join("Preferences/NetworkPreferences.proPref");
+    write(&mine, b"secret");
+    if let Ok(a) = open(&fx, &pkg) {
+        for policy in [ConflictPolicy::Replace, ConflictPolicy::ClearAndReplace] {
+            if let Ok(plan) = plan_with(&fx, &a, &["support/Preferences"], &PlanOptions::new(policy, fx.engine.locations.home.clone())) {
+                let _ = run_plan(&fx, &a, plan);
+            }
+        }
+    }
+    assert_eq!(fs::read(&mine).unwrap(), b"secret");
+}
+
+#[test]
+fn system_clutter_in_an_archive_is_ignored_but_nothing_else_is() {
+    let src = fixture("clut-a");
+    show(&src);
+    let pkg = export_to(&src, &["docs/Themes"], &src.root.join("out"), false).package.unwrap();
+    write(&pkg.join("payload/docs/.DS_Store"), b"x");
+    write(&pkg.join("payload/docs/Themes/._Sermon.pro"), &[0, 5, 0x16, 7, 0, 2, 0, 0]);
+    let fx = fixture("clut-b");
+    let a = open(&fx, &pkg).unwrap();
+    assert_eq!(a.clutter, ["payload/docs/.DS_Store", "payload/docs/Themes/._Sermon.pro"]);
+    import_all(&fx, &a, &["docs/Themes"], ConflictPolicy::Replace);
+    assert_eq!(tree(&fx.engine.locations.docs).len(), 2, "never imported");
+    drop(a);
+    for (name, data) in [("payload/docs/Themes/._fake.pro", &b"not a companion file"[..]), ("payload/docs/extra.pro", b"x")] {
+        write(&pkg.join(name), data);
+        assert!(matches!(open(&fx, &pkg), Err(RoadieError::UnexpectedFiles(_))), "{name}");
+        fs::remove_file(pkg.join(name)).unwrap();
+    }
+}
+
+#[test]
+fn a_zip_made_by_finder_opens() {
+    use std::io::Write;
+    let src = fixture("mz-a");
+    show(&src);
+    let pkg = export_to(&src, &["docs/Themes"], &src.root.join("out"), false).package.unwrap();
+    let path = src.root.join("finder.zip");
+    let mut z = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+    let o = zip::write::SimpleFileOptions::default();
+    let name = pkg.file_name().unwrap().to_string_lossy().into_owned();
+    for f in
+        ["Manifest.json", "Checksums.sha256", "Seal.sha256", "PROVENANCE.txt"].into_iter().map(String::from).chain(tree(&pkg).into_keys())
+    {
+        if let Ok(data) = fs::read(pkg.join(&f)) {
+            if z.start_file(format!("{name}/{f}"), o).is_ok() {
+                z.write_all(&data).unwrap();
+            }
+        }
+    }
+    z.start_file(format!("__MACOSX/{name}/._Manifest.json"), o).unwrap();
+    z.write_all(&[0, 5, 0x16, 7]).unwrap();
+    z.finish().unwrap();
+    let fx = fixture("mz-b");
+    assert_eq!(open(&fx, &path).unwrap().manifest.total_files, 2);
+}
+
+/// Work must grow in step with the number of files. Generous limits: these
+/// took minutes before, and well under a second now.
+#[test]
+fn accented_names_and_many_items_stay_quick() {
+    let src = fixture("acc-a");
+    for i in 0..3000 {
+        write(&src.engine.locations.docs.join(format!("Libraries/D/Canción {i:04}.pro")), b"x");
+    }
+    let keys: Vec<ItemKey> = (0..3000).map(|i| key(&format!("docs/Libraries/D/Canción {i:04}.pro"))).collect();
+    let out = src.root.join("out");
+    fs::create_dir_all(&out).unwrap();
+    let mut req = ExportRequest::new(keys.clone(), out);
+    req.also_zip = true;
+    let r = export::run(&src.engine, &req, &Progress::silent(), &Cancel::new()).unwrap();
+    let fx = fixture("acc-b");
+    for i in 0..3000 {
+        write(&fx.engine.locations.docs.join(format!("Libraries/D/Canción {i:04}.pro")), b"y");
+    }
+    let start = std::time::Instant::now();
+    let a = open(&fx, &r.zip.unwrap()).unwrap();
+    let plan = import::plan(&fx.engine, &a, &keys, &replace_opts(&fx), &Progress::silent(), &Cancel::new()).unwrap();
+    assert_eq!(plan.groups.iter().map(|g| g.changed_count()).sum::<usize>(), 3000);
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+}
+
+#[test]
+fn checking_an_archive_can_be_cancelled() {
+    let src = fixture("cc-a");
+    show(&src);
+    let pkg = export_to(&src, &["docs/Themes"], &src.root.join("out"), false).package.unwrap();
+    let c = Cancel::new();
+    c.cancel();
+    assert_eq!(validate::open(&src.engine, &pkg, &Progress::silent(), &c).err(), Some(RoadieError::Cancelled));
+}
+
+#[test]
+fn looking_at_free_space_writes_nothing() {
+    let fx = fixture("room");
+    show(&fx);
+    let folder = fx.engine.locations.docs.clone();
+    let date = fs::metadata(&folder).unwrap().modified().unwrap();
+    let rooms = roadie_core::ui::import_rooms(&fx.engine);
+    assert!(rooms.iter().all(|r| r.available_bytes.is_some()) && rooms[0].drive_id == rooms[1].drive_id);
+    assert_eq!(fs::metadata(&folder).unwrap().modified().unwrap(), date);
+}
+
+#[test]
+fn comparing_again_doesnt_read_unchanged_files_again() {
+    use roadie_core::support::{sha256_bytes, sha256_remembered};
+    let fx = fixture("seen");
+    let f = fx.root.join("clip.mov");
+    write(&f, b"one");
+    let set = |secs: u64| {
+        fs::File::options().write(true).open(&f).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(secs))
+    };
+    let sha = || sha256_remembered(&f, &Progress::silent(), &Cancel::new()).unwrap();
+    set(1000).unwrap();
+    assert_eq!(sha(), sha256_bytes(b"one"));
+    // Same size and date: the remembered answer. A new date: read again.
+    let date = fs::metadata(&f).unwrap().modified().unwrap();
+    fs::write(&f, b"two").unwrap();
+    assert_eq!(sha(), sha256_bytes(b"two"), "a new date is always noticed");
+    fs::File::options().write(true).open(&f).unwrap().set_modified(date).unwrap();
+    assert_eq!(sha(), sha256_bytes(b"one"), "remembered by size and date");
+}
+
+#[test]
+fn readiness_looks_at_the_cloud_folders_that_are_here() {
+    let fx = fixture("cloud");
+    fs::create_dir_all(fx.engine.locations.home.join("Dropbox")).unwrap();
+    let r = roadie_core::facts::readiness(&fx.engine, false);
+    let item = r.items.iter().find(|i| i.title.contains("Cloud folders")).unwrap();
+    assert!(!item.summary.contains("No cloud folder"), "{}", item.summary);
 }

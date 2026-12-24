@@ -20,9 +20,13 @@ use crate::readiness::{self, ReadinessChecker, ReadinessReport, SystemSettingsRe
 use crate::settings::ExperimentalFeature;
 use crate::support::{Cancel, Progress};
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Readiness for this computer, following its settings.
-pub fn readiness(engine: &Engine, check_license: bool, cloud_folders: Vec<PathBuf>) -> ReadinessReport {
+pub fn readiness(engine: &Engine, check_license: bool) -> ReadinessReport {
+    let own = engine.settings.default_export_folder.iter().map(PathBuf::from);
+    let cloud_folders = crate::system::cloud_folders(&engine.locations.home).into_iter().map(|(_, p)| p).chain(own).collect();
     let mut options = engine.settings.readiness_options(cloud_folders);
     if check_license {
         options.experimental.insert(readiness::ReadinessCheck::License);
@@ -36,16 +40,27 @@ pub fn show_extras(engine: &Engine, read_compressed: bool, check_license: bool, 
     let expand = read_compressed || engine.settings.is_on(ExperimentalFeature::ReadCompressed);
     let installed = fonts::installed(&engine.locations.home);
     let used = fonts::scan_usage(&engine.locations, &installed, expand, progress, cancel).ok();
-    let report = readiness(engine, check_license || engine.settings.is_on(ExperimentalFeature::LicenseCheck), vec![]);
+    let report = readiness(engine, check_license || engine.settings.is_on(ExperimentalFeature::LicenseCheck));
     ShowExtras { used_fonts: used, bibles: Some(report.bibles.clone()), hardware: hardware::capture(), readiness: Some(report) }
 }
 
 /// This computer's fonts, Bibles and hardware, for comparing with an archive.
+/// Fonts and hardware are slow to ask for, so the answer is kept for a
+/// minute (opening an archive and planning its import both need it).
 pub fn local(engine: &Engine, archive_folder: Option<PathBuf>) -> LocalFacts {
-    LocalFacts {
+    static KEPT: Mutex<Option<(Instant, PathBuf, LocalFacts)>> = Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((at, home, facts)) = kept.as_ref() {
+        if at.elapsed() < Duration::from_secs(60) && *home == engine.locations.home {
+            return LocalFacts { bibles: readiness::installed_bibles(&engine.locations), archive_folder, ..facts.clone() };
+        }
+    }
+    let facts = LocalFacts {
         font_families: fonts::installed(&engine.locations.home).into_values().map(|f| f.family).collect(),
         bibles: readiness::installed_bibles(&engine.locations),
         hardware: hardware::capture(),
         archive_folder,
-    }
+    };
+    *kept = Some((Instant::now(), engine.locations.home.clone(), facts.clone()));
+    facts
 }

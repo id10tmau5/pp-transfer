@@ -232,17 +232,27 @@ pub fn generate(loc: &Locations, snap: &SystemSnapshot, max_depth: usize, extern
     out.join("\n") + "\n"
 }
 
-/// Folder tree with per-folder file counts by extension and size.
-/// A file type for the summary. Odd "extensions" are often the end of a
-/// sentence-like name ("Dr. Jones"), so they aren't shown.
+/// The only file types a report names. Anything else after a dot can be part
+/// of a name ("Dr. Jones", "J.Smith"), so it's counted as "(other)". The
+/// capture scripts in tools/ have the same list.
+const KNOWN_TYPES: &str = "\
+    pro pro5 pro6 pro6x pro6plx pro6pl pro6template probundle proplaylist propref propaths protheme sqlite sqlite3 \
+    sqlite3-wal sqlite3-shm sqlite3-journal db db-wal db-shm db-journal ldb sst log json xml plist yaml yml ini cfg \
+    conf config dat data bin bak old tmp lock cloud txt rtf rtfd doc docx pdf csv xls xlsx ppt pptx key html htm url \
+    webloc lnk ics srt vtt zip gz tar 7z rar mov mp4 m4v avi mkv mpg mpeg webm mxf hevc wmv flv ts mts m2ts mp3 m4a \
+    wav aif aiff aac flac ogg wma mid midi jpg jpeg png gif tif tiff heic heif bmp psd webp svg ico icns ai eps ttf \
+    otf ttc dfont woff woff2 exe dll bat cmd ps1 msi sh command app dylib so jar js py vbs";
+
+/// A file's type for the summary.
 fn type_of(path: &Path) -> String {
     match path.extension().map(|e| e.to_string_lossy().to_lowercase()) {
         None => "(no extension)".into(),
-        Some(e) if e.len() <= 12 && e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') => format!(".{e}"),
-        Some(_) => "(odd)".into(),
+        Some(e) if KNOWN_TYPES.split_whitespace().any(|t| t == e) => format!(".{e}"),
+        Some(_) => "(other)".into(),
     }
 }
 
+/// Folder tree with per-folder file counts by extension and size.
 fn tree(dir: &Path, depth: usize, max_depth: usize, shown: &mut Names, out: &mut Vec<String>) {
     let indent = "  ".repeat(depth);
     let mut names: Vec<String> =
@@ -287,6 +297,20 @@ mod tests {
     use super::*;
     use crate::model::Platform;
 
+    /// The three lists of file types (here and in both scripts) match.
+    #[test]
+    fn capture_scripts_know_the_same_types() {
+        let mut here: Vec<&str> = KNOWN_TYPES.split_whitespace().collect();
+        here.sort_unstable();
+        for script in [include_str!("../../../tools/roadie-layout-capture.sh"), include_str!("../../../tools/roadie-layout-capture.ps1")] {
+            let list = script.split("KNOWN_TYPES:begin").nth(1).unwrap().split("KNOWN_TYPES:end").next().unwrap();
+            let quoted = list.split(['"', '\'']).nth(1).unwrap();
+            let mut there: Vec<&str> = quoted.split_whitespace().collect();
+            there.sort_unstable();
+            assert_eq!(here, there);
+        }
+    }
+
     #[test]
     fn reports_dont_show_names_people_chose() {
         let home = std::env::temp_dir().join(format!("roadie-layout-{}", crate::util::new_id())).join("Jane Doe");
@@ -301,6 +325,8 @@ mod tests {
         for f in [
             "UserWorkspaces/Grace Chapel/Libraries/Smith Funeral/Dr. Eulogy Jones",
             "UserWorkspaces/Grace Chapel/Configuration/Stage",
+            "UserWorkspaces/Grace Chapel/Libraries/Smith Funeral/J.Smith",
+            "UserWorkspaces/Grace Chapel/Libraries/Smith Funeral/Sunday.pro",
             "Secret-note.txt",
         ] {
             let p = support.join(f);
@@ -310,10 +336,11 @@ mod tests {
         std::fs::create_dir_all(loc.docs.join("Smith Wedding")).unwrap();
         let snap = crate::system::snapshot(&loc, false, false);
         let safe = generate(&loc, &snap, 5, None, false);
-        for name in ["Jane", "Grace", "Smith", "Eulogy", "eulogy", "jones", "Secret"] {
+        for name in ["Jane", "Grace", "Smith", "Eulogy", "eulogy", "jones", "smith", "Secret"] {
             assert!(!safe.contains(name), "{name} is in the report:\n{safe}");
         }
         assert!(safe.contains("Configuration/") && safe.contains("Libraries/") && safe.contains("dir-001"));
+        assert!(safe.contains(".pro x1") && safe.contains("(other) x2"), "{safe}");
         assert!(generate(&loc, &snap, 5, None, true).contains("Smith Funeral"));
         std::fs::remove_dir_all(home.parent().unwrap()).unwrap();
     }

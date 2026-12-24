@@ -14,7 +14,7 @@
 // =============================================================================
 
 import { api, DisclaimerText } from "./api.js";
-import { h } from "./dom.js";
+import { h, modal, openModal } from "./dom.js";
 
 let text: DisclaimerText | null = null;
 
@@ -39,19 +39,15 @@ function body(t: DisclaimerText): HTMLElement[] {
 export function showLicense(): void {
   const t = text;
   if (!t) return;
-  document.getElementById("license-view")?.remove();
-  const close = () => back.remove();
-  const box = h("div", { class: "modal disclaimer", role: "dialog", "aria-modal": "true", "aria-labelledby": "lv-title" },
+  const close = () => box.close();
+  const box = modal({ id: "license-view", title: "lv-title", cls: "disclaimer" },
     h("h2", { id: "lv-title" }, "MIT License"),
     // Re-flow the file's hard-wrapped lines so it reads well at any width.
     h("pre", { class: "license-text" }, t.licenseText.replace(/\r/g, "").replace(/([^\n])\n(?!\n)/g, "$1 ")),
     h("div", { class: "row", style: "margin-top:12px;justify-content:space-between" },
       h("button", { class: "btn", onclick: () => void api.openLicenseOnline() }, "View on GitHub"),
       h("button", { class: "btn primary", onclick: close }, "Close")));
-  const back = h("div", { class: "modal-back", id: "license-view", onclick: (e: Event) => { if (e.target === back) close(); } }, box);
-  back.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); close(); } });
-  document.body.append(back);
-  (box.querySelector("button.primary") as HTMLButtonElement | null)?.focus();
+  openModal(box);
 }
 
 /** First launch: nothing else can be used until this is accepted. Quit closes Roadie. */
@@ -65,8 +61,7 @@ export function requireAcceptance(): Promise<void> {
       accept.textContent = "Saving…";
       try {
         text = await api.acceptDisclaimer();
-        back.remove();
-        shell?.removeAttribute("inert");
+        box.remove();
         renderFinePrint();
         resolve();
       } catch (e) {
@@ -77,17 +72,12 @@ export function requireAcceptance(): Promise<void> {
     } }, "Accept and continue");
     tick.addEventListener("change", () => { (accept as HTMLButtonElement).disabled = !tick.checked; });
     const err = h("p", { class: "small", style: "color:var(--danger)" });
-    const box = h("div", { class: "modal disclaimer", role: "alertdialog", "aria-modal": "true", "aria-labelledby": "dc-title" },
+    // This one can't be dismissed with Escape or a click outside it.
+    const box = modal({ id: "disclaimer-gate", title: "dc-title", cls: "disclaimer", mustAnswer: true },
       h("h2", { id: "dc-title" }, t.title), ...body(t),
       h("label", { class: "switch", style: "margin:10px 0" }, tick, t.acceptLabel), err,
       h("div", { class: "row", style: "margin-top:12px;justify-content:space-between" }, h("button", { class: "btn", onclick: () => void api.quitApp() }, "Quit"), accept));
-    const back = h("div", { class: "modal-back", id: "disclaimer-gate" }, box);
-    // This one can't be dismissed with Escape or a click outside it.
-    back.addEventListener("keydown", (e) => { if (e.key === "Escape") e.stopPropagation(); });
-    // Keyboard and screen-reader users can't reach the app behind it either.
-    const shell = document.querySelector(".shell");
-    shell?.setAttribute("inert", "");
-    document.body.append(back);
+    openModal(box);
     (tick as HTMLInputElement).focus();
   });
 }
@@ -96,15 +86,11 @@ export function requireAcceptance(): Promise<void> {
 export function showDisclaimer(): void {
   const t = text;
   if (!t) return;
-  document.getElementById("disclaimer-view")?.remove();
-  const close = () => back.remove();
-  const box = h("div", { class: "modal disclaimer", role: "dialog", "aria-modal": "true", "aria-labelledby": "dv-title" },
+  const close = () => box.close();
+  const box = modal({ id: "disclaimer-view", title: "dv-title", cls: "disclaimer" },
     h("h2", { id: "dv-title" }, t.title), ...body(t), accepted(t),
     h("div", { class: "row", style: "margin-top:12px;justify-content:flex-end" }, h("button", { class: "btn primary", onclick: close }, "Close")));
-  const back = h("div", { class: "modal-back", id: "disclaimer-view", onclick: (e: Event) => { if (e.target === back) close(); } }, box);
-  back.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
-  document.body.append(back);
-  (box.querySelector("button.primary") as HTMLButtonElement | null)?.focus();
+  openModal(box);
 }
 
 function accepted(t: DisclaimerText): HTMLElement {

@@ -7,7 +7,10 @@
 #               the interface tests (Linux); run the read-only layout capture
 #               scripts on macOS and Windows; build the desktop apps and the
 #               CLI; collect third-party licenses. Tags v* make a draft
-#               GitHub Release with SHA256SUMS.txt and build attestations.
+#               GitHub Release with SHA256SUMS.txt and build attestations,
+#               only in the public roadie-pp repository. Tags with a dash
+#               (v1.1.0-beta.1) are pre-releases: on Windows they get the
+#               .exe installer but no .msi, whose version can't say "beta".
 #               Actions are pinned to exact commits; Dependabot updates them.
 # Author      : Rocky Cooper (id10tmau5)
 # Version     : 1.0.0
@@ -36,6 +39,33 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
+  # Fails within seconds when the version numbers or the tag are wrong.
+  version:
+    name: Version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      windows_bundles: ${{ steps.v.outputs.windows_bundles }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: v
+        run: |
+          CARGO=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          TAURI=$(jq -r .version app/src-tauri/tauri.conf.json)
+          NPM=$(jq -r .version app/package.json)
+          echo "Cargo.toml $CARGO, tauri.conf.json $TAURI, package.json $NPM"
+          [[ -n "$CARGO" && "$CARGO" == "$TAURI" && "$CARGO" == "$NPM" ]] || { echo "::error::The version numbers don't match."; exit 1; }
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            [[ "$GITHUB_REPOSITORY" == id10tmau5/roadie-pp ]] || { echo "::error::Releases are only made in id10tmau5/roadie-pp: the build attestations carry the repository's name."; exit 1; }
+            [[ "${GITHUB_REF_NAME#v}" == "$CARGO" ]] || { echo "::error::The tag is $GITHUB_REF_NAME, but the app is version $CARGO."; exit 1; }
+            V="$CARGO"
+          else
+            V="$CARGO-ci.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          if [[ "$CARGO" == *-* ]]; then echo "windows_bundles=nsis"; else echo "windows_bundles=nsis,msi"; fi >> "$GITHUB_OUTPUT"
+
   test:
     name: Test (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -64,8 +94,10 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: app/package-lock.json
+      # Bash everywhere: PowerShell carries on after a command that fails.
       - name: Build the UI
         working-directory: app
+        shell: bash
         run: |
           npm ci
           npm run build:ui
@@ -81,7 +113,7 @@ jobs:
         run: |
           cargo build -p roadie-core --example ui_bridge --locked
           cd app
-          npx playwright install --with-deps chromium
+          npx --no -- playwright install --with-deps chromium
           npm run test:ui
       - name: CLI smoke test
         shell: bash
@@ -138,6 +170,7 @@ jobs:
           mkdir -p "$PP/UserWorkspaces/ProPresenter/Libraries/Smith Family Funeral"
           printf 'x' > "$PP/UserWorkspaces/ProPresenter/Libraries/Smith Family Funeral/Eulogy.pro"
           printf 'x' > "$PP/UserWorkspaces/ProPresenter/Libraries/Smith Family Funeral/Dr. Eulogy Smith"
+          printf 'x' > "$PP/UserWorkspaces/ProPresenter/Libraries/Smith Family Funeral/J.Smith"
           printf 'c' > "$PP/Workspaces/e8a6/workspace.cloud"
           printf 'SQLite format 3\0' > "$PP/Workspaces/e8a6/DocumentStore/db.sqlite3"
           printf '\317\372\355\376' > "$PP/Helpers/Workspaces/helper"
@@ -192,6 +225,7 @@ jobs:
           New-Item -ItemType Directory -Force $lib | Out-Null
           Set-Content -LiteralPath (Join-Path $lib 'Eulogy.pro') -Value 'x'
           Set-Content -LiteralPath (Join-Path $lib 'Dr. Eulogy Smith') -Value 'x'
+          Set-Content -LiteralPath (Join-Path $lib 'J.Smith') -Value 'x'
           $n = 0
           foreach ($shell in @('powershell', 'pwsh')) {
             $n += 1
@@ -243,12 +277,13 @@ jobs:
 
   build:
     name: Build (${{ matrix.name }})
-    needs: [test]
+    needs: [version, test]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
       # The oldest macOS the command-line tool runs on (the app's is in tauri.conf.json).
       MACOSX_DEPLOYMENT_TARGET: "14.0"
+      V: ${{ needs.version.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -261,7 +296,6 @@ jobs:
           - name: Windows x64
             os: windows-latest
             targets: x86_64-pc-windows-msvc
-            tauri: --bundles nsis,msi
             cli: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -277,25 +311,12 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: app/package-lock.json
-      - name: Version
-        shell: bash
-        run: |
-          CARGO=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          TAURI=$(node -p "require('./app/src-tauri/tauri.conf.json').version")
-          NPM=$(node -p "require('./app/package.json').version")
-          echo "Cargo.toml $CARGO, tauri.conf.json $TAURI, package.json $NPM"
-          [[ -n "$CARGO" && "$CARGO" == "$TAURI" && "$CARGO" == "$NPM" ]] || { echo "::error::The version numbers don't match."; exit 1; }
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            [[ "${GITHUB_REF_NAME#v}" == "$CARGO" ]] || { echo "::error::The tag is $GITHUB_REF_NAME, but the app is version $CARGO."; exit 1; }
-            echo "V=$CARGO" >> "$GITHUB_ENV"
-          else
-            echo "V=$CARGO-ci.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
-          fi
       - name: Build the app
         working-directory: app
+        shell: bash
         run: |
           npm ci
-          npx tauri build ${{ matrix.tauri }}
+          npx --no -- tauri build ${{ matrix.tauri || format('--bundles {0}', needs.version.outputs.windows_bundles) }}
       - name: Build the CLI
         shell: bash
         run: |
@@ -333,7 +354,7 @@ jobs:
             ditto -c -k --keepParent "$APP" "dist/$N-macos-universal.app.zip"
           else
             OUT="dist/$N-windows-x64-setup.exe" one "$B"/nsis/*-setup.exe
-            OUT="dist/$N-windows-x64.msi" one "$B"/msi/*.msi
+            [[ "${{ needs.version.outputs.windows_bundles }}" != *msi* ]] || OUT="dist/$N-windows-x64.msi" one "$B"/msi/*.msi
           fi
           ls -la dist
           if ls dist | grep -q ' '; then echo "::error::A file name has a space in it."; exit 1; fi
@@ -345,7 +366,7 @@ jobs:
 
   release:
     name: Draft release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'id10tmau5/roadie-pp'
     needs: [build, deny, scripts, licenses]
     runs-on: ubuntu-24.04
     timeout-minutes: 20

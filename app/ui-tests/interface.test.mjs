@@ -13,6 +13,8 @@
 // =============================================================================
 
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { after, before, test } from "node:test";
 import { makeShows, openRoadie, pause, snapshot } from "./harness.mjs";
 
@@ -345,4 +347,397 @@ test("the footer stays at the bottom of the window", () => roadie("main", { moti
   assert.equal(await gap(), 0);
   await r.choose("A backup");
   for (let i = 0; i < 10; i++) assert.equal(await gap(), 0);
+}));
+
+// MARK: - Third review ----------------------------------------------------------------------------
+
+/** Opens an archive, up to the comparison, with these boxes ticked. */
+async function compare(r, ...labels) {
+  await startImport(r, archives.Everything, "Advanced");
+  for (const l of labels) await r.tick(l);
+  await r.next();
+}
+
+const lastCall = (r, cmd) => r.calls.filter((c) => c.cmd === cmd).at(-1)?.args;
+const WORKSPACE = "Workspace library (ProPresenter 22 and later)";
+const LIBRARIES = "Libraries (presentations)";
+const OUTSIDE = "Files outside ProPresenter's folders";
+
+function importProfile(changes) {
+  return { schemaVersion: 1, id: "x", name: "Full clone", kind: "import", createdAt: "2026-01-01T00:00:00Z", createdOn: "t", export: null,
+    import: { mode: "advanced", categories: ["libraries"], includeSetup: true, includePreferences: false, defaultPolicy: "clearAndReplace", policiesByCategory: {},
+      extraBackupFolder: null, includeExternal: false, externalPlacements: {}, externalFolder: null, ...changes } };
+}
+
+test("a profile counts for one start, says so, and can be dropped", () => roadie("portable", {}, async (r, page) => {
+  r.hooks.profiles_list = async () => ({ ok: [importProfile()] });
+  await r.section("profiles");
+  await r.press("Import with this");
+  await r.see("Using the profile “Full clone”");
+  await r.section("settings");
+  await r.section("import");
+  await r.see("Open a .roadie folder");
+  assert.equal(await page.getByText("Using the profile").count(), 0, "an abandoned profile is gone");
+  await r.section("profiles");
+  await r.press("Import with this");
+  r.picks.push(archives.Everything);
+  await r.press("Open a .roadie folder");
+  await r.step("About");
+  assert.equal(await page.locator("label.choice.selected").count(), 1);
+  await r.press("Don't use it");
+  await r.step("About");
+  assert.equal(await page.locator("label.choice.selected").count(), 0);
+}));
+
+test("Advanced never brings thumbnails that aren't ticked there", () => roadie("portable", {}, async (r, page) => {
+  await startImport(r, archives.Everything, "Guided");
+  await r.choose("Bring thumbnail previews");
+  assert.match(await r.text(), /Workspace library[^\n]*4\.0 MB/, "sizes don't include the thumbnails inside");
+  await r.press("Back");
+  await r.choose("Advanced");
+  await r.next();
+  await r.tick(WORKSPACE);
+  assert.ok(!(await page.getByLabel(THUMBS, { exact: true }).isChecked()));
+  await r.next();
+  await r.see("restore point is always made first");
+  assert.equal(lastCall(r, "import_plan").args.includeThumbnails, false);
+}));
+
+test("a single picked thumbnail comes along with its workspace", () => roadie("portable", {}, async (r, page) => {
+  await startImport(r, archives.Everything, "Advanced");
+  await page.getByLabel(`Expand ${THUMBS}`).click();
+  await page.locator(".cat-group", { hasText: "Thumbnail previews" }).locator("button.twisty").nth(1).click();
+  await page.getByLabel("Expand a", { exact: true }).click();
+  await r.tick("support/Workspaces/1744/Thumbnails/a/t1.jpg");
+  await r.tick(WORKSPACE);
+  await r.next();
+  await r.see("restore point is always made first");
+  await r.next("Review");
+  await r.see("Will write");
+  assert.match(await r.text(), /Will write\s+3 file/);
+}));
+
+test("Done waits for a running check, and the repair works", async () => {
+  const own = makeShows();
+  const r = await openRoadie(own.portable, "portable");
+  try {
+    await startImport(r, archives.Everything, "Advanced");
+    await r.tick(LIBRARIES);
+    await r.next();
+    await r.see("restore point is always made first");
+    await r.choose("No, the restore point");
+    await r.next("Review");
+    await r.see("Will write");
+    await r.understandAll();
+    r.hooks.import_run = async (_, real) => { const x = await real(); x.ok.guard.openedAnyway = true; return x; };
+    await r.next("Import");
+    await r.see("and verified them.");
+    fs.writeFileSync(path.join(own.portable, "home/Documents/ProPresenter/Libraries/Kids/Song.pro"), "changed by ProPresenter");
+    r.hooks.import_repair_check = async (_, real) => { await pause(600); return real(); };
+    await r.press("Check what changed");
+    await pause(100);
+    await r.page.locator(".footer button.primary").click({ force: true, timeout: 1000 }).catch(() => undefined);
+    assert.equal(r.calls.filter((c) => c.cmd === "close_archive").length, 0);
+    await r.choose("Repair just 1 file");
+    await r.press("Continue");
+    await r.see("Repaired and verified.");
+    await r.next("Done");
+    await r.see("This computer");
+    assert.deepEqual(r.errors, []);
+  } finally {
+    await r.close();
+    own.remove();
+  }
+});
+
+test("a profile keeps the careful choice made for a folder inside an item", () => roadie("portable", {}, async (r, page) => {
+  await startImport(r, archives.Everything, "Advanced");
+  await page.getByLabel(`Expand ${LIBRARIES}`).click();
+  await page.getByLabel("Expand Libraries", { exact: true }).click();
+  await r.tick("docs/Libraries/Default");
+  await r.tick("docs/Libraries/Kids");
+  await r.next();
+  await r.see("restore point is always made first");
+  await page.locator("select").first().selectOption("keepExisting");
+  await r.see("restore point is always made first");
+  await r.next("Review");
+  await r.see("Will write");
+  await page.locator("summary", { hasText: "Save these" }).click();
+  await page.getByLabel("Profile name").fill("Careful");
+  await r.press("Save profile");
+  await r.see("Saved “Careful”");
+  assert.deepEqual(lastCall(r, "profile_save").profile.import.policiesByCategory, { libraries: "keepExisting" });
+}));
+
+test("a profile that can't be saved says so next to the button", () => roadie("portable", {}, async (r, page) => {
+  await compare(r, LIBRARIES);
+  await r.see("restore point is always made first");
+  await r.choose("No, the restore point");
+  await r.next("Review");
+  await r.see("Will write");
+  r.hooks.profile_save = async () => ({ err: "Couldn't write to the USB drive." });
+  await page.locator("summary", { hasText: "Save these" }).click();
+  await page.getByLabel("Profile name").fill("K");
+  await r.press("Save profile");
+  await r.see("Couldn't write to the USB drive.");
+  assert.ok(await page.locator(".question .error").evaluate((e) => e.getBoundingClientRect().top >= 0 && e.getBoundingClientRect().bottom <= window.innerHeight));
+}));
+
+test("notes aren't disturbed while free space is looked up", () => roadie("main", {}, async (r, page) => {
+  await startExport(r, "Advanced");
+  await r.tick("Media");
+  await r.next();
+  await r.see("outside file(s)");
+  await r.next();
+  r.hooks.destination_info = async (_, real) => { await pause(500); return real(); };
+  await toReview(r);
+  await page.getByLabel("Notes").click();
+  await page.keyboard.type("Easter services ", { delay: 40 });
+  await pause(300);
+  await page.keyboard.type("bring the backdrop");
+  assert.equal(await page.getByLabel("Notes").inputValue(), "Easter services bring the backdrop");
+}));
+
+test("the restore picker keeps lists open, the keyboard's place, and the library whole", async () => {
+  const own = makeShows();
+  for (let i = 0; i < 45; i++) fs.writeFileSync(path.join(own.main, `home/Documents/ProPresenter/Libraries/Default/Song ${i}.pro`), `x${i}`);
+  fs.mkdirSync(path.join(own.portable, "home/Library/Application Support/RenewedVision/ProPresenter/Workspaces"), { recursive: true });
+  fs.writeFileSync(path.join(own.portable, "home/Library/Application Support/RenewedVision/ProPresenter/Workspaces/list.json"), "mine");
+  const main = await openRoadie(own.main, "main");
+  await startExport(main, "Everything");
+  await main.understandAll();
+  await main.next();
+  await main.see("outside file(s)");
+  await main.next();
+  main.picks.push(own.out);
+  await main.press("Choose another folder");
+  await main.see("Chosen folder");
+  await main.next("Review");
+  await main.see("What's included");
+  await main.understandAll();
+  await main.next("Export");
+  await main.see("Export complete");
+  const archive = (await main.page.textContent(".success .mono")).trim();
+  await main.close();
+  const r = await openRoadie(own.portable, "portable");
+  const page = r.page;
+  try {
+    await startImport(r, archive, "Advanced");
+    await r.tick(LIBRARIES);
+    await r.tick(WORKSPACE);
+    await r.next();
+    await r.see("restore point is always made first");
+    await r.choose("No, the restore point");
+    await r.next("Review");
+    await r.see("Will write");
+    await r.understandAll();
+    await r.next("Import");
+    await r.see("and verified them.");
+    await r.section("restore");
+    await r.press("Choose items");
+    await r.see("Choose what to restore");
+    const group = page.locator(".group-head", { hasText: "docs/Libraries" });
+    assert.equal(await group.locator("button").innerText(), "Show", "long lists start closed");
+    await group.locator("button").click();
+    const box = page.locator(".change-row", { hasText: "Song 7.pro" }).locator("input");
+    await box.focus();
+    await page.keyboard.press("Space");
+    assert.equal(await group.locator("button").innerText(), "Hide");
+    assert.match(await page.evaluate(() => document.activeElement.closest("label").textContent), /Song 7\.pro/);
+    await page.locator(".change-row", { hasText: "Workspaces/list.json" }).locator("input").check();
+    assert.ok(await page.locator(".change-row", { hasText: "Workspaces/1744/db.sqlite" }).locator("input").isChecked(), "the library goes as a whole");
+    assert.deepEqual(r.errors, []);
+  } finally {
+    await r.close();
+    own.remove();
+  }
+});
+
+test("an export profile brings back exactly the outside files that were picked", async () => {
+  const own = makeShows();
+  const extra = path.join(own.main, "home/Movies/private.mov");
+  fs.writeFileSync(extra, Buffer.alloc(900_000, "z"));
+  fs.appendFileSync(path.join(own.main, "home/Documents/ProPresenter/Libraries/Kids/Song.pro"), `\n\x30file://${extra}\x22\x00`);
+  const r = await openRoadie(own.main, "main");
+  try {
+    await startExport(r, "Advanced");
+    await r.tick("Themes (slide templates)");
+    await r.next();
+    await r.see("outside file(s)");
+    await r.page.locator("label.switch", { hasText: "clip.mov" }).click();
+    await r.next();
+    r.picks.push(own.out);
+    await r.press("Choose another folder");
+    await r.see("Chosen folder");
+    const size = async () => (await r.text()).match(/Your selection is about ([^.]+\.\d \w+)/)[1];
+    const before = await size();
+    await r.next("Review");
+    await r.see("What's included");
+    await r.page.locator("summary", { hasText: "Save these" }).click();
+    await r.page.getByLabel("Profile name").fill("One");
+    await r.press("Save profile");
+    await r.see("Saved “One”");
+    await r.section("profiles");
+    await r.press("Export with this");
+    await r.see("outside file(s)");
+    await r.next();
+    await r.see("Your selection");
+    assert.equal(await size(), before);
+    await r.choose("Dry run");
+    await r.next("Review");
+    await r.see("What's included");
+    await r.understandAll();
+    await r.next("Run dry run");
+    await r.see("Dry run complete");
+    await r.press("Back to review");
+    await r.see("What's included");
+    assert.match(await r.text(), /Real export/);
+  } finally {
+    await r.close();
+    own.remove();
+  }
+});
+
+test("outside files with nowhere to go are pointed out, with a way to fix it", () => roadie("portable", {}, async (r, page) => {
+  r.hooks.import_plan = async (args, real) => {
+    const x = await real();
+    if (Object.values(args.args.placements).includes("sameLocation")) x.ok.plan.unplaced = lastGroups.map((g) => g.title);
+    return x;
+  };
+  let lastGroups = [];
+  r.hooks.open_archive = async (_, real) => { const x = await real(); lastGroups = x.ok.externalGroups; return x; };
+  await startImport(r, archives.Everything, "Advanced");
+  await r.tick(OUTSIDE);
+  await r.next();
+  await r.step("Outside files");
+  await r.choose("The same place");
+  await r.next();
+  await r.see("Some outside files won't be imported");
+  await r.press("Choose a folder instead");
+  await r.step("Outside files");
+  assert.match(await page.locator("label.choice.selected").innerText(), /A folder I choose/);
+}));
+
+test("an archive opens once on a double click, and links can be updated later", () => roadie("portable", {}, async (r, page) => {
+  r.hooks.app_info = async (_, real) => { const x = await real(); x.ok.settings.experimental.updateLinks = true; return x; };
+  await r.section("home");
+  for (const round of [1, 2]) {
+    await r.section("import");
+    await r.see("Open a .roadie folder");
+    r.picks.push(archives.Everything, archives.Everything);
+    const opened = r.calls.filter((c) => c.cmd === "open_archive").length;
+    r.hooks.open_archive = async (_, real) => { await pause(200); return real(); };
+    await page.locator("button", { hasText: "Open a .roadie folder" }).dblclick();
+    await r.step("About");
+    assert.equal(r.calls.filter((c) => c.cmd === "open_archive").length, opened + 1);
+    r.picks.length = 0;
+    await r.choose("Advanced");
+    await r.next();
+    await r.tick(OUTSIDE);
+    await r.next();
+    await r.choose("A folder I choose");
+    r.picks.push(shows.picked);
+    await r.press("Choose folder");
+    if (round === 2) await r.choose("Update links");
+    await r.next();
+    await r.see("restore point is always made first");
+    await r.next("Review");
+    await r.see("Will write");
+    const go = page.locator(".footer button.primary");
+    if (round === 1 && await go.isEnabled()) {
+      await go.click();
+      await r.see("and verified them.");
+    }
+    if (round === 2) assert.ok(await go.isEnabled(), "nothing to copy, but links to update");
+  }
+}));
+
+test("quick changes don't start a second scan, and the last click in the sidebar wins", () => roadie("main", {}, async (r) => {
+  r.hooks.children = async (_, real) => { await pause(700); return real(); };
+  r.hooks.scan_external = async (_, real) => { await pause(1200); return real(); };
+  await startExport(r, "Guided");
+  for (const c of ["A backup", "Playlists", "Only some playlists", "All playlists", "No, it's different"]) await r.choose(c);
+  await r.next();
+  await r.see("outside file(s)");
+  assert.equal(r.calls.filter((c) => c.cmd === "scan_external").length, 1);
+  let n = 0;
+  r.hooks.app_info = async (_, real) => { await pause(n++ ? 20 : 500); return real(); };
+  await r.section("restore");
+  await r.section("settings");
+  await pause(800);
+  assert.equal(await r.heading(), "Settings");
+}));
+
+test("a tree someone opened stays open", () => roadie("main", {}, async (r, page) => {
+  r.hooks.not_offered = async () => { await pause(600); return { ok: ["Cloud workspace"] }; };
+  await startExport(r, "Advanced");
+  const media = page.getByLabel("Expand Media", { exact: true }).first();
+  await media.click();
+  await r.see("Not offered on purpose");
+  assert.equal(await media.getAttribute("aria-expanded"), "true");
+}));
+
+test("another backup choice doesn't compare everything again", () => roadie("portable", {}, async (r) => {
+  await compare(r, LIBRARIES);
+  await r.see("Also save a backup copy");
+  const plans = () => r.calls.filter((c) => c.cmd === "import_plan").length;
+  const before = plans();
+  r.picks.push(shows.picked);
+  await r.choose("Yes, also save a backup copy");
+  await r.press("Choose folder");
+  await r.next("Review");
+  await r.see("Extra backup copy");
+  assert.equal(plans(), before);
+}));
+
+test("Cancel stops a running task and says what happened", async () => {
+  const own = makeShows();
+  for (let i = 0; i < 12; i++) fs.writeFileSync(path.join(own.main, `home/Documents/ProPresenter/Media/big${i}.mov`), Buffer.alloc(40_000_000, `${i}`));
+  const r = await openRoadie(own.main, "main");
+  try {
+    await startExport(r, "Advanced");
+    await r.tick("Media");
+    await r.next();
+    await r.see("outside file(s)");
+    await r.next();
+    r.picks.push(own.out);
+    await r.press("Choose another folder");
+    await r.see("Chosen folder");
+    await r.next("Review");
+    await r.see("What's included");
+    await r.next("Export");
+    await r.page.locator(".progress button.danger").click();
+    await r.see("The export stopped");
+    await r.see("Cancelled.");
+    assert.deepEqual(fs.readdirSync(own.out), [], "nothing half-finished is left");
+  } finally {
+    await r.close();
+    own.remove();
+  }
+});
+
+test("dialogs keep the keyboard inside, and progress speaks up only at each step", () => roadie("main", {}, async (r, page) => {
+  assert.equal(await page.locator(".nav[aria-current=page]").innerText(), "Home");
+  await page.locator("#foot-fine button").click();
+  const view = page.locator("dialog#disclaimer-view");
+  await view.waitFor();
+  assert.ok(await view.evaluate((d) => d.matches(":modal")));
+  await page.keyboard.press("Escape");
+  await view.waitFor({ state: "detached" });
+  await page.evaluate(() => window.__events["launch-guard"]({ payload: { id: "q", taskWord: "export", risk: "It could change files.", timeoutSecs: 60 } }));
+  const guard = page.locator("dialog#launch-guard");
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Escape");
+  assert.ok(await guard.isVisible(), "this one needs an answer");
+  r.hooks.launch_guard_answer = async () => ({ ok: null });
+  await guard.getByText("Cancel the launch (recommended)").click();
+  await guard.waitFor({ state: "detached" });
+  assert.equal(lastCall(r, "launch_guard_answer").decision, "cancelLaunch");
+  await startExport(r, "Everything");
+  assert.match(await page.locator("[aria-current=step]").innerText(), /Choose/);
+  r.hooks.scan_external = async () => { await pause(300); return { err: "Cancelled." }; };
+  await r.understandAll();
+  await r.next();
+  assert.equal(await page.locator(".progress .sr-only[role=status]").innerText(), "Looking for outside files");
+  assert.equal(await page.locator(".progress[aria-live]").count(), 0);
 }));

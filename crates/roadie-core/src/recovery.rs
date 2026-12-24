@@ -18,7 +18,7 @@ use crate::engine::Engine;
 use crate::error::{bytes, Result, RoadieError};
 use crate::model::{ItemKey, Platform, Root};
 use crate::paths::{self, file_kind, FileKind};
-use crate::restore::{dir_for, FileMeta, JournalEntry, Op, RestorePoint, RestorePointInfo};
+use crate::restore::{dir_for, undo_key, undo_steps, FileMeta, JournalEntry, Op, RestorePoint, RestorePointInfo};
 use crate::scan;
 use crate::space::{self, SpaceNeed};
 use crate::support::{self, Cancel, Phase, Progress};
@@ -78,6 +78,9 @@ pub struct ChangeItem {
     pub extension: String,
     /// Details of the original (Replaced/Removed) or of the current file (Added).
     pub meta: FileMeta,
+    /// Changes with the same value are undone together (the same file, or
+    /// the workspace library).
+    pub together: String,
     /// Already undone by an earlier partial restore.
     pub reverted: bool,
     /// The saved original is still in the restore point.
@@ -124,6 +127,15 @@ pub struct RestoreContents {
     pub changes: Vec<ChangeItem>,
 }
 
+impl RestoreContents {
+    /// What an undo of `chosen` (None: everything left) puts back.
+    pub fn left_to_undo(&self, chosen: Option<&BTreeSet<u64>>) -> Vec<&ChangeItem> {
+        let picked: Option<BTreeSet<&str>> =
+            chosen.map(|s| self.changes.iter().filter(|c| s.contains(&c.seq)).map(|c| c.together.as_str()).collect());
+        self.changes.iter().filter(|c| !c.reverted && picked.as_ref().is_none_or(|p| p.contains(c.together.as_str()))).collect()
+    }
+}
+
 /// The checksum Roadie wrote at each path (latest wins).
 fn written(entries: &[JournalEntry]) -> BTreeMap<String, String> {
     let mut m = BTreeMap::new();
@@ -164,29 +176,29 @@ pub fn contents(engine: &Engine, id: &str) -> Result<RestoreContents> {
     let dir = dir_for(&engine.paths.restore_points(), id)?;
     let rp = RestorePoint::open(&dir)?;
     let entries = rp.entries()?;
-    // A file replaced after Roadie had already written it in the same
-    // import was changed by the (experimental) link update.
-    let relinked: BTreeSet<String> = {
-        let mut seen = BTreeSet::new();
-        let mut out = BTreeSet::new();
-        for e in &entries {
-            match e.op {
-                Op::Wrote => {
-                    seen.insert(e.path.clone());
-                }
-                Op::Replaced if seen.contains(&e.path) => {
-                    out.insert(e.path.clone());
-                }
-                _ => {}
-            }
+    // One row per file: its first entry, which holds how it was before. It
+    // may have been written after that, and written again by the
+    // (experimental) link update.
+    let mut wrote_at: BTreeSet<&str> = BTreeSet::new();
+    let mut relinked: BTreeSet<&str> = BTreeSet::new();
+    let mut left: BTreeSet<&str> = BTreeSet::new();
+    for e in &entries {
+        if matches!(e.op, Op::Wrote | Op::Added) {
+            wrote_at.insert(&e.path);
+        } else if e.op == Op::Replaced && wrote_at.contains(e.path.as_str()) {
+            relinked.insert(&e.path);
         }
-        out
-    };
+        if e.op.is_change() && !rp.info.reverted_seqs.contains(&e.seq) {
+            left.insert(&e.path);
+        }
+    }
+    let mut seen: BTreeSet<(bool, &str)> = BTreeSet::new();
     let mut changes = Vec::new();
-    for e in entries.iter().filter(|e| e.op.is_change()) {
+    for e in entries.iter().filter(|e| e.op.is_change() && seen.insert((e.op == Op::Rmdir, &e.path))) {
         let path = PathBuf::from(&e.path);
         let kind = match e.op {
             Op::Replaced => ChangeKind::Replaced,
+            Op::Removed if wrote_at.contains(e.path.as_str()) => ChangeKind::Replaced,
             Op::Removed => ChangeKind::Removed,
             Op::Added => ChangeKind::Added,
             Op::Rmdir => ChangeKind::FolderRemoved,
@@ -229,7 +241,7 @@ pub fn contents(engine: &Engine, id: &str) -> Result<RestoreContents> {
         changes.push(ChangeItem {
             seq: e.seq,
             kind,
-            relinked: relinked.contains(&e.path) && e.op == Op::Replaced,
+            relinked: relinked.contains(e.path.as_str()),
             path: e.path.clone(),
             key: key.as_ref().map(|k| k.to_string()),
             item,
@@ -238,7 +250,8 @@ pub fn contents(engine: &Engine, id: &str) -> Result<RestoreContents> {
             file_name,
             extension,
             meta,
-            reverted: rp.info.reverted_seqs.contains(&e.seq),
+            together: undo_key(e),
+            reverted: !left.contains(e.path.as_str()),
             original_available,
         });
     }
@@ -252,10 +265,8 @@ pub fn check(engine: &Engine, id: &str, seqs: Option<&BTreeSet<u64>>, progress: 
     let rp = RestorePoint::open(&dir)?;
     let entries = rp.entries()?;
     let wrote = written(&entries);
-    let chosen: Vec<&JournalEntry> = entries
-        .iter()
-        .filter(|e| e.op.is_change() && !rp.info.reverted_seqs.contains(&e.seq) && seqs.is_none_or(|s| s.contains(&e.seq)))
-        .collect();
+    let (steps, _) = undo_steps(&entries, &rp.info.reverted_seqs, seqs);
+    let chosen: Vec<&JournalEntry> = steps.into_iter().rev().filter(|e| e.op.is_change()).collect();
     progress.begin(Phase::Verifying, chosen.len() as u64, 0);
     let mut out = Vec::new();
     for e in chosen {
@@ -269,7 +280,7 @@ pub fn check(engine: &Engine, id: &str, seqs: Option<&BTreeSet<u64>>, progress: 
             continue;
         }
         let Some(expected) = (match e.op {
-            Op::Added | Op::Replaced => wrote.get(&e.path),
+            Op::Added | Op::Replaced | Op::Removed => wrote.get(&e.path),
             _ => None,
         }) else {
             continue;
@@ -347,7 +358,7 @@ pub fn extract(
             Op::FontRegistration => notes.push(format!("- {}: a font registration (nothing to copy).", c.display_path)),
             Op::Mkdir | Op::Wrote => {}
         }
-        if include_current && matches!(e.op, Op::Replaced | Op::Added) {
+        if include_current && matches!(c.kind, ChangeKind::Replaced | ChangeKind::Added) {
             let p = PathBuf::from(&e.path);
             if matches!(file_kind(&p), FileKind::File | FileKind::Dir) {
                 jobs.push((p, c.display_path.clone(), "after"));
@@ -392,7 +403,7 @@ pub fn extract(
                 c
             })
             .collect();
-        let target = paths::safe_destination(&out.join(side), &safe_rel.join("/"))?;
+        let target = paths::safe_destination_with(&out.join(side), &safe_rel.join("/"), None)?;
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(RoadieError::from)?;
         }

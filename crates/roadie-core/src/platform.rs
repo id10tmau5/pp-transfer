@@ -26,7 +26,7 @@ pub fn home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Windows' system folder (where reg.exe, tasklist.exe and PowerShell live).
+/// Windows' system folder (where reg.exe and PowerShell live).
 pub fn windows_system32() -> PathBuf {
     let root = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("windir")).map(PathBuf::from);
     root.unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join("System32")
@@ -570,7 +570,9 @@ pub fn find_volume(name: &str) -> Option<PathBuf> {
                     continue;
                 }
                 let label = volume_label(&root).unwrap_or_default();
-                if label.eq_ignore_ascii_case(name) || name.eq_ignore_ascii_case(&(letter as char).to_string()) {
+                if crate::paths::name_key(&label) == crate::paths::name_key(name)
+                    || name.eq_ignore_ascii_case(&(letter as char).to_string())
+                {
                     return Some(root);
                 }
             }

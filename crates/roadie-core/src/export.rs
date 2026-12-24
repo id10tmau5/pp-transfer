@@ -579,7 +579,8 @@ pub fn write_package(
         let mut sums = BTreeMap::new();
         for f in files {
             cancel.check()?;
-            let dest = paths::safe_destination(&payload, &f.payload_path)?;
+            // A new folder, and preflight refused names that clash.
+            let dest = paths::safe_destination_with(&payload, &f.payload_path, None)?;
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent).map_err(RoadieError::from)?;
             }
@@ -716,11 +717,7 @@ pub fn zip_package(package: &Path, folder: &Path, base: &str, progress: &Progres
     let result = (|| -> Result<()> {
         let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&partial).map_err(RoadieError::from)?;
         let mut zip = zip::ZipWriter::new(std::io::BufWriter::new(file));
-        let w = scan::walk(package);
-        if !w.skipped.is_empty() {
-            return Err(RoadieError::ForbiddenFileType(format!("link in the archive: {}", w.skipped.join(", "))));
-        }
-        let all = walk_all(package);
+        let all = package_files(package)?;
         progress.begin(Phase::Compressing, all.len() as u64, all.iter().map(|f| f.size).sum());
         for f in all {
             cancel.check()?;
@@ -766,11 +763,13 @@ pub fn zip_package(package: &Path, folder: &Path, base: &str, progress: &Progres
     Ok(target)
 }
 
-/// Every file in a package, including names `scan::walk` ignores (a
-/// package's own files are all Roadie's, nothing to skip).
-fn walk_all(root: &Path) -> Vec<scan::WalkedFile> {
-    fn visit(p: &Path, rel: &str, out: &mut Vec<scan::WalkedFile>) {
+/// Every file in a package, including names `scan::walk` ignores, but
+/// without files the system added since (.DS_Store and such). Links are
+/// refused.
+fn package_files(root: &Path) -> Result<Vec<scan::WalkedFile>> {
+    fn visit(p: &Path, rel: &str, listed: &BTreeMap<String, String>, out: &mut Vec<scan::WalkedFile>) -> Result<()> {
         match file_kind(p) {
+            FileKind::File if !listed.contains_key(rel) && scan::is_system_clutter(p) => {}
             FileKind::File => out.push(scan::WalkedFile {
                 path: p.to_path_buf(),
                 relative: rel.into(),
@@ -782,13 +781,16 @@ fn walk_all(root: &Path) -> Vec<scan::WalkedFile> {
                 names.sort();
                 for n in names {
                     let r = if rel.is_empty() { n.clone() } else { format!("{rel}/{n}") };
-                    visit(&p.join(&n), &r, out);
+                    visit(&p.join(&n), &r, listed, out)?;
                 }
             }
-            _ => {}
+            FileKind::Missing => {}
+            _ => return Err(RoadieError::ForbiddenFileType(format!("link in the archive: {rel}"))),
         }
+        Ok(())
     }
+    let listed = ChecksumList::parse(&std::fs::read_to_string(root.join(archive::CHECKSUMS)).map_err(RoadieError::from)?)?.entries;
     let mut out = Vec::new();
-    visit(root, "", &mut out);
-    out
+    visit(root, "", &listed, &mut out)?;
+    Ok(out)
 }

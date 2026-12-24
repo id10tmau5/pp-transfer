@@ -190,13 +190,30 @@ function Get-DisplayPath([string]$Rel, [bool]$Keep) {
 }
 
 # -----------------------------------------------------------------------------
+# KnownTypes: the only file types a report names. Anything else after a dot
+#   can be part of a name ("Dr. Jones", "J.Smith"), so it's counted as
+#   "(other)". Same list as in Roadie itself.  KNOWN_TYPES:begin
+# -----------------------------------------------------------------------------
+$script:KnownTypes = '
+pro pro5 pro6 pro6x pro6plx pro6pl pro6template probundle proplaylist propref
+propaths protheme sqlite sqlite3 sqlite3-wal sqlite3-shm sqlite3-journal db
+db-wal db-shm db-journal ldb sst log json xml plist yaml yml ini cfg conf
+config dat data bin bak old tmp lock cloud txt rtf rtfd doc docx pdf csv xls
+xlsx ppt pptx key html htm url webloc lnk ics srt vtt zip gz tar 7z rar mov
+mp4 m4v avi mkv mpg mpeg webm mxf hevc wmv flv ts mts m2ts mp3 m4a wav aif
+aiff aac flac ogg wma mid midi jpg jpeg png gif tif tiff heic heif bmp psd
+webp svg ico icns ai eps ttf otf ttc dfont woff woff2 exe dll bat cmd ps1 msi
+sh command app dylib so jar js py vbs
+' -split '\s+' # KNOWN_TYPES:end
+
+# -----------------------------------------------------------------------------
 # Get-ExtLabel: normalized extension label for histograms
 # -----------------------------------------------------------------------------
 function Get-ExtLabel([string]$FileName) {
     $ext = [System.IO.Path]::GetExtension($FileName)
     if ([string]::IsNullOrEmpty($ext) -or ($FileName.StartsWith('.') -and $FileName.LastIndexOf('.') -eq 0)) { return '(none)' }
     $ext = $ext.TrimStart('.').ToLower()
-    if ($ext.Length -gt 12 -or $ext -notmatch '^[a-z0-9_-]+$') { return '(odd)' }
+    if ($script:KnownTypes -notcontains $ext) { return '(other)' }
     return $ext
 }
 
@@ -283,7 +300,7 @@ function Write-FormatCensus($Files) {
     $lines = New-Object System.Collections.Generic.List[string]
     foreach ($k in ($counts.Keys | Sort-Object)) {
         $p = $k.Split('|')
-        $lines.Add(('- .{0} -> {1} x {2} (sampled)' -f $p[0], $p[1], $counts[$k]))
+        $lines.Add(('- {0}{1} -> {2} x {3} (sampled)' -f $(if ($p[0].StartsWith('(')) { '' } else { '.' }), $p[0], $p[1], $counts[$k]))
     }
     if ($lines.Count -eq 0) { $lines.Add('- _(no files)_') }
     return $lines
