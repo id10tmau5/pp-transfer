@@ -2369,3 +2369,31 @@ fn undoing_shows_progress_in_bytes() {
     let (done, total) = *seen.lock().unwrap();
     assert!(total > 0 && done == total, "{done} of {total}");
 }
+
+#[test]
+fn a_finished_archive_is_kept_when_its_final_name_cant_be_given() {
+    let fx = fixture("lastname");
+    show(&fx);
+    let out = fx.root.join("out");
+    let mut req = ExportRequest::new(vec![key("docs/Themes")], out.clone());
+    req.package_name = Some("Sunday".into());
+    fs::create_dir_all(&out).unwrap();
+    // Something takes the name while the archive is being made.
+    let taken = out.join("Sunday.roadie/x");
+    let p = Progress::new(move |u| {
+        if u.phase == roadie_core::support::Phase::Verifying {
+            write(&taken, b"in the way");
+        }
+    });
+    let e = export::run(&fx.engine, &req, &p, &Cancel::new()).unwrap_err().to_string();
+    assert!(e.contains("complete and verified"), "{e}");
+    let kept = fs::read_dir(&out).unwrap().flatten().map(|e| e.path()).find(|p| p.to_string_lossy().contains(".partial-")).unwrap();
+    assert!(e.contains(&*kept.to_string_lossy()), "it says where: {e}");
+    let named = out.join("Kept.roadie");
+    fs::rename(&kept, &named).unwrap();
+    open(&fx, &named).unwrap();
+    // The next run doesn't take it for a leftover.
+    write(&fx.engine.locations.docs.join("Themes/More.pro"), b"x");
+    export_to(&fx, &["docs/Themes"], &out, false);
+    assert!(named.exists());
+}

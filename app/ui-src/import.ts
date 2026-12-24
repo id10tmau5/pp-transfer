@@ -15,7 +15,7 @@
 import { api, ImportProfile, ImportResult, Mode, OpenedArchive, Placement, PlanArgs, PlanGroup, PlanView, Policy, pick, CatalogItem, ManifestItem } from "./api.js";
 import { advisoryList, bytes, clear, dangerIds, errorBox, errorText, estimateBox, footer, plural, h, hasBlocker, profileNote, profileSaver, ProgressPanel, radioQuestion, redrawInPlace, spaceTable, startAtTop, stepHead, toggle, when } from "./dom.js";
 import { beforeChanges, beforeChangesSentence } from "./disclaimer.js";
-import { Answers, ask, asksSchedule, asksScreens, importVerdict, isOn, isWhole, noAnswers, Part, partsPage, partTitle, settle, shareQuestion, Verdict } from "./guide.js";
+import { Answers, ask, asksSchedule, asksScreens, importVerdict, isOn, isWhole, noAnswers, Part, partsPage, partTitle, rank, settle, shareQuestion, Verdict } from "./guide.js";
 import { repairCard } from "./repairui.js";
 import { app, Named, namesTier, tierOf } from "./state.js";
 import { SelectionTree } from "./tree.js";
@@ -728,7 +728,7 @@ function outcomeList(groups: PlanGroup[], plan: PlanView): HTMLElement {
   const src = theirs();
   const byPart = new Map<string, PlanGroup[]>();
   for (const g of groups) byPart.set(categoryOf(g.key), [...(byPart.get(categoryOf(g.key)) ?? []), g]);
-  const lines = [...byPart].flatMap(([cat, list]) => {
+  const lines = [...byPart].sort(([a], [b]) => rank(a) - rank(b)).flatMap(([cat, list]) => {
     const n = { added: 0, replaced: 0, kept: 0, cleared: 0, onlyHere: 0, same: 0 };
     for (const g of list.filter((x) => x.policy !== "skip")) {
       const keep = g.policy === "keepExisting";
@@ -748,8 +748,8 @@ function outcomeList(groups: PlanGroup[], plan: PlanView): HTMLElement {
     if (isWhole(cat) && n.replaced) return [[cat, `${src}'s set takes the place of this computer's. Any made only here leave ProPresenter. Undo brings them back.`]];
     if (isWhole(cat) && n.kept) return [[cat, `this computer's set stays, so ${src}'s don't come in.`]];
     const say = [
-      n.added && `${n.added} added`, n.replaced && `${n.replaced} replaced`, n.kept && `${n.kept} different here, kept`,
-      n.cleared && `${n.cleared} only here, moved out of the way`, n.onlyHere && `${n.onlyHere} only here, kept`, n.same && `${n.same} already the same`,
+      n.added && `${n.added} added`, n.replaced && `${n.replaced} replaced`, n.kept && `${n.kept} different here (kept)`,
+      n.cleared && `${n.cleared} only here (moved out of the way)`, n.onlyHere && `${n.onlyHere} only here (kept)`, n.same && `${n.same} already the same`,
     ].filter(Boolean);
     return say.length ? [[cat, `${say.join(", ")}.`]] : [];
   });

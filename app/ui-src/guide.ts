@@ -300,7 +300,8 @@ export function partsPage(a: Answers, parts: Part[], titles: [string, string], o
   ];
 }
 
-function rank(cat: string): number {
+/** Parts in the same order everywhere. */
+export function rank(cat: string): number {
   const at = ORDER.indexOf(cat);
   return at < 0 ? ORDER.length : at;
 }

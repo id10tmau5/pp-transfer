@@ -97,7 +97,7 @@ textarea { width: 100%; min-height: 70px; }
 .choice { display: flex; gap: 12px; align-items: flex-start; padding: 10px 12px; border-radius: 10px; border: 1px solid transparent; cursor: pointer; }
 .choice:hover { background: var(--panel-2); }
 .choice.selected { border-color: var(--teal-deep); background: rgba(25, 227, 216, .06); }
-.choice input { margin-top: 3px; accent-color: var(--teal); width: 17px; height: 17px; }
+.choice input { flex: none; margin-top: 3px; accent-color: var(--teal); width: 17px; height: 17px; }
 .choice .t { font-weight: 600; }
 .choice .d { color: var(--muted); font-size: .9rem; }
 .safe { font-size: .7rem; text-transform: uppercase; letter-spacing: .06em; color: var(--teal); border: 1px solid var(--teal-deep); padding: 1px 6px; border-radius: 6px; margin-left: 6px; vertical-align: 2px; }
@@ -151,7 +151,7 @@ tr.differs td { background: rgba(255, 176, 32, .06); }
 details { margin: 6px 0; }
 summary { cursor: pointer; color: var(--muted); }
 .switch { display: inline-flex; gap: 8px; align-items: center; cursor: pointer; }
-.switch input { accent-color: var(--teal); width: 17px; height: 17px; }
+.switch input { flex: none; accent-color: var(--teal); width: 17px; height: 17px; }
 .kv { display: grid; grid-template-columns: 180px 1fr; gap: 4px 14px; }
 .kv div:nth-child(odd) { color: var(--muted); }
 .bar.big { height: 16px; }

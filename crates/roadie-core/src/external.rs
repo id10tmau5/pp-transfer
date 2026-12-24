@@ -832,7 +832,7 @@ mod tests {
     #[test]
     fn network_share_links_are_recorded_like_another_drive() {
         let loc = crate::platform::default_locations();
-        let r = ReferenceScanner::new(&loc).classify(r"\\NAS\Shows\Loops\a.mov", vec![]).expect("classified");
+        let r = ReferenceScanner::new(&loc).classify(r"\\NAS\Shows\Loops\a.mov", vec![], &Cancel::new()).expect("classified");
         assert_eq!(r.root_tag, ExternalRootTag::Volume);
         assert_eq!(r.volume_name.as_deref(), Some("Shows on NAS"));
         assert_eq!(r.relative_path, "Loops/a.mov");
