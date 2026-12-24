@@ -117,7 +117,7 @@ pub fn measure_read(dir: &Path) -> Option<f64> {
         }
     }
     let secs = t.elapsed().as_secs_f64();
-    (total >= 4 << 20 && secs > 0.0).then(|| total as f64 / secs)
+    (total >= 4 << 20 && secs > 0.0).then_some(total as f64 / secs)
 }
 
 /// Write speed of the drive holding `dir`: writes and flushes a 64 MB test
